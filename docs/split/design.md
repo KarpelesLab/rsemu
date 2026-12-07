@@ -1,6 +1,7 @@
 # Splitting `rsemu` into per-family crates: design
 
-Status: design only. Nothing in the repository has been edited.
+Status: Phase A under way — A1–A3 have landed; §10 records what executing
+them changed in this design.
 Inputs: `deps.txt` (the original scan), plus three scans made for this design,
 all in the same scratchpad: `deps2.py` / `deps2.txt` classify every
 `crate::X::Y` reference as **code / test / doc**; `where.txt` lists the files
@@ -852,3 +853,92 @@ Rust can't `#[deprecated]` a `pub use` usefully, so the note is the only signal.
   repo's first release PR is merged by the owner in the topological order of
   §1.2, and release-plz publishes with the organization's token (this replaces
   the by-hand bootstrap in §5 B).
+
+---
+
+## 10. Corrections from executing A1–A3 (2026-12-08)
+
+### 10.1 The crate map (A1)
+
+* `scripts/split-cratemap.py`'s unit map (`M`, from the original scan)
+  disagreed with §1.2 and §2 in five places: it put `dev/fdt` and
+  `dev/apb_bridge` in `dev-platform` (§2.2 puts the FDT writer in core, §1.2
+  row 5 puts the bridge in bus), `host/signal` in host (§2.4: core), `ffi` in
+  the umbrella (§1.2 row 44: its own crate), and the seam halves of
+  `host/display`, `host/audio`, `host/input` and `host/gdb/arch.rs` in host
+  (§1.2 row 2: core). It now has a per-file override table `F` for these.
+* `machine/catalog.rs` and `machine/migrate.rs` are mapped to the **umbrella**,
+  not core: §1.3 makes the composed catalog and the full migration table the
+  umbrella's, and only that mapping makes core's upward references visible.
+  When A4/A5 empty `catalog.rs`, what remains of it is the umbrella's
+  composition, so the mapping stays.
+* The checker follows `pub use` re-exports to the defining file, and does not
+  count a core file's `pub use` of an umbrella item (`machine::default_migrations`)
+  as an edge: a path-preserving alias moves with the umbrella at extraction
+  (§8.3). A14 keeps that exemption.
+* The allowed graph is §1.2's column plus two edges the table omits:
+  `dev-bcm2835 → cpu-arm` (its boards register the CPU) and `bus` for
+  `dev-amiga`/`dev-mac` (no reference today). Every `cpu-*` may name
+  `float`, `ir`, `jit`.
+
+### 10.2 §2.5 is wrong about `fw-pcbios → dev-pc`
+
+`dev-pc` depends on `fw-pcbios` (optionally, for `pc-at`'s generated BIOS), so
+the pcbios tests that name `dev::pc::PC_AT` (`src/fw/pcbios/tests.rs`,
+`src/fw/pcbios/platform/tests.rs`; 7 references) **close a cycle**. They
+belong in the "move" rows: to `dev-pc`, or read the board text with
+`include_str!` instead of through the device crate.
+
+### 10.3 The A1 baseline
+
+After A3, `python3 -I scripts/crate-boundaries.py --summary` reports **181 code
+and 83 test references over 54 crate pairs**. Grouped by the step that
+removes them:
+
+| references | where | step |
+|---|---|---|
+| core → dev-{gb,nes,sms,snes,usb}: 13 | `host/input.rs` (`Pads`, `MouseSink`) | A7 |
+| host → dev-*: 115 | the display/audio/input adapters under `host/` | A8 |
+| core → cpu-*: 13 | the `Arch` statics in `host/gdb/arch.rs` | A9 |
+| host → cpu-*: 25 | `host/trace.rs` | A10 |
+| ffi → umbrella / dev-apple: 10 | `ffi/abi.rs` (catalog, `build_info`, ROM bytes) | A11 |
+| dev-storage → dev-platform: 5 | `dev/flash/cfi.rs` → `dev::riscv::dt` | A6 |
+| test edges: 83 | tests reaching the full catalog or `default_migrations` from core, host, cpu and device crates (65); cycle-closing device tests (18) | A12 |
+
+The three code references A2 existed to remove (`machine/mod.rs` naming
+`catalog::ShippedIncludes` twice, `Machine::load` calling
+`default_migrations`) are gone.
+
+### 10.4 The API §2.1 sketched, as built
+
+* `BuildOptions::includes` is a **table**, `machine::Includes` (file stem →
+  text, `Cow<'static, str>`), not a loader: options are passed by shared
+  reference and reused, and an `IncludeLoader` takes `&mut self`. `&Includes`
+  implements `IncludeLoader`. `Catalog::includes()` returns `Includes` rather
+  than `impl IncludeLoader + '_`.
+* `resolve_file` needed the same treatment as `build` (the sketch only named
+  `build`): it now refuses every `include`, and `resolve_file_with(name, text,
+  loader, options)` takes the loader. The CLI passes its options' table.
+* `BuildOptions::migrations` is an `Arc<Migrations>`; the machine keeps it
+  (`Machine::migrations()`, `set_migrations()`). A machine realized directly,
+  or built from `BuildOptions::new()`, has an empty table.
+* `CatalogEntry` and `BuiltinImage` moved into core (`machine::compose`);
+  `machine::catalog` re-exports them.
+* Registration methods are `add_machine`, `add_template`, `add_builtins`,
+  `add_generated_firmware`: the sketch's `c.machine(&ENTRY)` collides with the
+  `machine(name)` lookup. A board or template registered twice with the same
+  text is accepted; the same name with different text is an error.
+* The sketch's `firmware: BTreeMap<_, FirmwareGen>` is
+  `GeneratedFirmware { slot, generate }` (`#[non_exhaustive]`, built with
+  `GeneratedFirmware::new`): which slot the image goes in (`bios`) is the
+  family's knowledge, not core's.
+* `Migrations` has no `extend`, so the sketch's
+  `c.migrations_mut().extend(rcc::migrations)?` is a `register` per step until
+  A4 adds one, if it wants one.
+* `Catalog::new()` is infallible (the builtins can't collide), and `Default`
+  is `new()`. `compose::Hooks` exists, empty and `#[non_exhaustive]`.
+* `catalog::compose()` (§1.3's `compose()`) exists already. It fills one
+  `Catalog` from today's free functions under the family key `rsemu`, and a
+  test asserts that every shipped board built through it has the free
+  functions' state hash, at power-on and after running. A4 replaces its body
+  with the families' `register` calls, and that test keeps checking it.
