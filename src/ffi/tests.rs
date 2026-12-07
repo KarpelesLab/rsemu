@@ -973,7 +973,7 @@ fn a_freed_handle_leaves_the_table() {
 /// The CLI had learned that `pc-at-smp` boots on the firmware `pc-at` does;
 /// this ABI kept its own list, which still said `pc-at` only, so a C host
 /// asking for the same board was refused over an unbound `bios` slot. The
-/// list is now `machine::catalog::has_generated_bios`, for every front end.
+/// list is now the catalog's generated firmware, for every front end.
 ///
 /// The board's other sockets are bound as empty, which is what they are on a
 /// machine with no disks in it; the firmware is the one slot left for the
@@ -981,7 +981,11 @@ fn a_freed_handle_leaves_the_table() {
 #[cfg(all(feature = "machine-pc-at-smp", feature = "fw-pcbios"))]
 #[test]
 fn the_two_processor_at_builds_on_the_built_in_firmware() {
-    let entry = crate::machine::catalog::machine("pc-at-smp").expect("in this build");
+    let catalog = super::provider::catalog().expect("the library's catalog");
+    let entry = catalog.machine("pc-at-smp").expect("in this build");
+    let firmware = catalog
+        .generated_firmware("pc-at-smp")
+        .expect("pc-at-smp takes generated firmware");
     // SAFETY: pointers into live locals; every NUL-terminated string really is
     // one, `NULL, 0` is the documented "look it up in the catalog" for the
     // machine and "no bytes" for a slot, and `machine` is a live `Handle`.
@@ -993,7 +997,7 @@ fn the_two_processor_at_builds_on_the_built_in_firmware() {
             RsemuStatus::Ok as Status
         );
         for slot in entry.media {
-            if *slot == crate::machine::catalog::GENERATED_BIOS_SLOT {
+            if *slot == firmware.slot {
                 continue;
             }
             let slot = cstring(slot);

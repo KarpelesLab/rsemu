@@ -43,8 +43,10 @@ F = {
     # builds through the full catalog closes a cycle (§2.5).
     'machine/catalog.rs': 'umbrella', 'machine/catalog/': 'umbrella',
     'machine/migrate.rs': 'umbrella', 'machine/migrate/': 'umbrella',
-    # §1.2 row 44.
-    'ffi/': 'ffi', 'ffi.rs': 'ffi',
+    # §1.2 row 44. The ABI reads its catalog through two link-time hooks
+    # (`ffi/provider.rs`, A11); rsemu's own definitions of them, over the full
+    # composition, are the umbrella's.
+    'ffi/': 'ffi', 'ffi.rs': 'ffi', 'ffi/compose.rs': 'umbrella',
     # §2.4: the signal disposition is a core seam, beside chardev and clock.
     'host/signal.rs': 'core', 'host/signal/': 'core',
     # §1.2 row 2: the seam halves of display, audio and input.

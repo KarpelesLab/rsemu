@@ -68,6 +68,14 @@
 //! * **The one string rsemu owns** is [`rsemu_strerror`]'s, which points into
 //!   static storage, is NUL-terminated, and must not be freed.
 //!
+//! # The catalog it serves
+//!
+//! The ABI names no family and no board. Which machines a library ships, and
+//! what its build description says, come from two Rust-ABI hooks the final
+//! library defines (`provider` has the contract); rsemu's own build defines
+//! them over the full composition (`compose`). So an embedder can export this
+//! same ABI over just the families it composed.
+//!
 //! # Handles
 //!
 //! [`RsemuHandle`] is `uint64_t`, not a pointer, and `0` is never valid. It
@@ -198,7 +206,9 @@
 
 pub mod abi;
 mod common;
+mod compose;
 pub mod header;
+mod provider;
 
 #[cfg(test)]
 mod tests;

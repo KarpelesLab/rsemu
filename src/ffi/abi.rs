@@ -20,7 +20,7 @@ use crate::ffi::common::{
     Body, Config, Running, cstr, cstr_opt, guard, guard_with, insert, lookup, out_write, remove,
     set_error, slice, slice_mut, with_config, with_machine,
 };
-use crate::machine::Machine;
+use crate::machine::{Catalog, Machine};
 
 // ---------------------------------------------------------------------------
 // Types and constants
@@ -232,7 +232,7 @@ pub extern "C" fn rsemu_strerror(status: i32) -> *const c_char {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rsemu_build_info(out: *mut c_char, out_len: *mut usize) -> RsemuStatus {
     guard(|| {
-        let info = crate::build_info();
+        let info = super::provider::build_info();
         // SAFETY: forwarded verbatim to the shared helper, whose contract is
         // the one this function documents; the caller upholds it.
         unsafe { out_write(info.as_bytes(), out.cast::<u8>(), out_len) }
@@ -250,7 +250,9 @@ pub unsafe extern "C" fn rsemu_build_info(out: *mut c_char, out_len: *mut usize)
 /// [`rsemu_config_machine`] does not have to be one of these.
 #[unsafe(no_mangle)]
 pub extern "C" fn rsemu_catalog_count() -> u32 {
-    guard_with(0, || crate::machine::catalog::machines().len() as u32)
+    guard_with(0, || {
+        super::provider::catalog().map_or(0, |c| c.machines().len() as u32)
+    })
 }
 
 /// Writes the name of catalog machine `index` — what `rsemu run <name>` takes.
@@ -895,8 +897,10 @@ pub unsafe extern "C" fn rsemu_machine_state_hash(
 // ---------------------------------------------------------------------------
 
 /// One catalog entry by index.
-fn catalog_entry(index: u32) -> Option<&'static crate::machine::catalog::CatalogEntry> {
-    crate::machine::catalog::machines()
+fn catalog_entry(index: u32) -> Option<&'static crate::machine::CatalogEntry> {
+    super::provider::catalog()
+        .ok()?
+        .machines()
         .get(index as usize)
         .copied()
 }
@@ -914,9 +918,8 @@ fn space_of<'a>(
 
 /// Turns a configuration into a machine.
 fn build(config: &Config) -> crate::Result<Machine> {
-    use crate::machine::catalog;
-
-    let entry = catalog::machine(&config.name);
+    let catalog = super::provider::catalog()?;
+    let entry = catalog.machine(&config.name);
     let (name, source): (&str, &str) = match &config.source {
         Some(text) => (
             if config.name.is_empty() {
@@ -928,11 +931,11 @@ fn build(config: &Config) -> crate::Result<Machine> {
         ),
         None => match entry {
             Some(entry) => (entry.name, entry.source),
-            None => return Err(unknown_machine(&config.name)),
+            None => return Err(unknown_machine(catalog, &config.name)),
         },
     };
 
-    let mut options = catalog::build_options()?;
+    let mut options = catalog.build_options();
     for (slot, bytes) in &config.media {
         options
             .realize
@@ -950,7 +953,7 @@ fn build(config: &Config) -> crate::Result<Machine> {
             if config.media.iter().any(|(bound, _)| bound == slot) {
                 continue;
             }
-            if let Some(image) = builtin_media(entry.name, slot, name, source) {
+            if let Some(image) = builtin_media(catalog, entry.name, slot, name, source) {
                 options.realize.media.insert(*slot, image.as_slice());
             }
         }
@@ -958,50 +961,51 @@ fn build(config: &Config) -> crate::Result<Machine> {
     for (key, value) in &config.params {
         options = options.with_param(key.clone(), value.clone());
     }
-    crate::machine::build(name, source, &catalog::registry()?, &options)
+    crate::machine::build(name, source, catalog.registry(), &options)
 }
 
-/// The image rsemu itself ships for `slot` on `machine`, if it ships one.
+/// The image the catalog carries for `slot` on `machine`, if it carries one.
 ///
-/// Mirrors the CLI's `builtin_rom` and its use of
-/// [`crate::machine::catalog::generated_bios`], and for the same reason: a
-/// machine that demonstrates itself with no file from the user is the
-/// difference between an emulator someone can try and one they cannot.
+/// Mirrors the CLI's `builtin_rom` and its use of the catalog's generated
+/// firmware, and for the same reason: a machine that demonstrates itself with
+/// no file from the user is the difference between an emulator someone can
+/// try and one they cannot. Both come from the catalog — which boards take
+/// generated firmware and which ship built-in images is each family's to say
+/// ([`Catalog::add_generated_firmware`](crate::machine::Catalog::add_generated_firmware),
+/// [`Catalog::add_builtins`](crate::machine::Catalog::add_builtins)), so this
+/// ABI, the CLI and the browser cannot disagree about it again.
 ///
 /// `file` and `text` are the description being built: rsemu's own BIOS
 /// publishes MP and ACPI tables describing the board it is put in, so it is
 /// assembled from the same text the machine is.
-fn builtin_media(machine: &str, slot: &str, file: &str, text: &str) -> Option<Vec<u8>> {
-    match (machine, slot) {
-        // Which boards take rsemu's own BIOS is the catalog's to say, so this
-        // ABI, the CLI and the browser cannot disagree about it again.
-        (_, crate::machine::catalog::GENERATED_BIOS_SLOT)
-            if crate::machine::catalog::has_generated_bios(machine) =>
-        {
-            crate::machine::catalog::generated_bios(machine, file, text)
-        }
-        #[cfg(feature = "dev-apple1")]
-        ("apple1", "rom") => Some(crate::dev::apple1::RSMON.to_vec()),
-        #[cfg(feature = "dev-wdc")]
-        ("beneater-6502", "rom") => Some(crate::dev::wdc::RSMON_IMAGE.to_vec()),
-        _ => {
-            let _ = (machine, slot, file, text);
-            None
-        }
+fn builtin_media(
+    catalog: &Catalog,
+    machine: &str,
+    slot: &str,
+    file: &str,
+    text: &str,
+) -> Option<Vec<u8>> {
+    if let Some(firmware) = catalog.generated_firmware(machine)
+        && firmware.slot == slot
+    {
+        return Some((firmware.generate)(file, text));
     }
+    // The first image for the slot is its default.
+    catalog
+        .builtins(machine)
+        .iter()
+        .find(|image| image.slot == slot)
+        .map(|image| image.bytes.to_vec())
 }
 
 /// The error for a machine this build does not ship, listing what it does.
-fn unknown_machine(name: &str) -> crate::Error {
+fn unknown_machine(catalog: &Catalog, name: &str) -> crate::Error {
     use alloc::string::ToString;
 
     let mut message = String::from("no machine named `");
     message.push_str(name);
     message.push_str("` in this build, and no description was given; it has ");
-    let names: Vec<&str> = crate::machine::catalog::machines()
-        .into_iter()
-        .map(|m| m.name)
-        .collect();
+    let names: Vec<&str> = catalog.machines().iter().map(|m| m.name).collect();
     if names.is_empty() {
         message.push_str("none (enable a `machine-*` feature)");
     } else {

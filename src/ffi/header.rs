@@ -474,10 +474,19 @@ mod tests {
     /// A `#[unsafe(no_mangle)]` in `common.rs` would be exported to C and
     /// invisible to the generator, so the header would be silently incomplete
     /// — the exact failure mode generating it was meant to remove.
+    ///
+    /// The one exception is named, not inferred: the two Rust-ABI hooks the
+    /// library supplies the ABI's catalog through (`provider`, defined in
+    /// `compose.rs`). They have to be unmangled to be found at link time, and
+    /// they are Rust functions taking Rust types — nothing C can call.
     #[test]
     fn nothing_outside_abi_rs_is_exported_to_c() {
         let dir = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/src/ffi"));
         let mut offenders: Vec<String> = Vec::new();
+        const PROVIDER_HOOKS: [&str; 2] = [
+            "fn __rsemu_ffi_catalog() -> crate::Result<&'static Catalog> {",
+            "fn __rsemu_ffi_build_info() -> String {",
+        ];
         for entry in std::fs::read_dir(dir).expect("src/ffi is readable") {
             let path = entry.expect("a readable directory entry").path();
             if path.file_name().and_then(|n| n.to_str()) == Some("abi.rs") {
@@ -487,14 +496,19 @@ mod tests {
                 continue;
             }
             let text = std::fs::read_to_string(&path).expect("a readable source file");
-            for (at, line) in text.lines().enumerate() {
+            let lines: Vec<&str> = text.lines().collect();
+            for (at, line) in lines.iter().enumerate() {
                 let trimmed = line.trim();
                 if trimmed.starts_with("//") {
                     continue;
                 }
                 // The attribute and the definition, spelled exactly as an
                 // export is — so this scan does not trip over its own source.
-                let exported = trimmed.starts_with("#[unsafe(no_mangle)]")
+                let hook = trimmed.starts_with("#[unsafe(no_mangle)]")
+                    && lines
+                        .get(at + 1)
+                        .is_some_and(|next| PROVIDER_HOOKS.contains(&next.trim()));
+                let exported = (trimmed.starts_with("#[unsafe(no_mangle)]") && !hook)
                     || trimmed.starts_with("pub extern \"C\" fn")
                     || trimmed.starts_with("pub unsafe extern \"C\" fn");
                 if exported {
