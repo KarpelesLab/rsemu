@@ -226,7 +226,15 @@ fn run(board: &str) {
     let Some(image) = image(board) else {
         return;
     };
-    for engine in ["interp", "jit", "jit-host"] {
+    // The translated engines exist only with `cpu-arm-v7m-lift` and `jit`;
+    // without them the core refuses the property (it does not fall back), so
+    // a board feature alone gets the interpreter and nothing else.
+    let engines: &[&str] = if cfg!(all(feature = "cpu-arm-v7m-lift", feature = "jit")) {
+        &["interp", "jit", "jit-host"]
+    } else {
+        &["interp"]
+    };
+    for &engine in engines {
         let mut m = boot(board, engine, &image);
         // (f) needs an address the core's bus refuses.
         assert!(
