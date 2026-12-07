@@ -24,7 +24,7 @@ What it does:
   * parses every `cfg`/`cfg_attr` predicate into feature conjunctions,
     distributing over `any(...)`;
   * drops conjunctions feature unification already implies (a build of
-    `machine-nes` gets `dev-nes-ppu` for free, so that is not a *pair*);
+    `machine-nes` gets `dev-nes` for free, so that is not a *pair*);
   * emits the build set: every feature alone, plus one build per surviving
     conjunction.
 

@@ -1,4 +1,4 @@
-//! The NES / Famicom picture processing unit (`dev-nes-ppu`).
+//! The NES / Famicom picture processing unit (`dev-nes`).
 //!
 //! A cycle-accurate 2C02: 341 dots by 262 scanlines, the pre-render line, the
 //! odd-frame skipped dot, the background fetch pipeline on its exact dots, the

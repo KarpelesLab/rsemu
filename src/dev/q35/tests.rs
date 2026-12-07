@@ -68,12 +68,12 @@ fn the_board_names_exactly_the_media_slots_it_documents() {
 
 /// The region names [`acpi`] looks devices up by are those devices' own class
 /// names, and nothing but this test stops the two drifting apart.
-#[cfg(feature = "dev-pc-apic")]
+#[cfg(feature = "dev-pc")]
 #[test]
 fn the_class_names_the_generator_looks_for_have_not_drifted() {
     assert_eq!(crate::dev::pc::apic::CLASS_NAME, "pc.lapic");
     assert_eq!(crate::dev::pc::ioapic::CLASS_NAME, "pc.ioapic");
-    #[cfg(feature = "dev-pc-hpet")]
+    #[cfg(feature = "dev-pc")]
     assert_eq!(crate::dev::pc::hpet::CLASS_NAME, "pc.hpet");
 }
 

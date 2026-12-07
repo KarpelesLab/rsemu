@@ -38,13 +38,13 @@
 //! Shift on non-US keyboards) and the keypad's `(` and `)` (`$5A`, `$5B`) have
 //! no X11 keysym a PC keyboard produces, so nothing reaches them.
 
-#[cfg(any(feature = "dev-amiga-keyboard", feature = "dev-amiga-mouse"))]
+#[cfg(feature = "dev-amiga")]
 use alloc::sync::Arc;
 
 use super::Keysym;
-#[cfg(any(feature = "dev-amiga-keyboard", feature = "dev-amiga-mouse"))]
+#[cfg(feature = "dev-amiga")]
 use super::{InputEvent, InputSink};
-#[cfg(any(feature = "dev-amiga-keyboard", feature = "dev-amiga-mouse"))]
+#[cfg(feature = "dev-amiga")]
 use crate::core::sync::Mutex;
 
 /// An Amiga key: its raw code, and whether the legend asked for is the shifted
@@ -209,13 +209,13 @@ pub const fn rawkey(keysym: Keysym) -> Option<RawKey> {
 
 /// Keysyms into raw key movements, with shift synthesised where a client left
 /// it out.
-#[cfg(feature = "dev-amiga-keyboard")]
+#[cfg(feature = "dev-amiga")]
 #[derive(Debug, Clone, Default)]
 pub struct AmigaKeyMap {
     shift_held: bool,
 }
 
-#[cfg(feature = "dev-amiga-keyboard")]
+#[cfg(feature = "dev-amiga")]
 impl AmigaKeyMap {
     /// A map with nothing held.
     #[must_use]
@@ -252,14 +252,14 @@ impl AmigaKeyMap {
 }
 
 /// An [`InputSink`] that types on an `amiga.keyboard`.
-#[cfg(feature = "dev-amiga-keyboard")]
+#[cfg(feature = "dev-amiga")]
 #[derive(Debug)]
 pub struct AmigaKeyboardSink {
     keyboard: Arc<crate::dev::amiga::keyboard::Keyboard>,
     map: Mutex<AmigaKeyMap>,
 }
 
-#[cfg(feature = "dev-amiga-keyboard")]
+#[cfg(feature = "dev-amiga")]
 impl AmigaKeyboardSink {
     /// Type on `keyboard`.
     #[must_use]
@@ -280,7 +280,7 @@ impl AmigaKeyboardSink {
     }
 }
 
-#[cfg(feature = "dev-amiga-keyboard")]
+#[cfg(feature = "dev-amiga")]
 impl InputSink for AmigaKeyboardSink {
     fn deliver(&self, event: InputEvent) {
         let InputEvent::Key { keysym, down } = event else {
@@ -316,7 +316,7 @@ impl InputSink for AmigaKeyboardSink {
 /// Intuition stops the pointer at a screen edge while the host goes on. A
 /// sweep past a corner pins the guest's pointer to a known place, which is how
 /// that test puts it where it wants.
-#[cfg(feature = "dev-amiga-mouse")]
+#[cfg(feature = "dev-amiga")]
 pub const PIXELS_PER_COUNT: i64 = 1;
 
 /// An [`InputSink`] that moves an `amiga.mouse`.
@@ -325,7 +325,7 @@ pub const PIXELS_PER_COUNT: i64 = 1;
 /// and sends the difference, the first event only establishing where the
 /// pointer is — and carries the part of a delta smaller than one count so slow
 /// movement is not lost.
-#[cfg(feature = "dev-amiga-mouse")]
+#[cfg(feature = "dev-amiga")]
 #[derive(Debug)]
 pub struct AmigaMouseSink {
     mouse: Arc<crate::dev::amiga::mouse::Mouse>,
@@ -334,7 +334,7 @@ pub struct AmigaMouseSink {
     at: Mutex<Option<(i64, i64, u8)>>,
 }
 
-#[cfg(feature = "dev-amiga-mouse")]
+#[cfg(feature = "dev-amiga")]
 impl AmigaMouseSink {
     /// Move `mouse`.
     #[must_use]
@@ -355,7 +355,7 @@ impl AmigaMouseSink {
     }
 }
 
-#[cfg(feature = "dev-amiga-mouse")]
+#[cfg(feature = "dev-amiga")]
 impl InputSink for AmigaMouseSink {
     fn deliver(&self, event: InputEvent) {
         let InputEvent::Pointer { x, y, buttons } = event else {

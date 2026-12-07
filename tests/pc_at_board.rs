@@ -31,13 +31,7 @@
 //! the display in the build's own `HostObjects` — so there is nothing left to
 //! serialise, and `two_boards_built_at_once_share_no_device` says so.
 
-#![cfg(all(
-    feature = "cpu-x86",
-    feature = "dev-pc",
-    feature = "dev-pc-video",
-    feature = "dev-pc-floppy",
-    feature = "dev-pc-ide"
-))]
+#![cfg(all(feature = "cpu-x86", feature = "dev-pc", feature = "dev-pc-ide"))]
 
 use std::sync::Arc;
 

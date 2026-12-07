@@ -31,12 +31,7 @@
 //! `0xfffffff0` finds the same image. The layout below is written out once, as
 //! constants, and every jump target is computed from them.
 
-#![cfg(all(
-    feature = "cpu-x86",
-    feature = "dev-pc",
-    feature = "dev-pc-apic",
-    feature = "dev-pc-hpet"
-))]
+#![cfg(all(feature = "cpu-x86", feature = "dev-pc"))]
 
 use rsemu::core::clock::GlobalTime;
 use rsemu::core::device::ResetKind;

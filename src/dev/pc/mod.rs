@@ -80,24 +80,14 @@ pub mod rom;
 pub mod rtc;
 pub mod sysctl;
 
-#[cfg(feature = "dev-pc-apic")]
-#[cfg_attr(docsrs, doc(cfg(feature = "dev-pc-apic")))]
 pub mod apic;
 
-#[cfg(feature = "dev-pc-apic")]
-#[cfg_attr(docsrs, doc(cfg(feature = "dev-pc-apic")))]
 pub mod ioapic;
 
-#[cfg(feature = "dev-pc-apic")]
-#[cfg_attr(docsrs, doc(cfg(feature = "dev-pc-apic")))]
 pub mod imcr;
 
-#[cfg(feature = "dev-pc-debugcon")]
-#[cfg_attr(docsrs, doc(cfg(feature = "dev-pc-debugcon")))]
 pub mod debugcon;
 
-#[cfg(feature = "dev-pc-hpet")]
-#[cfg_attr(docsrs, doc(cfg(feature = "dev-pc-hpet")))]
 pub mod hpet;
 
 #[cfg(feature = "dev-pc-pci")]
@@ -108,12 +98,8 @@ pub mod pmc;
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-pc-pci")))]
 pub mod vgapci;
 
-#[cfg(feature = "dev-pc-video")]
-#[cfg_attr(docsrs, doc(cfg(feature = "dev-pc-video")))]
 pub mod video;
 
-#[cfg(feature = "dev-pc-floppy")]
-#[cfg_attr(docsrs, doc(cfg(feature = "dev-pc-floppy")))]
 pub mod fdc;
 
 #[cfg(feature = "dev-pc-ide")]
@@ -176,23 +162,18 @@ pub fn register(reg: &mut Registry) -> Result<()> {
     rom::register(reg)?;
     rtc::register(reg)?;
     sysctl::register(reg)?;
-    #[cfg(feature = "dev-pc-apic")]
     {
         apic::register(reg)?;
         ioapic::register(reg)?;
         imcr::register(reg)?;
     }
-    #[cfg(feature = "dev-pc-debugcon")]
     debugcon::register(reg)?;
-    #[cfg(feature = "dev-pc-hpet")]
     hpet::register(reg)?;
     #[cfg(feature = "dev-pc-pci")]
     pmc::register(reg)?;
     #[cfg(feature = "dev-pc-pci")]
     vgapci::register(reg)?;
-    #[cfg(feature = "dev-pc-video")]
     video::register(reg)?;
-    #[cfg(feature = "dev-pc-floppy")]
     fdc::register(reg)?;
     #[cfg(feature = "dev-pc-ide")]
     ide::register(reg)?;
@@ -214,23 +195,18 @@ pub fn bind(b: &mut Bindings) -> Result<()> {
     rom::bind(b)?;
     rtc::bind(b)?;
     sysctl::bind(b)?;
-    #[cfg(feature = "dev-pc-apic")]
     {
         apic::bind(b)?;
         ioapic::bind(b)?;
         imcr::bind(b)?;
     }
-    #[cfg(feature = "dev-pc-debugcon")]
     debugcon::bind(b)?;
-    #[cfg(feature = "dev-pc-hpet")]
     hpet::bind(b)?;
     #[cfg(feature = "dev-pc-pci")]
     pmc::bind(b)?;
     #[cfg(feature = "dev-pc-pci")]
     vgapci::bind(b)?;
-    #[cfg(feature = "dev-pc-video")]
     video::bind(b)?;
-    #[cfg(feature = "dev-pc-floppy")]
     fdc::bind(b)?;
     #[cfg(feature = "dev-pc-ide")]
     ide::bind(b)?;
@@ -252,23 +228,18 @@ pub fn schemas() -> Vec<ClassSchema> {
         rtc::schema(),
         sysctl::schema(),
     ];
-    #[cfg(feature = "dev-pc-apic")]
     {
         out.push(apic::schema());
         out.push(ioapic::schema());
         out.push(imcr::schema());
     }
-    #[cfg(feature = "dev-pc-debugcon")]
     out.push(debugcon::schema());
-    #[cfg(feature = "dev-pc-hpet")]
     out.push(hpet::schema());
     #[cfg(feature = "dev-pc-pci")]
     out.push(pmc::schema());
     #[cfg(feature = "dev-pc-pci")]
     out.push(vgapci::schema());
-    #[cfg(feature = "dev-pc-video")]
     out.push(video::schema());
-    #[cfg(feature = "dev-pc-floppy")]
     out.push(fdc::schema());
     #[cfg(feature = "dev-pc-ide")]
     out.push(ide::schema());

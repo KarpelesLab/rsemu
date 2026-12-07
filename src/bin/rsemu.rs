@@ -1528,19 +1528,19 @@ fn install_capture(
     options: &mut rsemu::machine::BuildOptions,
     args: &RunArgs,
 ) -> rsemu::Result<()> {
-    #[cfg(feature = "dev-nes-ppu")]
+    #[cfg(feature = "dev-nes")]
     rsemu::host::display::nes::capture::install(options)?;
-    #[cfg(feature = "dev-pc-video")]
+    #[cfg(feature = "dev-pc")]
     rsemu::host::display::pc::capture::install(options)?;
     #[cfg(feature = "dev-gb")]
     rsemu::host::display::gb::capture::install(options)?;
     #[cfg(feature = "dev-sms")]
     rsemu::host::display::sms::capture::install(options)?;
-    #[cfg(feature = "dev-snes-ppu")]
+    #[cfg(feature = "dev-snes")]
     rsemu::host::display::snes::capture::install(options)?;
     #[cfg(feature = "dev-lcdc")]
     rsemu::host::display::lcd::capture::install(options)?;
-    #[cfg(feature = "dev-amiga-denise")]
+    #[cfg(feature = "dev-amiga")]
     rsemu::host::display::amiga::capture::install(options)?;
     #[cfg(feature = "dev-mac")]
     rsemu::host::display::mac::capture::install(options)?;
@@ -1570,7 +1570,7 @@ fn install_capture(
     rsemu::host::input::touch::capture::install(options)?;
     #[cfg(feature = "dev-navi")]
     rsemu::host::input::navi::capture::install(options)?;
-    #[cfg(feature = "dev-nes-apu")]
+    #[cfg(feature = "dev-nes")]
     rsemu::host::audio::nes::capture::install(options, ring_for(args))?;
     // The other three sound chips, and unlike the NES's these are installed
     // only when somebody asked for sound. The reason is the same one that makes
@@ -1589,11 +1589,11 @@ fn install_capture(
     if args.record_audio.is_some() {
         rsemu::host::audio::sms::capture::install(options)?;
     }
-    #[cfg(feature = "dev-snes-apu")]
+    #[cfg(feature = "dev-snes")]
     if args.record_audio.is_some() {
         rsemu::host::audio::snes::capture::install(options)?;
     }
-    #[cfg(feature = "dev-amiga-paula")]
+    #[cfg(feature = "dev-amiga")]
     if args.record_audio.is_some() {
         rsemu::host::audio::amiga::capture::install(options)?;
     }
@@ -1625,7 +1625,7 @@ fn install_capture(
 /// Only the audio interception calls it, so a build with no sound chip in it
 /// has no use for the function — and the compiler is right to say so rather
 /// than being told to be quiet, exactly as with `take_scanout`.
-#[cfg(feature = "dev-nes-apu")]
+#[cfg(feature = "dev-nes")]
 fn ring_for(args: &RunArgs) -> u64 {
     if args.record_audio.is_none() {
         return 0;
@@ -1665,11 +1665,11 @@ fn take_scanout(
 ) -> Option<Box<dyn rsemu::host::display::Scanout>> {
     // `take_clocked` rather than `take`: a VGA's frame period is its own
     // clock domain's, and the guest changes it with every mode set.
-    #[cfg(feature = "dev-pc-video")]
+    #[cfg(feature = "dev-pc")]
     if let Some(s) = rsemu::host::display::pc::capture::take_clocked(hosts, machine) {
         return Some(Box::new(s));
     }
-    #[cfg(feature = "dev-nes-ppu")]
+    #[cfg(feature = "dev-nes")]
     if let Some(s) = rsemu::host::display::nes::capture::take(hosts) {
         return Some(Box::new(s));
     }
@@ -1681,14 +1681,14 @@ fn take_scanout(
     if let Some(s) = rsemu::host::display::sms::capture::take_vdp(hosts) {
         return Some(Box::new(s));
     }
-    #[cfg(feature = "dev-snes-ppu")]
+    #[cfg(feature = "dev-snes")]
     if let Some(s) = rsemu::host::display::snes::capture::take(hosts) {
         return Some(Box::new(s));
     }
     // Denise needs the machine for the same reason `lcd` does: its frame
     // period is a field's colour clocks at its 7M domain's rate, which is the
     // clock forest's to say.
-    #[cfg(feature = "dev-amiga-denise")]
+    #[cfg(feature = "dev-amiga")]
     if let Some(s) = rsemu::host::display::amiga::capture::take(hosts, machine) {
         return Some(Box::new(s));
     }
@@ -1813,7 +1813,7 @@ fn take_audio(
     hosts: &HostObjects,
     machine: &Machine,
 ) -> Option<Box<dyn rsemu::host::audio::AudioSource>> {
-    #[cfg(feature = "dev-nes-apu")]
+    #[cfg(feature = "dev-nes")]
     if let Some(s) = rsemu::host::audio::nes::capture::take(hosts) {
         return Some(Box::new(s));
     }
@@ -1825,11 +1825,11 @@ fn take_audio(
     if let Some(s) = rsemu::host::audio::sms::capture::take(hosts, machine) {
         return Some(Box::new(s));
     }
-    #[cfg(feature = "dev-snes-apu")]
+    #[cfg(feature = "dev-snes")]
     if let Some(s) = rsemu::host::audio::snes::capture::take(hosts, machine) {
         return Some(Box::new(s));
     }
-    #[cfg(feature = "dev-amiga-paula")]
+    #[cfg(feature = "dev-amiga")]
     if let Some(s) = rsemu::host::audio::amiga::capture::take(hosts, machine) {
         return Some(Box::new(s));
     }
@@ -2984,10 +2984,10 @@ fn input_sinks(hosts: &HostObjects) -> Vec<Arc<dyn rsemu::host::input::InputSink
     // silence, which is a screen with no buttons. `host::input::Pads` asks each
     // family for its own type.
     #[cfg(any(
-        feature = "dev-nes-io",
+        feature = "dev-nes",
         feature = "dev-gb",
         feature = "dev-sms",
-        feature = "dev-snes-scpu"
+        feature = "dev-snes"
     ))]
     if let Some(pad) = rsemu::host::input::PadSink::open(hosts, 0) {
         sinks.push(Arc::new(pad));
@@ -3004,11 +3004,11 @@ fn input_sinks(hosts: &HostObjects) -> Vec<Arc<dyn rsemu::host::input::InputSink
     // their own, and these sinks deliver into them downstream of the session's
     // channel, so what a person does is recorded once, as keysyms and pointer
     // positions, and replays through the same translation.
-    #[cfg(feature = "dev-amiga-keyboard")]
+    #[cfg(feature = "dev-amiga")]
     if let Some(keyboard) = rsemu::host::input::amiga::AmigaKeyboardSink::open(hosts) {
         sinks.push(Arc::new(keyboard));
     }
-    #[cfg(feature = "dev-amiga-mouse")]
+    #[cfg(feature = "dev-amiga")]
     if let Some(mouse) = rsemu::host::input::amiga::AmigaMouseSink::open(hosts) {
         sinks.push(Arc::new(mouse));
     }

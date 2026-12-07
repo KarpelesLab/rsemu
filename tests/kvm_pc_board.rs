@@ -42,8 +42,6 @@
     feature = "accel-kvm",
     feature = "cpu-x86",
     feature = "dev-pc",
-    feature = "dev-pc-apic",
-    feature = "dev-pc-hpet",
     target_os = "linux",
     target_arch = "x86_64"
 ))]

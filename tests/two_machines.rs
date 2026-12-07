@@ -126,7 +126,7 @@ fn two_apple_1s_do_not_share_a_console() {
 ///
 /// `dev::nes::input::pads` was the second of the process-wide tables, and this
 /// is what it cost: two NES machines in one process read one set of buttons.
-#[cfg(all(feature = "machine-nes", feature = "dev-nes-io"))]
+#[cfg(all(feature = "machine-nes", feature = "dev-nes"))]
 #[test]
 fn two_nes_consoles_do_not_share_a_controller() {
     use rsemu::dev::nes::input::{buttons, pads};
@@ -163,7 +163,7 @@ fn two_nes_consoles_do_not_share_a_controller() {
 /// `install` used to write into a `static`, so the second build's PPU replaced
 /// the first's and `take` handed both callers the same one — silently, because
 /// a `NesScanout` over the wrong machine still renders a picture.
-#[cfg(all(feature = "machine-nes", feature = "dev-nes-ppu"))]
+#[cfg(all(feature = "machine-nes", feature = "dev-nes"))]
 #[test]
 fn two_nes_consoles_capture_two_ppus() {
     use rsemu::host::display::{Scanout, nes::capture};

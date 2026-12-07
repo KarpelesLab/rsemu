@@ -115,7 +115,7 @@ pub(crate) fn new_nes(rom: &[u8]) -> Result<Box<dyn NesMachine>, String> {
 /// is a defect, and it is asserted rather than printed — a whole-machine suite
 /// that silently measures nothing is the failure mode this whole change exists
 /// to remove. That assertion is not hypothetical: it is what caught
-/// `machine-nes` not implying `dev-nes-ppu`, so `nes-ntsc` compiled and then
+/// `machine-nes` not implying the PPU, so `nes-ntsc` compiled and then
 /// refused to realize for anyone who picked that feature alone.
 ///
 /// # Panics

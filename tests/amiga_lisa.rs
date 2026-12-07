@@ -14,7 +14,7 @@
 //! Set*'s (Commodore-Amiga), cited by section. Nothing from any Kickstart,
 //! and no board: there is no AA board yet.
 
-#![cfg(feature = "dev-amiga-denise")]
+#![cfg(feature = "dev-amiga")]
 
 use std::collections::BTreeSet;
 use std::sync::Arc;

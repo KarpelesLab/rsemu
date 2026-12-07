@@ -20,11 +20,11 @@ const CLASSES: &[&str] = &[
     "cpu.arm",
     #[cfg(feature = "cpu-x86")]
     "cpu.x86",
-    #[cfg(feature = "dev-amiga-akiko")]
+    #[cfg(feature = "dev-amiga")]
     crate::dev::amiga::akiko::CLASS_NAME,
     #[cfg(feature = "cpu-sm83")]
     "cpu.sm83",
-    #[cfg(feature = "dev-nes-ppu")]
+    #[cfg(feature = "dev-nes")]
     "nes.ppu",
     #[cfg(feature = "cpu-mos6502")]
     "cpu.mos6502",
@@ -32,7 +32,7 @@ const CLASSES: &[&str] = &[
     "cpu.w65c816",
     #[cfg(feature = "cpu-z80")]
     "cpu.z80",
-    #[cfg(feature = "dev-snes-scpu")]
+    #[cfg(feature = "dev-snes")]
     crate::dev::snes::scpu::CLASS_NAME,
     #[cfg(feature = "dev-st25dv")]
     "st.st25dv",

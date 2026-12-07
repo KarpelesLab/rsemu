@@ -34,10 +34,9 @@ use crate::core::state::{Sink, Source};
 /// variant must not silently fall through to NTSC.
 ///
 /// This is deliberately *not* the same type as
-/// [`ppu::Region`](crate::dev::ppu): `dev-nes-apu` and `dev-nes-ppu` are
-/// independent features and neither may require the other (`CLAUDE.md`, "crate
-/// shape"). The two agree on the names a machine file writes, which is the only
-/// place they meet.
+/// [`ppu::Region`](crate::dev::ppu): the APU and the PPU are separate chips and
+/// neither module depends on the other. The two agree on the names a machine
+/// file writes, which is the only place they meet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Region {
     /// RP2A03, 1.789773 MHz CPU, frame counter at 60 Hz.

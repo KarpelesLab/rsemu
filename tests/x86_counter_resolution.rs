@@ -93,13 +93,7 @@
 //! [`TickCursor`]: rsemu::core::sched::TickCursor
 //! [`ThreadingMode::Parallel`]: rsemu::core::sched::ThreadingMode::Parallel
 
-#![cfg(all(
-    feature = "cpu-x86",
-    feature = "dev-pc",
-    feature = "dev-pc-apic",
-    feature = "dev-pc-hpet",
-    feature = "std"
-))]
+#![cfg(all(feature = "cpu-x86", feature = "dev-pc", feature = "std"))]
 
 extern crate alloc;
 use rsemu::core::clock::GlobalTime;

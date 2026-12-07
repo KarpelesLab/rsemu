@@ -16,11 +16,7 @@
 //! colour clock and line counts from chapter 2, the register layouts from
 //! Appendix A, the CIA register numbers from the 8520 appendix.
 
-#![cfg(all(
-    feature = "cpu-m68k",
-    feature = "dev-amiga-agnus",
-    feature = "dev-mos8520"
-))]
+#![cfg(all(feature = "cpu-m68k", feature = "dev-amiga", feature = "dev-mos8520"))]
 
 use std::sync::Arc;
 

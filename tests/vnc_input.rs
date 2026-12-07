@@ -38,7 +38,7 @@ use rsemu::host::input::{self, Feed, InputEvent, Keysym};
 // feature sweep builds exactly that combination with warnings denied.
 #[cfg(any(
     all(feature = "cpu-x86", feature = "dev-pc"),
-    feature = "dev-nes-io",
+    feature = "dev-nes",
     all(feature = "cpu-sm83", feature = "dev-gb"),
     all(feature = "cpu-z80", feature = "dev-sms")
 ))]
@@ -222,7 +222,7 @@ fn a_key_the_keyboard_does_not_have_reaches_no_one() {
 /// A board with the two controller ports on it and nothing else, so the read is
 /// the guest's own — through the address space, at `$4016`, with the strobe and
 /// the shift register the console really has.
-#[cfg(feature = "dev-nes-io")]
+#[cfg(feature = "dev-nes")]
 const NES_PADS: &str = r#"
 machine "nes-pads" {
   osc master = 21477272 Hz
@@ -233,7 +233,7 @@ machine "nes-pads" {
 }
 "#;
 
-#[cfg(feature = "dev-nes-io")]
+#[cfg(feature = "dev-nes")]
 #[test]
 fn a_key_held_in_a_client_holds_a_button_on_a_controller() {
     use rsemu::core::space::MemAttrs;

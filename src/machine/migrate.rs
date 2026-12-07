@@ -123,9 +123,9 @@ pub fn default_migrations() -> Result<Migrations> {
     crate::dev::sitronix::st77xx::migrations(&mut migrations)?;
     #[cfg(feature = "dev-ili9488")]
     crate::dev::ilitek::ili9488::migrations(&mut migrations)?;
-    #[cfg(feature = "dev-nes-apu")]
+    #[cfg(feature = "dev-nes")]
     crate::dev::apu::migrations(&mut migrations)?;
-    #[cfg(feature = "dev-nes-ppu")]
+    #[cfg(feature = "dev-nes")]
     crate::dev::ppu::migrations(&mut migrations)?;
     #[cfg(feature = "dev-rcar")]
     crate::dev::rcar::scif::migrations(&mut migrations)?;
@@ -143,11 +143,11 @@ pub fn default_migrations() -> Result<Migrations> {
     crate::cpu::w65c816::migrations(&mut migrations)?;
     #[cfg(feature = "cpu-z80")]
     crate::cpu::z80::migrations(&mut migrations)?;
-    #[cfg(feature = "dev-snes-scpu")]
+    #[cfg(feature = "dev-snes")]
     crate::dev::snes::scpu::migrations(&mut migrations)?;
     #[cfg(feature = "dev-sgx")]
     crate::dev::sgx::migrations(&mut migrations)?;
-    #[cfg(feature = "dev-amiga-akiko")]
+    #[cfg(feature = "dev-amiga")]
     crate::dev::amiga::akiko::migrations(&mut migrations)?;
     #[cfg(feature = "dev-st25dv")]
     crate::dev::st25dv::migrations(&mut migrations)?;

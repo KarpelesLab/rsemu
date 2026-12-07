@@ -991,27 +991,15 @@ impl Instance for Akiko {
         let Some(path) = self.drive_path.as_deref() else {
             return Ok(());
         };
-        // A build with no `amiga.cd` in it has nothing to bind the name to, and
-        // the property is still legal — the drive is simply absent.
-        #[cfg(not(feature = "dev-amiga-cdrom"))]
-        let _ = path;
-        #[cfg(feature = "dev-amiga-cdrom")]
-        {
-            use crate::core::device::ExportId;
-            let drive = ctx
-                .export_as::<super::cdrom::DrivePort>(path, ExportId::CD_DRIVE)
-                .map_err(|e| Error::Config {
-                    at: ctx.path().to_string(),
-                    message: alloc::format!("`drive` has to name an `amiga.cd`: {e}"),
-                })?;
-            *self.disc.lock() = Some(drive.has_disc());
-            Ok(())
-        }
-        #[cfg(not(feature = "dev-amiga-cdrom"))]
-        Err(Error::Config {
-            at: ctx.path().to_string(),
-            message: String::from("`drive` needs the `dev-amiga-cdrom` feature"),
-        })
+        use crate::core::device::ExportId;
+        let drive = ctx
+            .export_as::<super::cdrom::DrivePort>(path, ExportId::CD_DRIVE)
+            .map_err(|e| Error::Config {
+                at: ctx.path().to_string(),
+                message: alloc::format!("`drive` has to name an `amiga.cd`: {e}"),
+            })?;
+        *self.disc.lock() = Some(drive.has_disc());
+        Ok(())
     }
 }
 

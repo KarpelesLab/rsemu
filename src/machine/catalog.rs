@@ -1862,21 +1862,17 @@ pub fn registry() -> Result<Registry> {
     crate::cpu::spc700::register(&mut reg)?;
     #[cfg(feature = "dev-gb")]
     crate::dev::gb::register(&mut reg)?;
-    #[cfg(any(
-        feature = "dev-snes-cart",
-        feature = "dev-snes-dsp",
-        feature = "dev-snes-ppu"
-    ))]
+    #[cfg(feature = "dev-snes")]
     crate::dev::snes::register(&mut reg)?;
     #[cfg(feature = "dev-sms")]
     crate::dev::sms::register(&mut reg)?;
-    #[cfg(feature = "dev-nes-cart")]
+    #[cfg(feature = "dev-nes")]
     crate::dev::cart::nrom::register(&mut reg)?;
-    #[cfg(feature = "dev-nes-io")]
+    #[cfg(feature = "dev-nes")]
     crate::dev::nes::register(&mut reg)?;
-    #[cfg(feature = "dev-nes-ppu")]
+    #[cfg(feature = "dev-nes")]
     crate::dev::ppu::register(&mut reg)?;
-    #[cfg(feature = "dev-nes-apu")]
+    #[cfg(feature = "dev-nes")]
     crate::dev::apu::register(&mut reg)?;
     #[cfg(any(feature = "dev-at24c", feature = "dev-atecc"))]
     crate::dev::atmel::register(&mut reg)?;
@@ -2127,21 +2123,17 @@ pub fn bindings() -> Result<Bindings> {
     crate::cpu::spc700::bind(&mut b)?;
     #[cfg(feature = "dev-gb")]
     crate::dev::gb::bind(&mut b)?;
-    #[cfg(any(
-        feature = "dev-snes-cart",
-        feature = "dev-snes-dsp",
-        feature = "dev-snes-ppu"
-    ))]
+    #[cfg(feature = "dev-snes")]
     crate::dev::snes::bind(&mut b)?;
     #[cfg(feature = "dev-sms")]
     crate::dev::sms::bind(&mut b)?;
-    #[cfg(feature = "dev-nes-cart")]
+    #[cfg(feature = "dev-nes")]
     crate::dev::cart::nrom::bind(&mut b)?;
-    #[cfg(feature = "dev-nes-io")]
+    #[cfg(feature = "dev-nes")]
     crate::dev::nes::bind(&mut b)?;
-    #[cfg(feature = "dev-nes-ppu")]
+    #[cfg(feature = "dev-nes")]
     crate::dev::ppu::bind(&mut b)?;
-    #[cfg(feature = "dev-nes-apu")]
+    #[cfg(feature = "dev-nes")]
     crate::dev::apu::bind(&mut b)?;
     #[cfg(any(feature = "dev-at24c", feature = "dev-atecc"))]
     crate::dev::atmel::bind(&mut b)?;
@@ -2379,11 +2371,7 @@ pub fn classes() -> ClassTable {
     for schema in crate::dev::gb::schemas() {
         table.insert(schema);
     }
-    #[cfg(any(
-        feature = "dev-snes-cart",
-        feature = "dev-snes-dsp",
-        feature = "dev-snes-ppu"
-    ))]
+    #[cfg(feature = "dev-snes")]
     for schema in crate::dev::snes::schemas() {
         table.insert(schema);
     }
@@ -2391,15 +2379,15 @@ pub fn classes() -> ClassTable {
     for schema in crate::dev::sms::schemas() {
         table.insert(schema);
     }
-    #[cfg(feature = "dev-nes-cart")]
+    #[cfg(feature = "dev-nes")]
     table.insert(crate::dev::cart::nrom::schema());
-    #[cfg(feature = "dev-nes-io")]
+    #[cfg(feature = "dev-nes")]
     for schema in crate::dev::nes::schemas() {
         table.insert(schema);
     }
-    #[cfg(feature = "dev-nes-ppu")]
+    #[cfg(feature = "dev-nes")]
     table.insert(crate::dev::ppu::schema());
-    #[cfg(feature = "dev-nes-apu")]
+    #[cfg(feature = "dev-nes")]
     table.insert(crate::dev::apu::schema());
     #[cfg(any(feature = "dev-at24c", feature = "dev-atecc"))]
     for schema in crate::dev::atmel::schemas() {

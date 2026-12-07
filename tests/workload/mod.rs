@@ -168,7 +168,7 @@ impl Booted {
 pub(crate) fn all() -> Vec<Workload> {
     let mut out: Vec<Workload> = Vec::new();
 
-    #[cfg(all(feature = "machine-nes", feature = "dev-nes-ppu"))]
+    #[cfg(all(feature = "machine-nes", feature = "dev-nes"))]
     out.push(Workload {
         name: "nes-ntsc",
         what: "full-screen background, 64 sprites, scrolling, APU on, \
@@ -329,7 +329,7 @@ impl Capture {
 // the machines
 // ---------------------------------------------------------------------------
 
-#[cfg(all(feature = "machine-nes", feature = "dev-nes-ppu"))]
+#[cfg(all(feature = "machine-nes", feature = "dev-nes"))]
 fn boot_nes() -> Booted {
     use rsemu::host::display::nes::capture;
     use rsemu::machine::catalog;
@@ -441,7 +441,7 @@ fn boot_riscv_virt() -> Booted {
 ///
 /// Sources: NESdev wiki — "PPU registers", "PPU power up state", "Init code",
 /// "APU registers", "NROM". No emulator source was consulted (`CLAUDE.md`).
-#[cfg(all(feature = "machine-nes", feature = "dev-nes-ppu"))]
+#[cfg(all(feature = "machine-nes", feature = "dev-nes"))]
 fn nes_rom() -> Vec<u8> {
     // A user's own cartridge, when they point us at one. The gate names three
     // commercial titles and this is the only legal way for us to run them: the
@@ -610,7 +610,7 @@ fn nes_rom() -> Vec<u8> {
 /// Hand-computed branch offsets are how a synthetic ROM ends up quietly running
 /// the wrong loop, and the failure then looks like an emulator bug. Two passes
 /// over a label table costs forty lines and removes the whole class.
-#[cfg(all(feature = "machine-nes", feature = "dev-nes-ppu"))]
+#[cfg(all(feature = "machine-nes", feature = "dev-nes"))]
 struct Asm6502 {
     org: u16,
     bytes: Vec<u8>,
@@ -618,7 +618,7 @@ struct Asm6502 {
     fixups: Vec<(usize, &'static str)>,
 }
 
-#[cfg(all(feature = "machine-nes", feature = "dev-nes-ppu"))]
+#[cfg(all(feature = "machine-nes", feature = "dev-nes"))]
 impl Asm6502 {
     fn new(org: u16) -> Asm6502 {
         Asm6502 {

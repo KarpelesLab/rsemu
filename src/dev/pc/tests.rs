@@ -1,32 +1,13 @@
 use super::*;
-#[cfg(all(
-    feature = "dev-pc-apic",
-    feature = "dev-pc-hpet",
-    feature = "dev-pc-video",
-    feature = "dev-pc-floppy",
-    feature = "dev-pc-ide"
-))]
+#[cfg(feature = "dev-pc-ide")]
 use crate::machine::ClassTable;
 use crate::machine::ResolveOptions;
 use crate::machine::resolve_file;
-#[cfg(all(
-    feature = "dev-pc-apic",
-    feature = "dev-pc-hpet",
-    feature = "dev-pc-video",
-    feature = "dev-pc-floppy",
-    feature = "dev-pc-ide"
-))]
+#[cfg(feature = "dev-pc-ide")]
 use crate::machine::validate::{ClassSchema, ValidateOptions, validate};
 // Only the fallback schema below writes these out by hand; with the core
 // compiled in it publishes its own.
-#[cfg(all(
-    feature = "dev-pc-apic",
-    feature = "dev-pc-hpet",
-    feature = "dev-pc-video",
-    feature = "dev-pc-floppy",
-    feature = "dev-pc-ide",
-    not(feature = "cpu-x86")
-))]
+#[cfg(all(feature = "dev-pc-ide", not(feature = "cpu-x86")))]
 use crate::machine::validate::{PortDir, PropSchema};
 use alloc::string::ToString;
 
@@ -42,13 +23,7 @@ use alloc::string::ToString;
 /// The board still validates against it here, because a chipset test that
 /// checks its own machine file is worth having whether or not a CPU feature
 /// is enabled.
-#[cfg(all(
-    feature = "dev-pc-apic",
-    feature = "dev-pc-hpet",
-    feature = "dev-pc-video",
-    feature = "dev-pc-floppy",
-    feature = "dev-pc-ide"
-))]
+#[cfg(feature = "dev-pc-ide")]
 fn x86_schema() -> ClassSchema {
     #[cfg(feature = "cpu-x86")]
     {
@@ -79,13 +54,7 @@ fn x86_schema() -> ClassSchema {
     }
 }
 
-#[cfg(all(
-    feature = "dev-pc-apic",
-    feature = "dev-pc-hpet",
-    feature = "dev-pc-video",
-    feature = "dev-pc-floppy",
-    feature = "dev-pc-ide"
-))]
+#[cfg(feature = "dev-pc-ide")]
 fn classes() -> ClassTable {
     let mut table = ClassTable::new();
     for schema in crate::machine::builtin::schemas() {
@@ -124,16 +93,10 @@ fn the_board_parses_and_resolves() {
     assert_eq!(resolved.spaces.len(), 2, "memory and I/O are separate");
 }
 
-// The board names a display and a floppy controller, so it can only be
-// checked against a build that has them. A `dev-pc`-only build still parses
+// The board names an IDE controller, so it can only be
+// checked against a build that has one. A build without `dev-pc-ide` still parses
 // it — the test above — which is the half that does not depend on features.
-#[cfg(all(
-    feature = "dev-pc-apic",
-    feature = "dev-pc-hpet",
-    feature = "dev-pc-video",
-    feature = "dev-pc-floppy",
-    feature = "dev-pc-ide"
-))]
+#[cfg(feature = "dev-pc-ide")]
 #[test]
 fn the_board_validates_against_this_builds_classes() {
     // Everything the board names exists, every property is one its class

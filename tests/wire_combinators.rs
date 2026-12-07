@@ -213,7 +213,7 @@ fn a_pin_a_gate_does_not_have_is_reported_by_name() {
 /// for the interrupt controller, because those two are the only pins on this
 /// board a guest can drive and read from the far side of a gate.
 #[test]
-#[cfg(feature = "dev-pc-hpet")]
+#[cfg(feature = "dev-pc")]
 fn an_hpets_legacy_route_gates_a_timer_off_its_line() {
     let mut m = assemble(
         r#"machine "hpetgate" {

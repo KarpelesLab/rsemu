@@ -655,7 +655,7 @@ clock = clk / 4 }`, and Agnus names it with `video = denise`.
 
 ## Agnus
 
-`amiga.agnus`, feature `dev-amiga-agnus`. The module documentation in
+`amiga.agnus`, feature `dev-amiga`. The module documentation in
 `src/dev/amiga/agnus/` is the long form; this is what a board author needs.
 
 **Time is the colour clock.** One tick of the chip's domain is one count of
@@ -799,7 +799,7 @@ first pixel of a SuperHires word fetched at `D` is at `x = 2D + 5`, chapter 3's
 fetch arithmetic (one block and half a count) carried to a two-count block;
 SuperHires with dual playfields is decoded as one playfield of two planes.
 
-### The battery-backed clock (`src/dev/amiga/rtc.rs`, `dev-amiga-rtc`)
+### The battery-backed clock (`src/dev/amiga/rtc.rs`, `dev-amiga`)
 
 An Oki MSM6242B at `$DC_0000`, which Appendix D gives the clock and which an
 A500 has only on an A501 card. Its address pins are on `A2`–`A5` and its data
@@ -884,7 +884,7 @@ counts and the picture at 800 × 568, and shows the planes in low resolution.
 
 ## Keyboard and mouse
 
-`amiga.keyboard` (`dev-amiga-keyboard`) and `amiga.mouse` (`dev-amiga-mouse`),
+`amiga.keyboard` (`dev-amiga`) and `amiga.mouse` (`dev-amiga`),
 each its own device on its own microsecond clock (`osc periph = 1000000 Hz`),
 because both are hardware at the end of a cable timed in microseconds rather
 than divisions of the Amiga's crystal.
@@ -1185,7 +1185,7 @@ split is the point of the work:
 | --- | --- | --- | --- |
 | `hd0` | `scsi.disk` | `dev-scsi` | the target: a phase machine and a SCSI command set, backed by `dev::medium` |
 | `wd0` | `wd.33c93` | `dev-wd33c93` | the initiator: a Western Digital WD33C93A |
-| `sdmac` | `amiga.sdmac` | `dev-amiga-sdmac` | Commodore's DMA controller, which masters memory and which the SCSI chip's two registers are mapped *inside* |
+| `sdmac` | `amiga.sdmac` | `dev-amiga` | Commodore's DMA controller, which masters memory and which the SCSI chip's two registers are mapped *inside* |
 
 The first two meet on a named bus (`bus = "scsi0"`), the way an `ata.disk` and
 its adapter meet in a named drive bay, so **adding a CD-ROM later is a new

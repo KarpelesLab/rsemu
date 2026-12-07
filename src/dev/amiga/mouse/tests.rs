@@ -62,7 +62,6 @@ fn counting_up_walks_the_gray_code_and_idle_is_every_pin_released() {
     }
 }
 
-#[cfg(feature = "dev-amiga-denise")]
 #[test]
 fn denise_reads_the_phase_back_as_the_counter_low_bits() {
     use crate::dev::amiga::denise::quadrature_bits;

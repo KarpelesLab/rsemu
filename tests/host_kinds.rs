@@ -32,7 +32,7 @@ fn inventory() -> Vec<(&'static str, HostKind)> {
 
     // Doors: host input, as `(instant, payload)`.
     kinds.push(("chardev", rsemu::host::chardev::ports::KIND));
-    #[cfg(feature = "dev-nes-io")]
+    #[cfg(feature = "dev-nes")]
     kinds.push(("nes pad", rsemu::dev::nes::input::pads::KIND));
     #[cfg(feature = "dev-gb")]
     kinds.push(("gb pad", rsemu::dev::gb::joypad::pads::KIND));
@@ -54,9 +54,9 @@ fn inventory() -> Vec<(&'static str, HostKind)> {
     kinds.push(("ata-bay", rsemu::dev::ata::bays::KIND));
     #[cfg(feature = "dev-sd-card")]
     kinds.push(("sd-slot", rsemu::dev::sd::slots::KIND));
-    #[cfg(feature = "dev-pc-floppy")]
+    #[cfg(feature = "dev-pc")]
     kinds.push(("floppy-drive", rsemu::dev::pc::fdc::drives::KIND));
-    #[cfg(feature = "dev-pc-apic")]
+    #[cfg(feature = "dev-pc")]
     kinds.push(("apic-bus", rsemu::dev::pc::apic::bus::KIND));
     #[cfg(feature = "dev-riscv")]
     kinds.push(("signal", rsemu::dev::riscv::syscon::signals::KIND));

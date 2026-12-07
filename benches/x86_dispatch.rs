@@ -556,7 +556,7 @@ fn wire_apic(cpu: &rsemu::cpu::x86::X86) -> Keep {
     if !APIC.load(Ordering::Relaxed) {
         return None;
     }
-    #[cfg(feature = "dev-pc-apic")]
+    #[cfg(feature = "dev-pc")]
     {
         use rsemu::core::device::Device;
         let apic = rsemu::dev::pc::apic::LocalApic::default_device();
@@ -564,10 +564,10 @@ fn wire_apic(cpu: &rsemu::cpu::x86::X86) -> Keep {
         cpu.attach_local_controller("intr", Arc::downgrade(&intc));
         Some(intc)
     }
-    #[cfg(not(feature = "dev-pc-apic"))]
+    #[cfg(not(feature = "dev-pc"))]
     {
         let _ = cpu;
-        panic!("--apic needs a build with the `dev-pc-apic` feature");
+        panic!("--apic needs a build with the `dev-pc` feature");
     }
 }
 

@@ -189,10 +189,7 @@ full = [
     "trace",
     "display-png",
     "demo",
-    "dev-nes-cart",
-    "dev-nes-apu",
-    "dev-nes-io",
-    "dev-nes-ppu",
+    "dev-nes",
     "machine-nes",
     "dev-apple1",
     "machine-apple1",
@@ -379,12 +376,8 @@ full = [
     "machine-k210",
     "machine-m5stickv",
     "machine-maix-amigo",
-    "dev-snes-cart",
-    "dev-snes-scpu",
+    "dev-snes",
     "machine-snes",
-    "dev-snes-dsp",
-    "dev-snes-ppu",
-    "dev-snes-apu",
     "cpu-z80",
     "machine-z80-mini",
     "machine-usb-mini",
@@ -399,12 +392,7 @@ full = [
     "machine-sms",
     "cpu-x86",
     "dev-pc",
-    "dev-pc-apic",
-    "dev-pc-hpet",
-    "dev-pc-debugcon",
-    "dev-pc-video",
     "dev-pc-pci",
-    "dev-pc-floppy",
     "dev-q35",
     "dev-ata-disk",
     "dev-ata-atapi",
@@ -446,19 +434,9 @@ full = [
     "machine-m68k-mini",
     "dev-mac",
     "dev-amiga",
-    "dev-amiga-paula",
     "dev-amiga-floppy",
-    "dev-amiga-denise",
-    "dev-amiga-agnus",
-    "dev-amiga-keyboard",
-    "dev-amiga-mouse",
-    "dev-amiga-akiko",
-    "dev-amiga-cdrom",
-    "dev-amiga-cd32pad",
     "dev-amiga-gayle",
     "dev-amiga-ide",
-    "dev-amiga-ramsey",
-    "dev-amiga-sdmac",
     "machine-amiga-a500",
     "machine-amiga-a600",
     "machine-amiga-a1200",
@@ -466,7 +444,6 @@ full = [
     "machine-amiga-a4000",
     "machine-amiga-a4000t",
     "machine-amiga-cd32",
-    "dev-amiga-rtc",
     "machine-amiga-a500plus",
     "dev-net",
     "dev-ne2000",
@@ -679,8 +656,7 @@ demo = [
     # an interpreter in a tab and this is the path every fetch and load takes.
     "ram-wide",
     "machine-nes",
-    "dev-nes-ppu",
-    "dev-nes-apu",
+    "dev-nes",
     "machine-apple1",
     "machine-beneater",
     "machine-spi-panel",
@@ -690,22 +666,34 @@ demo = [
     "fw-pcbios",
 ]
 
+# The NES's chips, one feature for all of them -- crates.io caps a crate at
+# 300 features. `no_std + alloc`, no dependencies:
+#
 # NES cartridges (src/dev/cart): iNES and NES 2.0 image parsing, the
 # `Cartridge` type, and NROM (iNES mapper 0) as a device that maps PRG ROM,
 # CHR ROM/RAM and the nametable mirroring into `core::space`. `no_std + alloc`
 # and dependency-free; a `machine-nes` build needs it, nothing else does.
-dev-nes-cart = []
-
+#
+# The NES console's own I/O (src/dev/nes): the two controller ports at
+# $4016/$4017 with the OUT0 latch and their 8-bit shift registers, and the OAM
+# DMA unit at $4014. Neither belongs to the CPU, the PPU, the APU or the
+# cartridge, so neither is gated with them. `no_std + alloc`, no dependencies.
+# The DMA unit is a single arbiter serving both halves of the RP2A03 -- OAM
+# DMA at $4014 and the DMC's sample fetch -- and the DMC half is the APU's.
+#
+# The NES / Famicom picture processing unit (RP2C02): the per-dot rendering
+# pipeline, $2000-$2007 with their quirks, the two-phase sprite evaluation and
+# NMI generation.
+#
 # The NES APU (RP2A03 audio): two pulse channels with sweep, triangle, noise,
 # the DMC with its CPU-stalling sample fetch, the frame counter and its IRQ, and
-# the non-linear mixer. `no_std`, no floats in the time path. Pulls in nothing —
-# a NES build enables this plus a 6502 and a PPU.
+# the non-linear mixer. No floats in the time path.
 #
 # It also selects this chip's adapter in `host::audio` (`host/audio/nes.rs`),
 # which is what turns those samples into something a `.wav` or a browser can
 # play. The seam itself is not gated: like `host::display` it always compiles,
 # and the WAV writer needs no dependency to gate.
-dev-nes-apu = []
+dev-nes = []
 
 # WebAssembly bindings (src/wasm.rs): plain C-ABI exports plus embedder-supplied
 # imports, following purecrypto's browser convention. Deliberately no
@@ -752,40 +740,24 @@ wasm = ["std"]
 #       --features std,wasm-threads
 wasm-threads = ["std"]
 
-# The NES console's own I/O (src/dev/nes): the two controller ports at
-# $4016/$4017 with the OUT0 latch and their 8-bit shift registers, and the OAM
-# DMA unit at $4014. Neither belongs to the CPU, the PPU, the APU or the
-# cartridge, so neither is gated with them. `no_std + alloc`, no dependencies.
-# Depends on `dev-nes-apu` because the RP2A03's DMA unit is a single arbiter
-# serving both halves of the chip -- OAM DMA at $4014 and the DMC's sample
-# fetch -- and the DMC half is the APU's. Splitting the arbiter to break the
-# dependency would model the silicon less accurately, not more.
-dev-nes-io = ["dev-nes-apu"]
-
-# The NES / Famicom picture processing unit (RP2C02): the per-dot rendering
-# pipeline, $2000-$2007 with their quirks, the two-phase sprite evaluation and
-# NMI generation. `machine-nes` will require it; on its own it is enough to run
-# PPU conformance work against. `no_std + alloc`, no dependencies.
-dev-nes-ppu = []
-
 # The NTSC NES as a machine (machines/nes-ntsc.machine plus the classes it
 # names). A machine is a feature set (ROADMAP.md §3), so this is the feature
 # that makes `rsemu machines` list a NES and `rsemu run nes-ntsc --cart x.nes`
 # work. Adds no dependencies; it is the components plus one data file.
 #
-# `dev-nes-ppu` is not optional here even though a headless CPU-only NES is a
+# The PPU is not optional here even though a headless CPU-only NES is a
 # coherent idea: machines/nes-ntsc.machine names `nes.ppu`, so without it the
 # machine does not realize at all — `unknown device class` at build time, not a
 # picture-less console. The feature sweep only `cargo check`s, so a build that
 # compiled and then failed the moment anyone ran it went unnoticed.
-machine-nes = ["cpu-mos6502", "dev-nes-cart", "dev-nes-io", "dev-nes-ppu"]
+machine-nes = ["cpu-mos6502", "dev-nes"]
 
 # The Super Nintendo as a machine (machines/snes-ntsc.machine and
 # machines/snes-pal.machine plus the classes they name): the 5A22 -- a 65C816
 # with its on-chip peripherals -- the S-PPU, the audio unit (SPC700 + S-DSP),
 # WRAM and a LoROM/HiROM/ExHiROM cartridge. `rsemu run snes-ntsc --media
 # cart=game.sfc`. docs/platforms/snes.md has the account. Adds no dependencies.
-machine-snes = ["dev-snes-scpu", "dev-snes-cart", "dev-snes-apu"]
+machine-snes = ["dev-snes"]
 
 # The Apple 1's chips (src/dev/apple1): the MC6821 PIA as that board wires it —
 # keyboard on port A, a 40x24 character terminal on port B — the 256-byte
@@ -4217,7 +4189,7 @@ machine-xhci-mini = ["cpu-riscv", "dev-riscv", "dev-usb-xhci", "dev-usb-msd"]
 # **No processor**, for the reason `nvme-mini` has none: every register is
 # reached through an address space and a test drives those directly, so a core
 # would mean shipping firmware and would prove nothing more about the transport.
-machine-xhci-pci-mini = ["dev-usb-xhci-pci", "dev-usb-hid", "dev-pc-pci", "dev-pc-video"]
+machine-xhci-pci-mini = ["dev-usb-xhci-pci", "dev-usb-hid", "dev-pc-pci", "dev-pc"]
 
 # The `hub-mini` board (machines/hub-mini.machine plus the classes it names):
 # `usb-mini` with a **hub** inserted between the EHCI and the disk, and nothing
@@ -4244,7 +4216,7 @@ cpu-sm83 = []
 # cycle-accurate interpreter over all 256 opcodes -- MUL/DIV with the documented
 # overflow result, DAA/DAS, TCALL/PCALL, the one-bit instructions, SLEEP/STOP --
 # with every dummy read and internal cycle SingleStepTests/spc700 records. The
-# interpreter is generic over a per-cycle `Bus`, so the S-SMP (dev-snes-apu)
+# interpreter is generic over a per-cycle `Bus`, so the S-SMP (dev-snes)
 # embeds it directly; `cpu.spc700` is the standalone device over an address
 # space. A disassembler is generated from the same table. `no_std + alloc`, no
 # dependencies.
@@ -4260,42 +4232,15 @@ cpu-spc700 = []
 # reports its result. `no_std + alloc` and dependency-free.
 dev-gb = []
 
+# The SNES's chips (src/dev/snes), one feature for all of them -- crates.io
+# caps a crate at 300 features. `no_std + alloc`, no dependencies beyond the
+# two CPU cores the S-CPU and the S-SMP embed:
+#
 # The SNES cartridge (src/dev/snes/cart.rs): the ROM and battery SRAM behind
 # the A-bus, decoded LoROM, HiROM or ExHiROM by the internal header (scored,
 # since images carry no flag saying which header is real) or by `map`. Written
 # from nocash fullsnes and the SNESdev wiki. `no_std + alloc`, no dependencies.
-dev-snes-cart = []
-
-# The SNES S-DSP (src/dev/snes/dsp.rs): the sound generator in the audio unit.
-# Eight voices of BRR sample decoding with the four filters and the hardware's
-# 15-bit wraparound, the 512-entry Gaussian interpolator with its overflow,
-# pitch modulation, the noise LFSR, ADSR and GAIN envelopes on the shared rate
-# counter, the KON/KOFF poll and its five-sample delay, and the echo unit: a
-# ring buffer in audio RAM, the 8-tap FIR, feedback and the write-disable flag.
-# Scheduled on fullsnes's 32-slot per-sample timeline; integer arithmetic only.
-# Exposes the `SDsp` seam the S-SMP drives. `no_std + alloc`, no dependencies.
-dev-snes-dsp = []
-
-# The SNES S-PPU (src/dev/snes/ppu): the 5C77/5C78 pair behind $2100-$213F on
-# the B-bus -- 64 KiB VRAM, CGRAM and OAM with their access latches, BG modes
-# 0-7 (offset-per-tile, hires, mode 7 and EXTBG), sprites with the 32/34
-# per-line limits, mosaic, both windows, main/sub screens and colour math,
-# interlace up to 512x478, and the beam timing (long dots, the short and long
-# lines) as vblank/hblank levels plus a published beam handle the S-CPU builds
-# NMI, H/V IRQ and the counter latch on. Written from nocash fullsnes and the
-# SNESdev wiki. `no_std + alloc`, no dependencies.
-dev-snes-ppu = []
-
-# The SNES S-SMP (src/dev/snes/apu.rs, class `snes.apu`): the audio unit's
-# processor side. Contains the SPC700 (cpu-spc700) with 64 KiB of audio RAM,
-# the $F0-$FF registers, the three timers on their 8 kHz / 64 kHz prescalers,
-# the four CPU ports (region `cpuio`, mapped at $2140-$217F), and a clean-room
-# boot ROM written from the documented upload protocol -- Nintendo's is not
-# shipped; an optional `ipl` media property takes a real dump. Drives the S-DSP
-# through `dsp_seam::SDsp`, constructing dev-snes-dsp's chip, and publishes
-# 32 kHz stereo to `host::audio::snes`. `no_std + alloc`, no dependencies.
-dev-snes-apu = ["cpu-spc700", "dev-snes-dsp"]
-
+#
 # The SNES S-CPU's on-chip peripherals (src/dev/snes/scpu.rs, class
 # `snes.scpu`): the 5A22's registers at $4200-$421F and $4016/$4017 -- NMI and
 # the H/V timer IRQ, the multiplier and divider, the automatic and manual
@@ -4304,7 +4249,34 @@ dev-snes-apu = ["cpu-spc700", "dev-snes-dsp"]
 # access-timing provider and `/RDY` gate. Times its events by the S-PPU's
 # beam. Plus the SNES pad seam (src/dev/snes/input.rs). Written from nocash
 # fullsnes and the SNESdev wiki. `no_std + alloc`, no dependencies.
-dev-snes-scpu = ["cpu-w65c816", "dev-snes-ppu"]
+#
+# The SNES S-PPU (src/dev/snes/ppu): the 5C77/5C78 pair behind $2100-$213F on
+# the B-bus -- 64 KiB VRAM, CGRAM and OAM with their access latches, BG modes
+# 0-7 (offset-per-tile, hires, mode 7 and EXTBG), sprites with the 32/34
+# per-line limits, mosaic, both windows, main/sub screens and colour math,
+# interlace up to 512x478, and the beam timing (long dots, the short and long
+# lines) as vblank/hblank levels plus a published beam handle the S-CPU builds
+# NMI, H/V IRQ and the counter latch on. Written from nocash fullsnes and the
+# SNESdev wiki. `no_std + alloc`, no dependencies.
+#
+# The SNES S-SMP (src/dev/snes/apu.rs, class `snes.apu`): the audio unit's
+# processor side. Contains the SPC700 (cpu-spc700) with 64 KiB of audio RAM,
+# the $F0-$FF registers, the three timers on their 8 kHz / 64 kHz prescalers,
+# the four CPU ports (region `cpuio`, mapped at $2140-$217F), and a clean-room
+# boot ROM written from the documented upload protocol -- Nintendo's is not
+# shipped; an optional `ipl` media property takes a real dump. Drives the S-DSP
+# through `dsp_seam::SDsp`, constructing the S-DSP's chip, and publishes
+# 32 kHz stereo to `host::audio::snes`. `no_std + alloc`, no dependencies.
+#
+# The SNES S-DSP (src/dev/snes/dsp.rs): the sound generator in the audio unit.
+# Eight voices of BRR sample decoding with the four filters and the hardware's
+# 15-bit wraparound, the 512-entry Gaussian interpolator with its overflow,
+# pitch modulation, the noise LFSR, ADSR and GAIN envelopes on the shared rate
+# counter, the KON/KOFF poll and its five-sample delay, and the echo unit: a
+# ring buffer in audio RAM, the 8-tap FIR, feedback and the write-disable flag.
+# Scheduled on fullsnes's 32-slot per-sample timeline; integer arithmetic only.
+# Exposes the `SDsp` seam the S-SMP drives. `no_std + alloc`, no dependencies.
+dev-snes = ["cpu-spc700", "cpu-w65c816"]
 
 # The Game Boy as a machine (machines/gameboy.machine plus the classes it
 # names). `rsemu run gameboy --cart tetris.gb`. Phase 4's genericity proof:
@@ -4361,8 +4333,11 @@ cpu-x86 = ["float"]
 # IBM PC/AT Technical Reference, the Intel and Motorola data sheets and Ralf
 # Brown's Interrupt List; no emulator source was consulted (ROADMAP.md §1).
 # `no_std + alloc`, no dependencies.
-dev-pc = []
-
+#
+# And the rest of the PC's own devices, which are one feature with the
+# chips above rather than a feature each -- crates.io caps a crate at 300
+# features. `dev-medium` comes with them for the floppy drive:
+#
 # The PC's APIC pair (src/dev/pc/apic and src/dev/pc/ioapic): a **local APIC**
 # per processor -- the register page, the priority registers, the local vector
 # table, the end-of-interrupt, the spurious vector, the APIC timer in one-shot
@@ -4375,19 +4350,16 @@ dev-pc = []
 # and what phase 7's ">= 2 vCPUs" gate rests on. Written from Intel SDM Volume
 # 3A chapter 10, the 82093AA I/O APIC datasheet and the MultiProcessor
 # Specification, cited by section; no emulator source was consulted
-# (ROADMAP.md §1). Needs `dev-pc`.
-dev-pc-apic = ["dev-pc"]
-
+# (ROADMAP.md §1).
+#
 # The PC's high precision event timer (src/dev/pc/hpet): the capability and
 # configuration registers, a 64-bit main counter, and three comparators with
 # one-shot and periodic modes, level and edge interrupts, and the legacy
 # replacement route. The counter's femtosecond period is a declared property and
 # an exact integer -- the device counts its own clock domain's ticks and never
 # converts one to a second (CLAUDE.md, "no floats in the time path"). Written
-# from the Intel IA-PC HPET Specification rev 1.0a, cited by section. Needs
-# `dev-pc`.
-dev-pc-hpet = ["dev-pc"]
-
+# from the Intel IA-PC HPET Specification rev 1.0a, cited by section.
+#
 # The hypervisor debug console (src/dev/pc/debugcon): one byte-wide I/O port,
 # conventionally 0x402, that answers 0xe9 to a read and takes a character on
 # every write. That is the whole protocol, and it is what EDK II's
@@ -4400,9 +4372,8 @@ dev-pc-hpet = ["dev-pc"]
 # answer when a firmware goes quiet (docs/platforms/q35-uefi.md). The log goes
 # to a named character port, so `--console debug` or a `CharPort` in a test
 # catches it. Established from EDK II (BSD-2-Clause-Patent, a permitted
-# reference), not from any emulator source. Needs `dev-pc`.
-dev-pc-debugcon = ["dev-pc"]
-
+# reference), not from any emulator source.
+#
 # The PC's display side (src/dev/pc/video): a display adapter in two register
 # files, picked by the `model` property. `6845` is an MC6845-derived CRTC with
 # the attribute-plus-character text buffer at 0xb8000 -- text mode only, which
@@ -4414,8 +4385,15 @@ dev-pc-debugcon = ["dev-pc"]
 # docs/devices/pc-video.md. Either way the picture comes out on the
 # `host::display` scanout seam, so a `--screenshot` and the browser demo see
 # what the guest drew. Written from the IBM VGA Technical Reference and
-# FreeVGA; no emulator source was consulted (ROADMAP.md §1). Needs `dev-pc`.
-dev-pc-video = ["dev-pc"]
+# FreeVGA; no emulator source was consulted (ROADMAP.md §1).
+#
+# The PC's floppy controller (src/dev/pc/fdc): a NEC uPD765A as the AT wires
+# it, with the command phases, the result phases, seek and interrupt handling,
+# and both DMA and non-DMA data transfer, handing bytes to the 8237A above.
+# `dev-medium` because a diskette is removable: the drive publishes
+# `ExportId::REMOVABLE_MEDIA` so the monitor's `media`, `insert` and `eject`
+# reach it the same way they reach every other drive in the tree.
+dev-pc = ["dev-medium"]
 
 # The PC's PCI host bridge (src/dev/pc/pmc): an Intel 82441FX, the north bridge
 # of the 440FX PCIset, and with it the thing every current PC firmware asks a
@@ -4442,16 +4420,6 @@ dev-pc-video = ["dev-pc"]
 # anything about the board. Written from the PCI Local Bus Specification Rev
 # 2.1 §6.2.5.1, §6.2.5.2 and Appendix D. Needs `bus-pci` and `dev-pc`.
 dev-pc-pci = ["dev-pc", "bus-pci"]
-
-# The PC's floppy controller (src/dev/pc/fdc): a NEC uPD765A as the AT wires
-# it, with the command phases, the result phases, seek and interrupt handling,
-# and both DMA and non-DMA data transfer. Needs `dev-pc` for the DMA controller
-# it hands bytes to.
-#
-# `dev-medium` because a diskette is removable: the drive publishes
-# `ExportId::REMOVABLE_MEDIA` so the monitor's `media`, `insert` and `eject`
-# reach it the same way they reach every other drive in the tree.
-dev-pc-floppy = ["dev-pc", "dev-medium"]
 
 # The q35 chipset (src/dev/q35): an Intel 82Q35 (G)MCH and an ICH9 LPC bridge,
 # which is what a machine needs before a firmware or an operating system written
@@ -4683,7 +4651,7 @@ dev-medium = []
 # block device in the tree has one, `disc` is what those bytes *are* and only a
 # CD needs it. A `riscv-virt` build has a `virtio.blk` and no business compiling
 # the Red Book. Two devices use it and share no bus -- `dev-ata-atapi`, a packet
-# device on an ATA cable or a Serial ATA port, and `dev-amiga-cdrom`, the CD32's
+# device on an ATA cable or a Serial ATA port, and `dev-amiga`'s CD32
 # mechanism behind Akiko -- so neither may own it and neither depends on the
 # other. Written from ECMA-130 and ECMA-119, cited by clause; no emulator source
 # consulted. Implies `dev-medium`. `no_std + alloc`, no `unsafe`, no
@@ -4924,11 +4892,7 @@ machine-nvme-mini = ["dev-nvme", "dev-pc-pci"]
 machine-pc-at = [
   "cpu-x86",
   "dev-pc",
-  "dev-pc-apic",
-  "dev-pc-hpet",
   "dev-pc-pci",
-  "dev-pc-video",
-  "dev-pc-floppy",
   "dev-pc-ide",
   "dev-ata-disk",
   "dev-ata-atapi",
@@ -4962,7 +4926,7 @@ machine-pc-at-smp = ["machine-pc-at"]
 # the master 8259A reaches `LINT0` directly rather than through an IMCR, so this
 # board is in virtual-wire mode from the first instruction. Adds no
 # dependencies.
-machine-pc-apic = ["cpu-x86", "dev-pc", "dev-pc-apic", "dev-pc-hpet"]
+machine-pc-apic = ["cpu-x86", "dev-pc"]
 
 # The q35 board (machines/q35.machine): the same legacy device set `pc-at` has,
 # behind an ICH9 south bridge and an 82Q35 north bridge instead of a 440FX, with
@@ -4976,10 +4940,8 @@ machine-q35 = [
   "cpu-x86",
   "dev-q35",
   "dev-uart-ns16550",
-  "dev-pc-apic",
-  "dev-pc-hpet",
+  "dev-pc",
   "dev-pc-pci",
-  "dev-pc-video",
   "dev-pc-ide",
   "dev-ata-disk",
   "dev-ata-atapi",
@@ -5003,8 +4965,7 @@ machine-q35-linux = [
   "cpu-x86",
   "dev-q35",
   "dev-uart-ns16550",
-  "dev-pc-apic",
-  "dev-pc-hpet",
+  "dev-pc",
   "dev-linuxboot",
   "dev-nvme",
 ]
@@ -5031,9 +4992,9 @@ machine-q35-linux-smp = ["machine-q35-linux"]
 # No video adapter, no IDE, no 8237As and no generated ACPI tables: a UEFI
 # firmware publishes its own tables and reaches its disks through PCI, and the
 # console is the 16550 EDK II puts a terminal on -- plus, on a character port of
-# its own, the `dev-pc-debugcon` at 0x402 that the firmware writes its whole
+# its own, the debug console at 0x402 that the firmware writes its whole
 # `DEBUG()` log to. What it gets you over `machine-q35` is `dev-flash-cfi`,
-# `dev-pc-debugcon` and `dev-nvme` -- the last because a firmware with nowhere
+# the debug console and `dev-nvme` -- the last because a firmware with nowhere
 # to look for an operating system is a firmware that stops at its own shell,
 # and EDK II's `NvmExpressDxe` is the storage driver that binds on a class code
 # and polls, so a namespace is reachable with nothing on the board wired for
@@ -5042,9 +5003,7 @@ machine-q35-uefi = [
   "cpu-x86",
   "dev-q35",
   "dev-uart-ns16550",
-  "dev-pc-apic",
-  "dev-pc-hpet",
-  "dev-pc-debugcon",
+  "dev-pc",
   "dev-flash-cfi",
   "dev-nvme",
 ]
@@ -5284,8 +5243,9 @@ machine-m68k-mini = ["cpu-m68k"]
 # Adds no dependencies and is `no_std + alloc`.
 dev-mac = []
 
-# The Amiga board classes (src/dev/amiga): the custom-chip register space at
-# $DFF000, the `OVL` overlay, and the 8520 address decode, and nothing else.
+# The Amiga (src/dev/amiga): the board classes and the custom chips that sit on
+# them. The board classes are the custom-chip register space at $DFF000, the
+# `OVL` overlay, and the 8520 address decode.
 # `amiga.custom` owns the decode -- 256 word registers in 512 bytes, transcribed
 # from Appendix B of the Amiga Hardware Reference Manual with each entry's
 # owning chip, access direction and copper privilege -- and publishes a
@@ -5296,13 +5256,16 @@ dev-mac = []
 # which is how a 68000 finds a reset vector on a machine whose RAM holds
 # nothing. `amiga.cia-decode` is the board's half of an 8520: register select on
 # A8-A11 and one byte lane of the data bus, so a decode-free CIA model plugs in
-# unchanged. **No chipset**: Agnus, Denise, Paula and the 8520 CIAs are not
-# here, and the register space counts every access it could not route so how
-# much is missing is a number rather than a guess. Written from the hardware
-# manual; no Amiga emulator source was consulted, because they are all copyleft
-# (ROADMAP.md 1). Adds no dependencies and is `no_std + alloc`.
-dev-amiga = []
-
+# unchanged. The 8520 CIAs are not here (`dev-mos8520`), and the register
+# space counts every access it could not route so how much is missing is a
+# number rather than a guess. Written from the hardware manual; no Amiga
+# emulator source was consulted, because they are all copyleft (ROADMAP.md 1).
+# `no_std + alloc`; it pulls in `dev-disc` and `dev-wd33c93` for the CD32's
+# drive and the A3000's SCSI port below, and no crates.
+#
+# The chips are one feature with the board classes rather than a feature each
+# -- crates.io caps a crate at 300 features:
+#
 # Paula (src/dev/amiga/paula.rs), the Amiga custom chip that owns INTENA and
 # INTREQ: every interrupt in the machine -- both CIAs included -- reaches the
 # 68000 through it as an encoded level on ipl0-ipl2, with the SET/CLR writes,
@@ -5316,27 +5279,8 @@ dev-amiga = []
 # every 32 colour clocks, channels 0 and 3 to the left output and 1 and 2 to
 # the right, which is chapter 5's wiring, converted to a host rate by
 # `host::audio::amiga` (compiled by this feature too). Written from the manual;
-# no emulator source consulted. Implies `dev-amiga`, whose register bus it
-# attaches to. `no_std + alloc`, no dependencies.
-dev-amiga-paula = ["dev-amiga"]
-
-# An Amiga floppy drive (src/dev/amiga/floppy.rs): the mechanism the two CIAs
-# drive -- the motor flop clocked by select, step and direction with the
-# refusal to step past track 0, side select, the disk-change flop that only a
-# step with a disk in clears, RDY*/TK0*/WPRO*/CHNG* as open-collector outputs,
-# the 32-bit identification word on RDY* with the motor off, and an index
-# pulse once a revolution for CIA-B's FLAG -- and the raw MFM cells under the
-# head, which it hands to Paula's read line and takes back on a write. A disk
-# is an ADF, encoded track by track into the MFM `trackdisk.device` reads --
-# the $4489 sync, the odd/even split, both checksums, the gap -- and decoded back
-# into sectors when a guest writes (src/dev/amiga/adf.rs, from the Amiga ROM
-# Kernel Reference Manual: Devices, Appendix C), or raw MFM tracks of this
-# crate's own layout. A `--drive df0=disk.adf` medium takes the guest's writes
-# back to the file. From the Amiga Hardware Reference Manual's chapter 8 and its
-# Appendix E disk connector. Implies `dev-amiga-paula` and `dev-medium`, the
-# storage seam a write-through disk is. `no_std + alloc`, no dependencies.
-dev-amiga-floppy = ["dev-amiga-paula", "dev-medium"]
-
+# no emulator source consulted.
+#
 # Denise (src/dev/amiga/denise.rs), the Amiga's video output chip: the 32
 # colour registers, single and dual playfields, hold-and-modify and
 # extra-half-brite, BPLCON1 scrolling, the eight sprites with attachment and the
@@ -5347,10 +5291,8 @@ dev-amiga-floppy = ["dev-amiga-paula", "dev-medium"]
 # `ExportId::AMIGA_VIDEO` handle, with sprite DMA arriving as ordinary register
 # writes, and an optional beam-position source so a mid-line write lands
 # mid-line. Written from the Amiga Hardware Reference Manual (chapters 3, 4 and
-# 7, appendices A-C and J); no emulator source consulted. `no_std + alloc`, no
-# dependencies.
-dev-amiga-denise = ["dev-amiga"]
-
+# 7, appendices A-C and J); no emulator source consulted.
+#
 # Agnus (src/dev/amiga/agnus): the chip an Amiga's timing hangs off.
 # `amiga.agnus` is a lazily-advanced device on the colour clock (`clk / 8` of an
 # A500 crystal), one tick per horizontal count, so the beam counters -- PAL and
@@ -5365,13 +5307,9 @@ dev-amiga-denise = ["dev-amiga"]
 # table's timing, and the ECS big-blit registers), and does every DMA
 # transfer: Denise's bitplane lines and fields pushed through its video handle
 # and its sprite words written through the bus, Paula's disk and audio slots
-# served through its port every line, VERTB and BLIT raised in Paula. Implies
-# `dev-amiga-paula` and `dev-amiga-denise`, whose handles it drives -- both
-# links are optional on the board, but the types are not. Written from the
-# Amiga Hardware Reference Manual; no emulator source was consulted. Adds no
-# dependencies and is `no_std + alloc`.
-dev-amiga-agnus = ["dev-amiga", "dev-amiga-paula", "dev-amiga-denise"]
-
+# served through its port every line, VERTB and BLIT raised in Paula. Written
+# from the Amiga Hardware Reference Manual; no emulator source was consulted.
+#
 # The Amiga keyboard (src/dev/amiga/keyboard.rs): `amiga.keyboard`, the
 # documented protocol on KCLK and KDAT rather than the microcontroller inside --
 # each code rotated so the up/down flag goes last and sent active low, 20/20/20
@@ -5382,9 +5320,8 @@ dev-amiga-agnus = ["dev-amiga", "dev-amiga-paula", "dev-amiga-denise"]
 # the record/replay seam as the manual's own raw keycodes through a named host
 # object, so a recorded session replays exactly. From Appendix G and chapter 8
 # of the Amiga Hardware Reference Manual; no emulator source and no keyboard
-# firmware consulted. Implies `dev-amiga`. `no_std + alloc`, no dependencies.
-dev-amiga-keyboard = ["dev-amiga"]
-
+# firmware consulted.
+#
 # The Amiga mouse (src/dev/amiga/mouse.rs): `amiga.mouse`, host motion turned
 # into quadrature transitions on the game port's four counter pins at a rate a
 # real mouse reaches -- so Denise's JOY0DAT counters count, wrap and show the
@@ -5393,9 +5330,8 @@ dev-amiga-keyboard = ["dev-amiga"]
 # and the right and middle buttons on Paula's pot pins, each applied after the
 # motion posted before it. Through the record/replay seam as a named host
 # object. From the Amiga Hardware Reference Manual; no emulator source
-# consulted. Implies `dev-amiga`. `no_std + alloc`, no dependencies.
-dev-amiga-mouse = ["dev-amiga"]
-
+# consulted.
+#
 # Akiko (src/dev/amiga/akiko.rs), the CD32's gate array: `amiga.akiko`, the
 # register file at $B80000 -- the identification longword, the chunky-to-planar
 # corner-turn memory (32 chunky pixels in, eight planar longwords out), the
@@ -5404,9 +5340,8 @@ dev-amiga-mouse = ["dev-amiga"]
 # Written from the *Amiga CD32 Developer Notes* (Revision 3), the I2C
 # specification and the 24C08 data sheet, and black-box observation of the
 # user's own CD32 ROM; no emulator source and no FPGA reimplementation was
-# consulted. Implies `dev-amiga`. `no_std + alloc`, no dependencies.
-dev-amiga-akiko = ["dev-amiga"]
-
+# consulted.
+#
 # The CD32's CD-ROM drive (src/dev/amiga/cdrom.rs): `amiga.cd`, the
 # double-speed mechanism Akiko's controller talks to. A disc is an image on a
 # media slot -- 2048-byte Mode 1 user data, which is what an ISO 9660 image
@@ -5414,12 +5349,10 @@ dev-amiga-akiko = ["dev-amiga"]
 # the frame. The table of contents is synthesised from the image: one data
 # track. No audio track, no subcode, no CD+G. Written from ECMA-130 (the Red
 # Book's sector and frame layout as ECMA restates it), ECMA-119 (ISO 9660) and
-# the *Amiga CD32 Developer Notes*; no emulator source consulted. Implies
-# `dev-amiga` and `dev-disc`, the bus-neutral disc model (and with it
-# `dev-medium`, the media seam). `no_std + alloc`, no
-# dependencies.
-dev-amiga-cdrom = ["dev-amiga", "dev-disc"]
-
+# the *Amiga CD32 Developer Notes*; no emulator source consulted. It is why
+# this feature pulls in `dev-disc`, the bus-neutral disc model (and with it
+# `dev-medium`, the media seam).
+#
 # The CD32 joypad (src/dev/amiga/cd32pad.rs): `amiga.cd32-pad`, the eleven
 # button controller on a nine-pin port. Held as an ordinary two-button
 # joystick it is one; when the machine pulls pin 5 low the pad's shift
@@ -5428,8 +5361,59 @@ dev-amiga-cdrom = ["dev-amiga", "dev-disc"]
 # pad from a joystick. Host buttons arrive through the record/replay seam.
 # Written from the *Amiga CD32 Developer Notes* and the *Amiga Hardware
 # Reference Manual* (3rd ed.) chapter 8 and Appendix A; no emulator source
-# consulted. Implies `dev-amiga`. `no_std + alloc`, no dependencies.
-dev-amiga-cd32pad = ["dev-amiga"]
+# consulted.
+#
+# Ramsey, the A3000's memory controller (src/dev/amiga/ramsey.rs), as software
+# can see it: two registers, the control register at $DE0003 and the version
+# register at $DE0043. Everything the chip actually *does* -- DRAM refresh,
+# static-column page detection, 68030 burst cycles -- is a timing detail an
+# emulator whose RAM answers in no time has no use for; what is not optional is
+# that Kickstart's memory-sizing routine writes the three mode bits and spins
+# until they read back, so a board without this register never reaches `exec`.
+# Written from *The A3000+ System Specification* section 2.2 (Table 2-2), which
+# also gives the A3000's own version code $0D; no emulator source, no AROS
+# source and no Kickstart disassembly was consulted (ROADMAP.md §1).
+#
+# An A500+'s battery-backed clock (src/dev/amiga/rtc.rs): `amiga.rtc`, the Oki
+# MSM6242B the board decodes at $DC0000, a 4-bit register every four bytes --
+# BCD date and time counted from its own 32.768 kHz domain, HOLD/BUSY, the
+# 30-second adjust, the interrupt flag and its periods, REST/STOP and 12/24
+# hours, from the Oki data sheet. It starts at the `time` property and never
+# reads the host's clock.
+#
+# The A3000's Super DMAC (src/dev/amiga/sdmac.rs): the board's half of its SCSI
+# port, which is the half that is not the WD33C93A. Commodore mapped the SCSI
+# chip's two registers *inside* the DMA controller's own register space, so one
+# window at $DD0000 covers both parts: the DMAC's longword registers -- WTC,
+# CONTR, ACR, ISTR and the four strobes ST_DMA, SP_DMA, FLUSH and CLR_INT --
+# and, at $DD0040/$DD0047/$DD0049, the controller's Address and indirect
+# registers passed straight through. The DMA path is a bus master: a data phase
+# moves between the SCSI chip and 32-bit memory at ACR, in the direction
+# CONTR's DMADIR bit picks, and ISTR is a live view of the WD33C93's interrupt
+# line gated by INTENA. The FIFO is not modelled -- every byte reaches memory in
+# the call that carried it -- so FE reads 1, FF reads 0 and FLUSH has nothing to
+# do; the module documentation argues why that is safe. Written from *The A3000+
+# System Specification* §2.4 (Tables 2-5 and 2-6); no emulator source, no AROS
+# source and no Kickstart disassembly was consulted (ROADMAP.md §1). It is why
+# this feature pulls in `dev-wd33c93`, the chip behind its window.
+dev-amiga = ["dev-disc", "dev-wd33c93"]
+
+# An Amiga floppy drive (src/dev/amiga/floppy.rs): the mechanism the two CIAs
+# drive -- the motor flop clocked by select, step and direction with the
+# refusal to step past track 0, side select, the disk-change flop that only a
+# step with a disk in clears, RDY*/TK0*/WPRO*/CHNG* as open-collector outputs,
+# the 32-bit identification word on RDY* with the motor off, and an index
+# pulse once a revolution for CIA-B's FLAG -- and the raw MFM cells under the
+# head, which it hands to Paula's read line and takes back on a write. A disk
+# is an ADF, encoded track by track into the MFM `trackdisk.device` reads --
+# the $4489 sync, the odd/even split, both checksums, the gap -- and decoded back
+# into sectors when a guest writes (src/dev/amiga/adf.rs, from the Amiga ROM
+# Kernel Reference Manual: Devices, Appendix C), or raw MFM tracks of this
+# crate's own layout. A `--drive df0=disk.adf` medium takes the guest's writes
+# back to the file. From the Amiga Hardware Reference Manual's chapter 8 and its
+# Appendix E disk connector. Implies `dev-amiga` and `dev-medium`, the
+# storage seam a write-through disk is. `no_std + alloc`, no dependencies.
+dev-amiga-floppy = ["dev-amiga", "dev-medium"]
 
 # Gayle (src/dev/amiga/gayle.rs), the A600's gate array: `amiga.gayle`, the
 # IDE port as the A600 wires it -- two chip selects decoded on A12 at $DA0000,
@@ -5463,37 +5447,6 @@ dev-amiga-gayle = ["dev-amiga", "dev-ata-disk"]
 # `no_std + alloc`, no dependencies.
 dev-amiga-ide = ["dev-amiga", "dev-ata-disk"]
 
-# Ramsey, the A3000's memory controller (src/dev/amiga/ramsey.rs), as software
-# can see it: two registers, the control register at $DE0003 and the version
-# register at $DE0043. Everything the chip actually *does* -- DRAM refresh,
-# static-column page detection, 68030 burst cycles -- is a timing detail an
-# emulator whose RAM answers in no time has no use for; what is not optional is
-# that Kickstart's memory-sizing routine writes the three mode bits and spins
-# until they read back, so a board without this register never reaches `exec`.
-# Written from *The A3000+ System Specification* section 2.2 (Table 2-2), which
-# also gives the A3000's own version code $0D; no emulator source, no AROS
-# source and no Kickstart disassembly was consulted (ROADMAP.md §1). Implies
-# `dev-amiga`. `no_std + alloc`, no dependencies.
-dev-amiga-ramsey = ["dev-amiga"]
-
-# The A3000's Super DMAC (src/dev/amiga/sdmac.rs): the board's half of its SCSI
-# port, which is the half that is not the WD33C93A. Commodore mapped the SCSI
-# chip's two registers *inside* the DMA controller's own register space, so one
-# window at $DD0000 covers both parts: the DMAC's longword registers -- WTC,
-# CONTR, ACR, ISTR and the four strobes ST_DMA, SP_DMA, FLUSH and CLR_INT --
-# and, at $DD0040/$DD0047/$DD0049, the controller's Address and indirect
-# registers passed straight through. The DMA path is a bus master: a data phase
-# moves between the SCSI chip and 32-bit memory at ACR, in the direction
-# CONTR's DMADIR bit picks, and ISTR is a live view of the WD33C93's interrupt
-# line gated by INTENA. The FIFO is not modelled -- every byte reaches memory in
-# the call that carried it -- so FE reads 1, FF reads 0 and FLUSH has nothing to
-# do; the module documentation argues why that is safe. Written from *The A3000+
-# System Specification* §2.4 (Tables 2-5 and 2-6); no emulator source, no AROS
-# source and no Kickstart disassembly was consulted (ROADMAP.md §1). Implies
-# `dev-amiga` and `dev-wd33c93`, the chip behind its window. `no_std + alloc`,
-# no dependencies.
-dev-amiga-sdmac = ["dev-amiga", "dev-wd33c93"]
-
 # The `amiga-a500` board (machines/amiga-a500.machine plus the classes it
 # names): a big-endian 24-bit space, chip RAM at zero behind the `OVL`
 # overlay, the custom chip registers at $DFF000, and a 512 KiB Kickstart socket
@@ -5507,7 +5460,7 @@ dev-amiga-sdmac = ["dev-amiga", "dev-wd33c93"]
 # is on CIA-A's serial port and the mouse in game port 0, both typed and moved
 # through the record/replay seam. It boots a synthetic ROM. Adds no
 # dependencies.
-machine-amiga-a500 = ["cpu-m68k", "dev-amiga-floppy", "dev-amiga-agnus", "dev-amiga-denise", "dev-amiga-keyboard", "dev-amiga-mouse", "dev-mos8520"]
+machine-amiga-a500 = ["cpu-m68k", "dev-amiga-floppy", "dev-amiga", "dev-mos8520"]
 
 # The `amiga-a600` board (machines/amiga-a600.machine): the A500's 68000 and
 # chipset -- Agnus, Denise, Paula, both CIAs, DF0, the keyboard and the mouse
@@ -5516,7 +5469,7 @@ machine-amiga-a500 = ["cpu-m68k", "dev-amiga-floppy", "dev-amiga-agnus", "dev-am
 # Gayle keeps for itself, no trapdoor RAM, no clock and no extended-ROM socket.
 # Kickstart 3.1 boots Workbench 3.1 off an HDF with no floppy. Adds no
 # dependencies.
-machine-amiga-a600 = ["cpu-m68k", "dev-amiga-floppy", "dev-amiga-agnus", "dev-amiga-denise", "dev-amiga-keyboard", "dev-amiga-mouse", "dev-mos8520", "dev-amiga-gayle", "dev-ata-disk"]
+machine-amiga-a600 = ["cpu-m68k", "dev-amiga-floppy", "dev-amiga", "dev-mos8520", "dev-amiga-gayle", "dev-ata-disk"]
 
 # The `amiga-a1200` board (machines/amiga-a1200.machine): the AA chip set --
 # Alice (`revision = "aga"` on amiga.agnus) and Lisa (the same on
@@ -5524,7 +5477,7 @@ machine-amiga-a600 = ["cpu-m68k", "dev-amiga-floppy", "dev-amiga-agnus", "dev-am
 # port on the `hd0` media slot, DF0, both CIAs, the keyboard and the mouse.
 # Eight bitplanes, 256 colours of 24 bits and HAM8; Kickstart 3.1 boots
 # Workbench 3.1 off an HDF with no floppy. Adds no dependencies.
-machine-amiga-a1200 = ["cpu-m68k", "dev-amiga-floppy", "dev-amiga-agnus", "dev-amiga-denise", "dev-amiga-keyboard", "dev-amiga-mouse", "dev-mos8520", "dev-amiga-gayle", "dev-ata-disk"]
+machine-amiga-a1200 = ["cpu-m68k", "dev-amiga-floppy", "dev-amiga", "dev-mos8520", "dev-amiga-gayle", "dev-ata-disk"]
 
 # The `amiga-a3000` board (machines/amiga-a3000.machine): a Commodore Amiga
 # 3000 -- a 68030 at 25 MHz with a 68882 in its coprocessor socket, the
@@ -5536,7 +5489,7 @@ machine-amiga-a1200 = ["cpu-m68k", "dev-amiga-floppy", "dev-amiga-agnus", "dev-a
 # disk the A600 boots off its IDE port, with no floppy. No motherboard fast
 # RAM and no Zorro cards: both windows float, which is a machine Commodore
 # sold. Adds no dependencies.
-machine-amiga-a3000 = ["cpu-m68k", "dev-amiga-floppy", "dev-amiga-agnus", "dev-amiga-denise", "dev-amiga-keyboard", "dev-amiga-mouse", "dev-amiga-rtc", "dev-amiga-ramsey", "dev-mos8520", "dev-amiga-sdmac", "dev-scsi"]
+machine-amiga-a3000 = ["cpu-m68k", "dev-amiga-floppy", "dev-amiga", "dev-mos8520", "dev-scsi"]
 
 # The `amiga-a4000` board (machines/amiga-a4000.machine): a Commodore Amiga
 # 4000 -- a 68040 with its on-chip FPU, the AA chip set (Alice and Lisa), 2 MiB
@@ -5545,7 +5498,7 @@ machine-amiga-a3000 = ["cpu-m68k", "dev-amiga-floppy", "dev-amiga-agnus", "dev-a
 # the A4000's own IDE port at $00DD2020, with an `ata.disk` on the `hd0` media
 # slot. Kickstart 3.1 boots Workbench 3.1 off the same RDB whole disk the A600
 # boots off Gayle's port, with no floppy. Adds no dependencies.
-machine-amiga-a4000 = ["cpu-m68k", "dev-amiga-floppy", "dev-amiga-agnus", "dev-amiga-denise", "dev-amiga-keyboard", "dev-amiga-mouse", "dev-amiga-rtc", "dev-amiga-ramsey", "dev-amiga-ide", "dev-mos8520", "dev-ata-disk"]
+machine-amiga-a4000 = ["cpu-m68k", "dev-amiga-floppy", "dev-amiga", "dev-amiga-ide", "dev-mos8520", "dev-ata-disk"]
 
 # The `amiga-a4000t` board (machines/amiga-a4000t.machine): a Commodore Amiga
 # 4000T -- the A4000's board in a tower, with an NCR 53C710 SCSI I/O processor
@@ -5558,7 +5511,7 @@ machine-amiga-a4000 = ["cpu-m68k", "dev-amiga-floppy", "dev-amiga-agnus", "dev-a
 # board has not got one. Where the chip is and which way round its byte lanes
 # are was settled by recording what the ROM touches; the machine file has the
 # trace and docs/platforms/amiga.md has the long form. Adds no dependencies.
-machine-amiga-a4000t = ["cpu-m68k", "dev-amiga-floppy", "dev-amiga-agnus", "dev-amiga-denise", "dev-amiga-keyboard", "dev-amiga-mouse", "dev-amiga-rtc", "dev-amiga-ramsey", "dev-amiga-ide", "dev-mos8520", "dev-ata-disk", "dev-ncr53c710", "dev-scsi"]
+machine-amiga-a4000t = ["cpu-m68k", "dev-amiga-floppy", "dev-amiga", "dev-amiga-ide", "dev-mos8520", "dev-ata-disk", "dev-ncr53c710", "dev-scsi"]
 
 # The `amiga-cd32` board (machines/amiga-cd32.machine): a Commodore Amiga
 # CD32 -- the A1200's AA chip set and 68EC020 with 2 MiB of chip RAM, a
@@ -5566,16 +5519,7 @@ machine-amiga-a4000t = ["cpu-m68k", "dev-amiga-floppy", "dev-amiga-agnus", "dev-
 # CD-ROM drive on the `cd0` slot and the CD32 joypad on the second controller
 # port. No floppy, no IDE port and no keyboard: the machine has none. With an
 # empty tray the ROM runs its animated boot screen. Adds no dependencies.
-machine-amiga-cd32 = ["cpu-m68k", "dev-amiga-agnus", "dev-amiga-denise", "dev-amiga-akiko", "dev-amiga-cdrom", "dev-amiga-cd32pad", "dev-amiga-mouse", "dev-mos8520"]
-
-# An A500+'s battery-backed clock (src/dev/amiga/rtc.rs): `amiga.rtc`, the Oki
-# MSM6242B the board decodes at $DC0000, a 4-bit register every four bytes --
-# BCD date and time counted from its own 32.768 kHz domain, HOLD/BUSY, the
-# 30-second adjust, the interrupt flag and its periods, REST/STOP and 12/24
-# hours, from the Oki data sheet. It starts at the `time` property and never
-# reads the host's clock. Implies `dev-amiga`. `no_std + alloc`, no
-# dependencies.
-dev-amiga-rtc = ["dev-amiga"]
+machine-amiga-cd32 = ["cpu-m68k", "dev-amiga", "dev-mos8520"]
 
 # The `amiga-a500plus` board (machines/amiga-a500plus.machine): the A500 with
 # the Enhanced Chip Set -- an 8375 Agnus (`revision = "ecs"`, 2 MiB reach) and
@@ -5584,7 +5528,7 @@ dev-amiga-rtc = ["dev-amiga"]
 # parts: BEAMCON0 and the programmable beam, SuperHires, DIWHIGH, DENISEID,
 # and a picture laid out by whatever raster the beam is programmed to. Adds no
 # dependencies.
-machine-amiga-a500plus = ["cpu-m68k", "dev-amiga-floppy", "dev-amiga-agnus", "dev-amiga-denise", "dev-amiga-keyboard", "dev-amiga-mouse", "dev-amiga-rtc", "dev-mos8520"]
+machine-amiga-a500plus = ["cpu-m68k", "dev-amiga-floppy", "dev-amiga", "dev-mos8520"]
 
 # The network seam (src/dev/net/link.rs): what a NIC model is attached to --
 # frames out, frames in **against a virtual tick**, carrier, and a station

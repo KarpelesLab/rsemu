@@ -1003,7 +1003,7 @@ expressions and one build-time token, all of them in `OvmfPkg`
 nothing read back between them. So there is no status register, no busy bit and
 no handshake — a read is a constant and a write is a character, and that is the
 device in its entirety. It is `src/dev/pc/debugcon.rs`, behind
-`dev-pc-debugcon`, mapped by `machines/q35-uefi.machine` at `0x402`.
+`dev-pc`, mapped by `machines/q35-uefi.machine` at `0x402`.
 
 Two consequences worth stating, because both are the reason it is written the
 way it is:

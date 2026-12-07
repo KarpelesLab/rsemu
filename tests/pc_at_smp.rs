@@ -50,11 +50,7 @@
 #![cfg(all(
     feature = "cpu-x86",
     feature = "dev-pc",
-    feature = "dev-pc-apic",
-    feature = "dev-pc-video",
-    feature = "dev-pc-floppy",
     feature = "dev-pc-ide",
-    feature = "dev-pc-hpet",
     feature = "fw-pcbios",
     feature = "machine-pc-at-smp"
 ))]

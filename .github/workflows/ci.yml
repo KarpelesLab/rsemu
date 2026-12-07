@@ -161,7 +161,7 @@ jobs:
             echo "::group::$f"
             # `cargo test`, not `check`: three bugs shipped past a
             # compile-only sweep in one day. `machine-nes` did not imply
-            # `dev-nes-ppu`, and `machine-pc-at` and `machine-gameboy` had
+            # the PPU, and `machine-pc-at` and `machine-gameboy` had
             # media fixtures gated on `std` as well as their own feature --
             # every one of them compiles under every feature set and dies at
             # realize. A sweep that only compiles cannot see that; running the

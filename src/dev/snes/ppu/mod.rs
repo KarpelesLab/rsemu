@@ -1,4 +1,4 @@
-//! The SNES / Super Famicom picture processing unit (`dev-snes-ppu`): the
+//! The SNES / Super Famicom picture processing unit (`dev-snes`): the
 //! S-PPU, which is two chips — PPU1 (5C77) and PPU2 (5C78) — modelled as one
 //! device because nothing outside them can tell where the seam is, except the
 //! two version numbers and the two open-bus latches, which are kept apart.

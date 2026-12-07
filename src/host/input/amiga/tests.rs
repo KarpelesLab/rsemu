@@ -26,7 +26,7 @@ fn the_matrix_table_legends_land_on_their_codes() {
     assert_eq!(rawkey(Keysym::from_ascii(b'B')), RawKey::shift(0x35));
 }
 
-#[cfg(feature = "dev-amiga-keyboard")]
+#[cfg(feature = "dev-amiga")]
 #[test]
 fn keys_the_amiga_lacks_send_nothing() {
     let mut map = AmigaKeyMap::new();
@@ -35,7 +35,7 @@ fn keys_the_amiga_lacks_send_nothing() {
     }
 }
 
-#[cfg(feature = "dev-amiga-keyboard")]
+#[cfg(feature = "dev-amiga")]
 #[test]
 fn a_shifted_character_brings_its_own_shift_unless_one_is_held() {
     use crate::dev::amiga::keyboard::code::KEY_UP;

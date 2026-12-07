@@ -1,7 +1,7 @@
 # `snes.ppu` — the SNES S-PPU
 
 The Super Famicom / SNES picture processing unit: PPU1 (5C77) and PPU2 (5C78),
-modelled as one device. Feature `dev-snes-ppu`, code in `src/dev/snes/ppu/`,
+modelled as one device. Feature `dev-snes`, code in `src/dev/snes/ppu/`,
 host adapter in `src/host/display/snes.rs`.
 
 ## Provenance

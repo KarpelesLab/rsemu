@@ -14,7 +14,7 @@
 //! `machines/tests/amiga-denise.machine` is the board. The firmware is
 //! synthetic and hand-assembled here; nothing from any Kickstart is involved.
 
-#![cfg(all(feature = "cpu-m68k", feature = "dev-amiga-denise"))]
+#![cfg(all(feature = "cpu-m68k", feature = "dev-amiga"))]
 
 use std::sync::Arc;
 

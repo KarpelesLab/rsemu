@@ -1,6 +1,6 @@
 # SNES S-DSP: `SDspChip`
 
-Consumed by: `src/dev/snes/dsp.rs` (feature `dev-snes-dsp`), behind the seam in
+Consumed by: `src/dev/snes/dsp.rs` (feature `dev-snes`), behind the seam in
 `src/dev/snes/dsp_seam.rs`. The chip has no class and no place in the device
 graph. The S-SMP owns it: it forwards `$F2`/`$F3` to `SDsp::read`/`write`,
 calls `SDsp::clock` once per SMP clock with audio RAM, and gets a stereo

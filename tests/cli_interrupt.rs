@@ -174,11 +174,7 @@ fn each_shutdown_signal_ends_a_headless_run_with_a_successful_exit() {
     feature = "cpu-x86",
     feature = "dev-blk",
     feature = "dev-pc",
-    feature = "dev-pc-apic",
-    feature = "dev-pc-video",
-    feature = "dev-pc-floppy",
     feature = "dev-pc-ide",
-    feature = "dev-pc-hpet",
     feature = "fw-pcbios",
     feature = "machine-pc-at"
 ))]

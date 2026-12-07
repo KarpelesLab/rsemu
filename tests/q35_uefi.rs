@@ -97,8 +97,7 @@
 #![cfg(all(
     feature = "cpu-x86",
     feature = "dev-q35",
-    feature = "dev-pc-apic",
-    feature = "dev-pc-hpet",
+    feature = "dev-pc",
     feature = "dev-flash-cfi",
     feature = "machine-q35-uefi"
 ))]

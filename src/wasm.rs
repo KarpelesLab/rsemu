@@ -120,10 +120,10 @@ use crate::core::sync::{Global, LockRank};
 /// comment about the Game Boy's reversed matrix and the Master System's Pause
 /// switch is over there now — with the code that does it.
 #[cfg(any(
-    feature = "dev-nes-io",
+    feature = "dev-nes",
     feature = "dev-gb",
     feature = "dev-sms",
-    feature = "dev-snes-scpu"
+    feature = "dev-snes"
 ))]
 use crate::host::input::Pads;
 
@@ -228,10 +228,10 @@ struct State {
     hosts: Option<alloc::sync::Arc<crate::core::hosts::HostObjects>>,
     /// The pad port the machine's controllers read, if it has any.
     #[cfg(any(
-        feature = "dev-nes-io",
+        feature = "dev-nes",
         feature = "dev-gb",
         feature = "dev-sms",
-        feature = "dev-snes-scpu"
+        feature = "dev-snes"
     ))]
     pad: Option<Pads>,
     /// The sound, resampled to whatever the page's `AudioContext` runs at, if
@@ -272,10 +272,10 @@ impl State {
             keyboard: None,
             hosts: None,
             #[cfg(any(
-                feature = "dev-nes-io",
+                feature = "dev-nes",
                 feature = "dev-gb",
                 feature = "dev-sms",
-                feature = "dev-snes-scpu"
+                feature = "dev-snes"
             ))]
             pad: None,
             audio: None,
@@ -298,10 +298,10 @@ impl State {
     /// ABI ([`rsemu_frame_ptr`]: four bytes a pixel, which is what `ImageData`
     /// holds), so it is fixed here and every adapter converts on capture.
     #[cfg(any(
-        feature = "dev-nes-ppu",
+        feature = "dev-nes",
         feature = "dev-lcdc",
         feature = "dev-gb",
-        feature = "dev-pc-video",
+        feature = "dev-pc",
         feature = "dev-sms"
     ))]
     fn attach_scanout(&mut self, scanout: alloc::boxed::Box<dyn crate::host::display::Scanout>) {
@@ -859,11 +859,11 @@ fn boot_with(index: u32, media: Media) -> u32 {
         // registration lists in `machine::catalog`: a family that is not named
         // here has no picture in a browser, and that is visible by reading the
         // code rather than by booting the machine and seeing black.
-        #[cfg(feature = "dev-nes-ppu")]
+        #[cfg(feature = "dev-nes")]
         if let Err(e) = crate::host::display::nes::capture::install(&mut options) {
             return fail(state, e);
         }
-        #[cfg(feature = "dev-pc-video")]
+        #[cfg(feature = "dev-pc")]
         if let Err(e) = crate::host::display::pc::capture::install(&mut options) {
             return fail(state, e);
         }
@@ -884,7 +884,7 @@ fn boot_with(index: u32, media: Media) -> u32 {
         // as long as anything here ever goes without draining it. Sizing it is
         // the *only* thing this interception changes about the machine, and it
         // is not guest-visible — see `host::audio::nes::capture`.
-        #[cfg(feature = "dev-nes-apu")]
+        #[cfg(feature = "dev-nes")]
         if let Err(e) = crate::host::audio::nes::capture::install(
             &mut options,
             crate::dev::apu::DEFAULT_SAMPLE_BUFFER,
@@ -905,7 +905,7 @@ fn boot_with(index: u32, media: Media) -> u32 {
         }
         // An Amiga's is fixed too — a third of a second, and a PAL frame is
         // sixteen times inside it.
-        #[cfg(feature = "dev-amiga-paula")]
+        #[cfg(feature = "dev-amiga")]
         if let Err(e) = crate::host::audio::amiga::capture::install(&mut options) {
             return fail(state, e);
         }
@@ -917,7 +917,7 @@ fn boot_with(index: u32, media: Media) -> u32 {
 
         let hosts = alloc::sync::Arc::clone(&options.realize.hosts);
 
-        #[cfg(feature = "dev-nes-ppu")]
+        #[cfg(feature = "dev-nes")]
         if let Some(scanout) = crate::host::display::nes::capture::take(&hosts) {
             state.attach_scanout(alloc::boxed::Box::new(scanout));
         }
@@ -925,7 +925,7 @@ fn boot_with(index: u32, media: Media) -> u32 {
         // surface this attaches is only the geometry the card powers up in —
         // `rsemu_frame_width` answers whatever the last capture produced, and
         // the page resizes its canvas from that.
-        #[cfg(feature = "dev-pc-video")]
+        #[cfg(feature = "dev-pc")]
         if state.scanout.is_none()
             && let Some(scanout) = crate::host::display::pc::capture::take_clocked(&hosts, &machine)
         {
@@ -956,7 +956,7 @@ fn boot_with(index: u32, media: Media) -> u32 {
         // Sound goes out as interleaved `f32` in [-1, 1], which is what
         // WebAudio's `AudioBuffer` holds, so the page copies rather than
         // converts.
-        #[cfg(feature = "dev-nes-apu")]
+        #[cfg(feature = "dev-nes")]
         if let Some(source) = crate::host::audio::nes::capture::take(&hosts) {
             state.audio = Some(crate::host::audio::AudioStream::new(
                 alloc::boxed::Box::new(source),
@@ -990,7 +990,7 @@ fn boot_with(index: u32, media: Media) -> u32 {
         }
         // And Paula, whose rate is its colour clock over a constant — the same
         // reason, and the first stereo source with a rational rate.
-        #[cfg(feature = "dev-amiga-paula")]
+        #[cfg(feature = "dev-amiga")]
         if state.audio.is_none()
             && let Some(source) = crate::host::audio::amiga::capture::take(&hosts, &machine)
         {
@@ -1036,10 +1036,10 @@ fn boot_with(index: u32, media: Media) -> u32 {
         // file can hand a device a name and nothing else. Which console's pad
         // it is decides how a host mask reaches its pins — see [`Pads`].
         #[cfg(any(
-            feature = "dev-nes-io",
+            feature = "dev-nes",
             feature = "dev-gb",
             feature = "dev-sms",
-            feature = "dev-snes-scpu"
+            feature = "dev-snes"
         ))]
         {
             state.pad = Pads::take(&hosts);
@@ -1064,10 +1064,10 @@ pub extern "C" fn rsemu_shutdown() {
         state.audio = None;
         state.hosts = None;
         #[cfg(any(
-            feature = "dev-nes-io",
+            feature = "dev-nes",
             feature = "dev-gb",
             feature = "dev-sms",
-            feature = "dev-snes-scpu"
+            feature = "dev-snes"
         ))]
         {
             state.pad = None;
@@ -1391,10 +1391,10 @@ pub extern "C" fn rsemu_set_buttons(port: u32, mask: u32) {
             *slot = mask & 0xfff;
         }
         #[cfg(any(
-            feature = "dev-nes-io",
+            feature = "dev-nes",
             feature = "dev-gb",
             feature = "dev-sms",
-            feature = "dev-snes-scpu"
+            feature = "dev-snes"
         ))]
         if let Some(pad) = state.pad.as_ref() {
             pad.set(port as usize, (mask & 0xfff) as u16);
@@ -1418,10 +1418,10 @@ pub extern "C" fn rsemu_buttons(port: u32) -> u32 {
 pub extern "C" fn rsemu_has_pad() -> u32 {
     with_state(|state| {
         #[cfg(any(
-            feature = "dev-nes-io",
+            feature = "dev-nes",
             feature = "dev-gb",
             feature = "dev-sms",
-            feature = "dev-snes-scpu"
+            feature = "dev-snes"
         ))]
         {
             u32::from(state.pad.is_some())
@@ -1429,10 +1429,10 @@ pub extern "C" fn rsemu_has_pad() -> u32 {
         // A build with no controller device has no pad on any machine, and the
         // export still exists so a page never has to feature-detect.
         #[cfg(not(any(
-            feature = "dev-nes-io",
+            feature = "dev-nes",
             feature = "dev-gb",
             feature = "dev-sms",
-            feature = "dev-snes-scpu"
+            feature = "dev-snes"
         )))]
         {
             let _ = state;
@@ -2845,7 +2845,7 @@ mod tests {
 
     /// A whole machine through the ABI: boot, run frames, get a picture, take
     /// a save state and put it back.
-    #[cfg(all(feature = "machine-nes", feature = "dev-nes-ppu"))]
+    #[cfg(all(feature = "machine-nes", feature = "dev-nes"))]
     #[test]
     fn a_nes_boots_and_draws_through_the_abi() {
         let _one = ONE_MACHINE.lock();
@@ -2884,7 +2884,7 @@ mod tests {
         }
         assert_eq!(rsemu_is_running(), 1);
         assert_eq!(rsemu_has_video(), 1);
-        assert_eq!(rsemu_has_pad(), u32::from(cfg!(feature = "dev-nes-io")));
+        assert_eq!(rsemu_has_pad(), u32::from(cfg!(feature = "dev-nes")));
         assert_eq!(rsemu_frame_width(), 256);
         assert_eq!(rsemu_frame_height(), 240);
         assert_eq!(rsemu_frame_len(), 256 * 240 * 4);
@@ -2907,7 +2907,7 @@ mod tests {
 
         // Buttons reach the console's controller port, not just the module's
         // own record of them: the guest strobes $4016 and reads them back.
-        #[cfg(feature = "dev-nes-io")]
+        #[cfg(feature = "dev-nes")]
         {
             use crate::dev::nes::input::{buttons, pads};
 
@@ -3057,7 +3057,7 @@ mod tests {
     /// machine driven exactly as [`rsemu_run_frames`] drives it, because that
     /// is the cadence a page uses; if pulling audio could ever move
     /// architectural state, this is where it would show.
-    #[cfg(all(feature = "machine-nes", feature = "dev-nes-apu"))]
+    #[cfg(all(feature = "machine-nes", feature = "dev-nes"))]
     #[test]
     fn a_nes_plays_through_the_abi() {
         let _one = ONE_MACHINE.lock();

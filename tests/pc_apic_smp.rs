@@ -65,7 +65,7 @@
 //! §8.4.3 for where a Start-Up leaves a processor, Table 9-1 for what an INIT
 //! resets, and the *MultiProcessor Specification* v1.4 §B.4 for the sequence.
 
-#![cfg(all(feature = "cpu-x86", feature = "dev-pc", feature = "dev-pc-apic"))]
+#![cfg(all(feature = "cpu-x86", feature = "dev-pc"))]
 
 use std::sync::Arc;
 

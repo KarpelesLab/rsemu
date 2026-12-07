@@ -16,13 +16,7 @@
 //!
 //! All three are here, in that order.
 
-#![cfg(all(
-    feature = "cpu-x86",
-    feature = "dev-pc",
-    feature = "dev-pc-video",
-    feature = "dev-pc-floppy",
-    feature = "dev-pc-ide"
-))]
+#![cfg(all(feature = "cpu-x86", feature = "dev-pc", feature = "dev-pc-ide"))]
 
 use std::sync::Arc;
 

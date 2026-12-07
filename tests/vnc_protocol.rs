@@ -26,7 +26,7 @@
 //! protocol comes from RFC 6143, section by section, cited in
 //! `src/host/vnc/proto.rs`.
 
-#![cfg(all(feature = "vnc", feature = "dev-pc-video"))]
+#![cfg(all(feature = "vnc", feature = "dev-pc"))]
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::TcpStream;

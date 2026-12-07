@@ -12,7 +12,7 @@
 //! | Module | Feature | Covers |
 //! | --- | --- | --- |
 //! | [`ahci`] | `dev-ahci` | a Serial ATA host bus adapter: a PCI function that DMA-walks its own command lists |
-//! | [`amiga`] | `dev-amiga`, `dev-amiga-denise` | the Amiga board: the `$DFF000` custom-chip decode and the seam the chips attach to, the `OVL` overlay at address zero, the 8520 address decode, and Denise |
+//! | [`amiga`] | `dev-amiga` | the Amiga board: the `$DFF000` custom-chip decode and the seam the chips attach to, the `OVL` overlay at address zero, the 8520 address decode, and Denise |
 //! | [`mac`] | `dev-mac` | the Macintosh board: the ROM overlay at address zero, a 6522 VIA, the video circuit that reads main memory, and a Z8530 |
 //! | [`apple1`] | `dev-apple1` | the Apple 1's MC6821, its monitor ROM socket, and RSMON |
 //! | [`arm`] | `dev-arm` | the AArch64 `virt` board: a GICv2, a PL011, PSCI's landing place, and the device tree generator |
@@ -26,16 +26,16 @@
 //! | [`mos`] | `dev-mos8520` | MOS Technology peripherals: the 8520 CIA an Amiga has two of |
 //! | [`medium`] | `dev-medium` | what a drive's platter *is*: the storage seam every block device stores its bytes behind |
 //! | [`disc`] | `dev-disc` | what a **CD** is: frame layout, user-data extraction, MSF and a synthesised table of contents, for both drives that hold one |
-//! | [`apu`] | `dev-nes-apu` | the RP2A03 audio half: channels, frame counter, DMC |
-//! | [`cart`] | `dev-nes-cart` | cartridge images and the mappers that decode them |
+//! | [`apu`] | `dev-nes` | the RP2A03 audio half: channels, frame counter, DMC |
+//! | [`cart`] | `dev-nes` | cartridge images and the mappers that decode them |
 //! | [`dfuse`] | `dev-dfuse` | DfuSe (`.dfu`, UM0391) firmware images: the container that carries an address per element, and the loader that honours it |
 //! | [`fdt`] | `dev-fdt` | the flattened device tree *format*: the encoder every board's generator writes through |
 //! | [`flash`] | `dev-flash-cfi`, `dev-flash-spinor` | NOR flash: parallel (CFI) and serial (W25Q on SPI) |
-//! | [`nes`] | `dev-nes-io` | the console's own I/O: controller ports, OAM DMA |
+//! | [`nes`] | `dev-nes` | the console's own I/O: controller ports, OAM DMA |
 //! | [`net`] | `dev-net`, `dev-ne2000`, `net-pktkit` | the network seam, an NE2000 card, and the `pktkit` bridge |
 //! | [`nvme`] | `dev-nvme` | an NVM Express controller: a PCI function that DMA-walks its own queues |
 //! | [`pc`] | `dev-pc` | an IBM PC/AT board's chips: 8259A, 8254, 8042, MC146818, 8237A, the firmware socket |
-//! | [`ppu`] | `dev-nes-ppu` | the RP2C02 picture unit: the per-dot pipeline |
+//! | [`ppu`] | `dev-nes` | the RP2C02 picture unit: the per-dot pipeline |
 //! | [`psram`] | `dev-psram-qspi` | QSPI pseudo-static RAM: an APS6404L-class part, quad frames and tCEM |
 //! | [`lcd`] | `dev-lcdc`, `dev-ssd1306`, `dev-ssd1322`, `dev-ssd16xx`, `dev-st77xx`, `dev-uc81xx`, `dev-ili9488`, `dev-sharp-memlcd` | display controllers: a generic RGB scanout engine, and the device-owned-framebuffer seam every smart panel presents |
 //! | [`dsipanel`] | `dev-dsi-panel` | MIPI DSI panel controllers, the OTM8009A and NT35510: 480×800 of their own frame memory, DCS over a DSI link |
@@ -97,8 +97,8 @@ pub mod apple1;
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-arm")))]
 pub mod arm;
 
-#[cfg(feature = "dev-nes-apu")]
-#[cfg_attr(docsrs, doc(cfg(feature = "dev-nes-apu")))]
+#[cfg(feature = "dev-nes")]
+#[cfg_attr(docsrs, doc(cfg(feature = "dev-nes")))]
 pub mod apu;
 
 #[cfg(feature = "dev-ahci")]
@@ -125,27 +125,16 @@ pub mod disc;
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-blk")))]
 pub mod blk;
 
-#[cfg(feature = "dev-nes-cart")]
-#[cfg_attr(docsrs, doc(cfg(feature = "dev-nes-cart")))]
+#[cfg(feature = "dev-nes")]
+#[cfg_attr(docsrs, doc(cfg(feature = "dev-nes")))]
 pub mod cart;
 
 #[cfg(feature = "dev-gb")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-gb")))]
 pub mod gb;
 
-#[cfg(any(
-    feature = "dev-snes-cart",
-    feature = "dev-snes-dsp",
-    feature = "dev-snes-ppu"
-))]
-#[cfg_attr(
-    docsrs,
-    doc(cfg(any(
-        feature = "dev-snes-cart",
-        feature = "dev-snes-dsp",
-        feature = "dev-snes-ppu"
-    )))
-)]
+#[cfg(feature = "dev-snes")]
+#[cfg_attr(docsrs, doc(cfg(feature = "dev-snes")))]
 pub mod snes;
 
 #[cfg(any(feature = "dev-flash-cfi", feature = "dev-flash-spinor"))]
@@ -163,8 +152,8 @@ pub mod keypad;
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-mos8520")))]
 pub mod mos;
 
-#[cfg(feature = "dev-nes-io")]
-#[cfg_attr(docsrs, doc(cfg(feature = "dev-nes-io")))]
+#[cfg(feature = "dev-nes")]
+#[cfg_attr(docsrs, doc(cfg(feature = "dev-nes")))]
 pub mod nes;
 
 #[cfg(feature = "dev-net")]
@@ -183,8 +172,8 @@ pub mod pc;
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-psram-qspi")))]
 pub mod psram;
 
-#[cfg(feature = "dev-nes-ppu")]
-#[cfg_attr(docsrs, doc(cfg(feature = "dev-nes-ppu")))]
+#[cfg(feature = "dev-nes")]
+#[cfg_attr(docsrs, doc(cfg(feature = "dev-nes")))]
 pub mod ppu;
 
 #[cfg(any(

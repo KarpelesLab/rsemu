@@ -692,7 +692,7 @@ fn vblank_is_reported_and_the_nmi_fires_once_a_frame() {
 /// The catch-up hook sits at the top of the PPU's own `MemOps::read`, which
 /// is exactly where it would be easiest to move the chip's clock on a
 /// monitor read. It must not.
-#[cfg(all(feature = "machine-nes", feature = "dev-nes-ppu"))]
+#[cfg(all(feature = "machine-nes", feature = "dev-nes"))]
 #[test]
 fn a_debug_read_of_2002_advances_no_clock() {
     use crate::core::space::MemAttrs;
@@ -734,7 +734,7 @@ fn a_debug_read_of_2002_advances_no_clock() {
 }
 
 /// The PPU's dot counter, out of its snapshot chunk.
-#[cfg(all(feature = "machine-nes", feature = "dev-nes-ppu"))]
+#[cfg(all(feature = "machine-nes", feature = "dev-nes"))]
 fn ppu_dots(machine: &Machine) -> u64 {
     use crate::core::state::{Migrations, Source, StateReader};
     let class = &crate::dev::ppu::NES_PPU_CLASS;
