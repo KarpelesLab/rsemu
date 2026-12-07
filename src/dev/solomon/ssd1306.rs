@@ -60,7 +60,8 @@
 //! runs the 128 pads backwards (Table 8). Which pads the glass is bonded to is
 //! a board fact: `com-base` is the COM pad under the glass's top row (the
 //! rows following up the pads, modulo 128), and `seg-flip` puts SEG127 under
-//! its left column. The other differences from the SH1106 are commands:
+//! its left column (on this part alone it counts from SEG127 whatever the
+//! width, as its 128 segments have no column offset). The other differences from the SH1106 are commands:
 //! `20h`/`21h` choose page or vertical addressing with no parameter
 //! (SH1107 §3), vertical addressing wraps the page **without** moving the
 //! column, the start line is the two-byte `DCh` (SH1107 §17; `40h`-`7Fh` are
@@ -181,6 +182,19 @@
 //! that buys the ordinary module writes `mount = "rotated"`. Without it, the
 //! standard sequence would produce an upside-down picture here and the guest
 //! would get the blame for the module's wiring.
+//!
+//! Not every glass is bonded one of those two ways. `seg-flip` reverses the
+//! segments under the glass (the last segment of the visible window — SEG127
+//! on a 128-wide SSD1306 — under its left column) and `com-flip` reverses the
+//! commons (the last driven row, COM63 on a 64-high glass, along its top). On
+//! a die's own order they reach all four orientations: `normal`, `seg-flip`,
+//! `com-flip`, and both, which is exactly `rotated`. They compose with `mount`
+//! by cancelling, so `mount = "rotated"` with `com-flip` is a glass reversed in
+//! its segments only. The BitBox02 Nova's SSD1312 is that case: its firmware's
+//! right-way-up frames send `A0h` (SEG0 at column 0) and `C8h` (COM scan
+//! remapped) — BitBox02 firmware `src/ui/oled/ssd1312.c`, Apache-2.0 — which
+//! only draw upright on glass whose top row is the last common, `com-flip =
+//! true` (issue #208).
 //!
 //! # Both transports, and what differs between them
 //!
@@ -612,7 +626,13 @@ impl Interface {
 /// driver's initialisation sequence contains both. A model that had no way to
 /// say so would show those boards' output rotated by 180° and would be blaming
 /// the guest for the module's wiring.
+///
+/// The two values are shorthand for the common bondings. A glass reversed on
+/// one axis only is the `seg-flip` or `com-flip` property, which composes with
+/// this one; [`Mount::Rotated`] is both flips at once (module docs, "`A1h`/`C8h`
+/// and which way up the glass is").
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum Mount {
     /// `SEG0` and `COM0` at the top left: the die's own order.
     #[default]
@@ -809,12 +829,17 @@ struct Shared {
     ram_columns: u32,
     /// Where the leftmost visible pixel sits in `SEG` space.
     column_offset: u32,
-    /// Which way round the glass is glued on.
-    mount: Mount,
+    /// The glass's columns run right to left across the visible segment
+    /// window: `mount = "rotated"`, or a non-SH1107 `seg-flip`, but not both.
+    mirror_x: bool,
+    /// The glass's rows run bottom to top across the driven commons:
+    /// `mount = "rotated"` or `com-flip`, but not both.
+    mirror_y: bool,
     /// SH1107: the COM pad under the glass's top row.
     com_base: u32,
-    /// SH1107: SEG127, not SEG0, under the glass's left column.
-    seg_flip: bool,
+    /// SH1107: SEG127, not SEG0, under the glass's left column. The other
+    /// parts fold their `seg-flip` into [`Shared::mirror_x`].
+    sh1107_seg_flip: bool,
     /// The seven-bit I²C address, whatever the interface is.
     address: u8,
 }
@@ -919,12 +944,17 @@ impl Ssd1306 {
     /// * `interface` — `spi4` (the default), `spi3` or `i2c`.
     /// * `mount` — `normal` (the default) or `rotated`, which is the common
     ///   module and the reason its firmware sends `A1h` and `C8h`.
+    /// * `seg-flip`, `com-flip` — a glass bonded with its segments (the last
+    ///   one under its left column) or its commons (the last one along its top
+    ///   row) reversed. Each cancels the same half of a `rotated` mount (module
+    ///   docs, "`A1h`/`C8h` and which way up the glass is").
     /// * `bus`, `cs` — the named SPI bus and chip select, for `spi4`/`spi3`.
     /// * `address` — the seven-bit I²C address, for `i2c`. `0x3c` by default,
     ///   which is `SA0` low (§8.1.5).
-    /// * `com-base`, `seg-flip` — an SH1107's glass: the COM pad under its
-    ///   top row, and whether SEG127 is under its left column (module docs,
-    ///   "The SH1107").
+    /// * `com-base` — an SH1107's glass: the COM pad under its top row
+    ///   (module docs, "The SH1107"). On an SH1107, `seg-flip` counts from
+    ///   SEG127 and `com-flip` turns the glass's rows before `com-base` places
+    ///   them, as `rotated` does.
     ///
     /// # Errors
     ///
@@ -945,6 +975,7 @@ impl Ssd1306 {
         let address: u64 = r.or("address", u64::from(I2C_ADDRESS_SA0_LOW))?;
         let com_base: u64 = r.or("com-base", 0u64)?;
         let seg_flip: bool = r.or("seg-flip", false)?;
+        let com_flip: bool = r.or("com-flip", false)?;
         r.finish()?;
 
         let bad = |message: String| Error::Config {
@@ -977,10 +1008,10 @@ impl Ssd1306 {
             )));
         }
         let sh1107 = variant == Variant::Sh1107;
-        if (com_base != 0 || seg_flip) && !sh1107 {
+        if com_base != 0 && !sh1107 {
             return Err(bad(String::from(
-                "`com-base` and `seg-flip` describe an SH1107's glass; the other parts put \
-                 their pages on the commons, which `mount` covers",
+                "`com-base` describes an SH1107's glass; the other parts put their pages on \
+                 the commons, which `mount`, `seg-flip` and `com-flip` cover",
             )));
         }
         if com_base > 127 {
@@ -1053,9 +1084,10 @@ impl Ssd1306 {
             height: height as u32,
             ram_columns: ram_columns as u32,
             column_offset: column_offset as u32,
-            mount,
+            mirror_x: (mount == Mount::Rotated) != (seg_flip && !sh1107),
+            mirror_y: (mount == Mount::Rotated) != com_flip,
             com_base: com_base as u32,
-            seg_flip,
+            sh1107_seg_flip: seg_flip && sh1107,
             address: address as u8,
         });
 
@@ -1756,9 +1788,13 @@ impl Panel for Shared {
         let width = (self.width as usize).min(dst.len());
 
         // The module's own wiring, before any register is consulted: a rotated
-        // mount is glass glued on upside down, and no command can see it.
-        let rotated = self.mount == Mount::Rotated;
-        let y = if rotated { self.height - 1 - y } else { y };
+        // mount is glass glued on upside down, a flip is glass reversed on one
+        // axis, and no command can see either.
+        let y = if self.mirror_y {
+            self.height - 1 - y
+        } else {
+            y
+        };
 
         // §10.1.18: display off drives nothing at all, whatever RAM holds.
         // §10.1.16: only `multiplex + 1` COM lines exist, so a 128x32 module
@@ -1800,7 +1836,7 @@ impl Panel for Shared {
             // The glass hangs off `SEG(x + offset)`; `A1h` mirrors which RAM
             // column feeds a given SEG, which is why the offset is applied
             // first and the mirror second.
-            let x = if rotated {
+            let x = if self.mirror_x {
                 self.width - 1 - x as u32
             } else {
                 x as u32
@@ -1820,10 +1856,9 @@ impl Panel for Shared {
 
 impl Shared {
     /// One glass row of an SH1107 (module docs, "The SH1107"): `y` already
-    /// turned for the mount, `dst` the visible width.
+    /// turned for the mount and `com-flip`, `dst` the visible width.
     fn sh1107_row(&self, state: &State, y: u32, dst: &mut [[u8; 3]], lit: [u8; 3], dark: [u8; 3]) {
         let regs = &state.regs;
-        let rotated = self.mount == Mount::Rotated;
         // Which COM pad this glass row is on, then which step of the row
         // counter drives that pad: the offset undone, then the scan.
         let pad = (self.com_base + y) % 128;
@@ -1835,12 +1870,12 @@ impl Shared {
         }
         let column = (u32::from(regs.start_line) + k) % 128;
         for (x, out) in dst.iter_mut().enumerate() {
-            let x = if rotated {
+            let x = if self.mirror_x {
                 self.width - 1 - x as u32
             } else {
                 x as u32
             };
-            let seg = if self.seg_flip { 127 - x } else { x };
+            let seg = if self.sh1107_seg_flip { 127 - x } else { x };
             let bit_row = if regs.segment_remap { 127 - seg } else { seg };
             let at = (bit_row / PAGE_ROWS) as usize * self.ram_columns as usize + column as usize;
             let byte = state.ram.get(at).copied().unwrap_or(0);
@@ -2281,7 +2316,8 @@ pub static SSD1306_CLASS: DeviceClass = DeviceClass {
             name: "mount",
             kind: ValueKind::Str,
             required: false,
-            summary: "normal (default, SEG0/COM0 top left) or rotated (the common 180° module)",
+            summary: "normal (default, SEG0/COM0 top left) or rotated (the common 180° module); \
+                      seg-flip and com-flip cancel half of it each",
         },
         PropertySpec {
             name: "width",
@@ -2323,7 +2359,14 @@ pub static SSD1306_CLASS: DeviceClass = DeviceClass {
             name: "seg-flip",
             kind: ValueKind::Bool,
             required: false,
-            summary: "SH1107 only: SEG127, not SEG0, under the glass's left column",
+            summary: "the last segment, not SEG0, under the glass's left column (SEG127 on an \
+                      SH1107 whatever its width)",
+        },
+        PropertySpec {
+            name: "com-flip",
+            kind: ValueKind::Bool,
+            required: false,
+            summary: "the last driven common, not COM0, along the glass's top row",
         },
     ],
     construct: |props| Ok(Box::new(Ssd1306::new(props)?)),
@@ -2411,6 +2454,7 @@ pub fn schema() -> crate::machine::validate::ClassSchema {
         .prop(PropSchema::new("height", ValueKind::Uint).range(1, 128))
         .prop(PropSchema::new("com-base", ValueKind::Uint).range(0, 127))
         .prop(PropSchema::new("seg-flip", ValueKind::Bool))
+        .prop(PropSchema::new("com-flip", ValueKind::Bool))
         .prop(PropSchema::new("bus", ValueKind::Str))
         .prop(PropSchema::new("cs", ValueKind::Uint).range(0, MAX_CHIP_SELECTS as u64 - 1))
         .prop(PropSchema::new("address", ValueKind::Uint).range(0, 0x7f))

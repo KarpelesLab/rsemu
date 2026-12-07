@@ -305,6 +305,46 @@ fn segment_remap_mirrors_x_and_com_scan_direction_mirrors_y() {
 }
 
 #[test]
+fn seg_flip_and_com_flip_each_reverse_one_axis_and_both_are_rotated() {
+    let draw = |props: &[(&str, Value)]| {
+        let dev = build(props);
+        cmd(&dev, 0xaf);
+        dot(&dev, 0, 3, 2); // RAM row 2, RAM column 3
+        dev
+    };
+    let yes = Value::from(true);
+    let seg = draw(&[("seg-flip", yes.clone())]);
+    assert!(lit(&seg, 124, 2), "the last segment under the left column");
+    let com = draw(&[("com-flip", yes.clone())]);
+    assert!(lit(&com, 3, 61), "the last common along the top row");
+
+    // Both flips are the rotated mount, and a flip cancels its half of one.
+    let both = draw(&[("seg-flip", yes.clone()), ("com-flip", yes.clone())]);
+    let rotated = draw(&[("mount", Value::from("rotated"))]);
+    assert_eq!(frame_hash(&both), frame_hash(&rotated));
+    let rotated_com = draw(&[("mount", Value::from("rotated")), ("com-flip", yes.clone())]);
+    assert_eq!(frame_hash(&rotated_com), frame_hash(&seg));
+    let rotated_seg = draw(&[("mount", Value::from("rotated")), ("seg-flip", yes.clone())]);
+    assert_eq!(frame_hash(&rotated_seg), frame_hash(&com));
+    let unturned = draw(&[
+        ("mount", Value::from("rotated")),
+        ("seg-flip", yes.clone()),
+        ("com-flip", yes),
+    ]);
+    assert_eq!(frame_hash(&unturned), frame_hash(&draw(&[])));
+
+    // On an SH1106 the flip mirrors the visible window, SEG2..SEG129, as the
+    // rotated mount does: RAM column 5 is visible column 3 unflipped.
+    let sh1106 = build(&[
+        ("variant", Value::from("sh1106")),
+        ("seg-flip", Value::from(true)),
+    ]);
+    cmd(&sh1106, 0xaf);
+    dot(&sh1106, 0, 5, 2);
+    assert!(lit(&sh1106, 124, 2));
+}
+
+#[test]
 fn display_start_line_scrolls_the_output_without_touching_ram() {
     let dev = oled();
     cmd(&dev, 0xaf);
@@ -886,6 +926,27 @@ fn the_bitbox02_mirror_turns_the_sh1107_picture_half_round() {
 }
 
 #[test]
+fn an_sh1107_com_flip_turns_the_rows_before_com_base_places_them() {
+    let dev = build(&[
+        ("variant", Value::from("sh1107")),
+        ("width", Value::from(128u64)),
+        ("height", Value::from(64u64)),
+        ("com-base", Value::from(96u64)),
+        ("seg-flip", Value::from(true)),
+        ("com-flip", Value::from(true)),
+    ]);
+    for byte in SH1107_INIT {
+        cmd(&dev, *byte);
+    }
+    sh1107_frame(&dev);
+    for y in 0..64 {
+        for x in 0..128 {
+            assert_eq!(lit(&dev, x, y), sh1107_pixel(x, 63 - y), "({x}, {y})");
+        }
+    }
+}
+
+#[test]
 fn the_sh1107_start_line_is_dch_and_its_page_mode_has_sixteen_pages() {
     let dev = sh1107();
     // 40h is not an SH1107 command; DCh with a parameter is the start line.
@@ -933,6 +994,15 @@ fn sh1107_only_properties_are_refused_elsewhere() {
     let mut p = Props::new();
     p.insert("com-base", Value::from(96u64));
     assert!(Ssd1306::new(&p).is_err());
+    // The flips describe any glass (issue #208).
+    for variant in Variant::NAMES {
+        for flip in ["seg-flip", "com-flip"] {
+            let mut p = Props::new();
+            p.insert("variant", Value::from(*variant));
+            p.insert(flip, Value::from(true));
+            assert!(Ssd1306::new(&p).is_ok(), "{variant} with {flip}");
+        }
+    }
     let mut p = Props::new();
     p.insert("variant", Value::from("sh1107"));
     p.insert("height", Value::from(129u64));
@@ -1360,6 +1430,82 @@ fn the_ssd1312_command_table_differs_where_its_data_sheet_says() {
     cmd(&dev, 0xaf);
     assert!(dev.registers().display_on);
     assert_eq!(dev.unlisted_commands(), 3);
+}
+
+/// A letter `F` in the Nova's 128x64: what reads wrong mirrored either way.
+/// `(x, y)` is the firmware's own pixel address, `y = 0` the top row.
+fn nova_glyph(x: u32, y: u32) -> bool {
+    let stem = (8..16).contains(&x) && (8..56).contains(&y);
+    let top = (8..72).contains(&x) && (8..16).contains(&y);
+    let middle = (8..48).contains(&x) && (28..36).contains(&y);
+    stem || top || middle
+}
+
+/// [`nova_glyph`] as page bytes, the firmware's `ssd1312_set_pixel` layout:
+/// page `y / 8`, bit `y % 8` (D0 the top row), column `x`.
+fn nova_frame() -> alloc::vec::Vec<u8> {
+    let mut frame = alloc::vec![0u8; 1024];
+    for y in 0..64u32 {
+        for x in 0..128u32 {
+            if nova_glyph(x, y) {
+                frame[(y / 8) as usize * 128 + x as usize] |= 1 << (y % 8);
+            }
+        }
+    }
+    frame
+}
+
+/// The Nova's init, `remap`, the glyph and display on, on glass `props`.
+fn nova(props: &[(&str, Value)], remap: &[u8]) -> Ssd1306 {
+    let mut all = alloc::vec![
+        ("variant", Value::from("ssd1312")),
+        ("interface", Value::from("spi4")),
+    ];
+    all.extend(props.iter().cloned());
+    let dev = build(&all);
+    spi_send(&dev, Level::Low, SSD1312_INIT);
+    spi_send(&dev, Level::Low, remap);
+    ssd1312_frame(&dev, &nova_frame());
+    spi_send(&dev, Level::Low, &[0xaf]);
+    dev
+}
+
+/// Every pixel of `dev` against the glyph seen through `at`.
+fn assert_glyph(dev: &Ssd1306, at: impl Fn(u32, u32) -> (u32, u32), what: &str) {
+    for y in 0..64u32 {
+        for x in 0..128u32 {
+            let (gx, gy) = at(x, y);
+            assert_eq!(lit(dev, x, y), nova_glyph(gx, gy), "{what}: ({x}, {y})");
+        }
+    }
+}
+
+#[test]
+fn the_nova_glass_with_com_flip_shows_its_a0_c8_frames_upright() {
+    // Issue #208: BitBox02 firmware 9.29.0 (`src/ui/oled/ssd1312.c`,
+    // Apache-2.0) is right way up with `A0h`+`C8h` and upside down,
+    // `ssd1312_mirror(true)`, with `A1h`+`C0h`.
+    let nova_glass = [("com-flip", Value::from(true))];
+    let upright = nova(&nova_glass, &[0xa0, 0xc8]);
+    assert_glyph(&upright, |x, y| (x, y), "A0h+C8h on the Nova's glass");
+    let mirror = nova(&nova_glass, &[0xa1, 0xc0]);
+    assert_glyph(&mirror, |x, y| (127 - x, 63 - y), "A1h+C0h is half round");
+
+    // What the issue saw without the property, which is why the glass is
+    // reversed in its commons against the plain die and in its segments
+    // against the rotated module.
+    let normal = nova(&[], &[0xa0, 0xc8]);
+    assert_glyph(&normal, |x, y| (x, 63 - y), "normal: vertically flipped");
+    let rotated = nova(&[("mount", Value::from("rotated"))], &[0xa0, 0xc8]);
+    assert_glyph(&rotated, |x, y| (127 - x, y), "rotated: mirrored");
+    let rotated_seg = nova(
+        &[
+            ("mount", Value::from("rotated")),
+            ("seg-flip", Value::from(true)),
+        ],
+        &[0xa0, 0xc8],
+    );
+    assert_eq!(frame_hash(&rotated_seg), frame_hash(&upright));
 }
 
 #[test]

@@ -81,11 +81,27 @@
 # firmware's `A1h`, `C0h` and offset 96 (and, for the upside-down
 # orientation, `A0h`, `C8h` and offset 32) assume. The firmware also reads a
 # screen-type byte for the newer SSD1312 glass; erased flash says SH1107.
-# `solomon.ssd1306` has an `ssd1312` variant for that glass, but it is not a
-# `param` here: a param sets a property's value and cannot drop one, and
-# `com-base`/`seg-flip` describe only an SH1107 — so a Nova is its own
-# `object oled` (and its own flash screen-type byte), not a switch on this one.
-# `--screenshot` and `--window` show it.
+#
+# The Nova's SSD1312 is a different part on different glass: its firmware is
+# right way up with `A0h` and `C8h` (and upside down with `A1h`, `C0h`), which
+# draws upright only on glass whose top row is the last common. It is not a
+# `param` on this machine, because the two parts share no description — the
+# SH1107 needs `com-base = 96`, which no other variant takes — and a param
+# can set a property but not drop one; the image needs the Nova's screen-type
+# byte too. A Nova board is a copy of this file whose `oled` reads:
+#
+#   object oled "solomon.ssd1306" {
+#     variant   = "ssd1312"
+#     interface = "spi4"
+#     width     = 128
+#     height    = 64
+#     com-flip  = true
+#     bus       = "sercom3-spi"
+#     cs        = 0
+#   }
+#
+# with the same three wires below (issue #208). `--screenshot` and `--window`
+# show either.
 #
 # Not here: the USB-C port's host side beyond `usb-bus`, and the BitBox02
 # Plus's Bluetooth chip.

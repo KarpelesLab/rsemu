@@ -219,7 +219,10 @@ will not start without, and runs a released firmware to its main loop:
   SH1107 puts RAM columns on its commons and pages on its segments; the glass
   is described by `com-base = 96` and `seg-flip`, which is what the
   firmware's two orientations (`A1h`/`C0h`/offset 96, and `A0h`/`C8h`/offset
-  32) assume. `--screenshot` and `--window` show the picture.
+  32) assume. `--screenshot` and `--window` show the picture. The Nova's
+  SSD1312 is `variant = "ssd1312"` with `com-flip = true` and no
+  `com-base`, on the same pins: its firmware is upright with `A0h`/`C8h`,
+  which needs glass whose top row is the last common (issue #208).
 
 The image is the application at 0x10000 (a released `*.signed.bin` minus its
 588-byte header) with its first 0x400 bytes also at zero, so the core boots
