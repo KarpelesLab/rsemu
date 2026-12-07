@@ -63,13 +63,17 @@
 use alloc::sync::Arc;
 
 use crate::core::exec::ExitingCore;
-use crate::core::sched::TickCursor;
+use crate::core::sched::{Peers, TickCursor};
 use crate::core::sync::{self, AtomicBool, LockRank, Ordering};
 use crate::core::wire::{FanIn, Level, Resolve, WireId, WireSink, WireSource};
 
 use super::csr::{self, Lines, Part, irq, meicontext};
 use super::exec::{Exec, State};
 use super::{Engine, Hart, Session};
+
+/// How often, in instructions, a hart with peers says where it has got to
+/// (`core::sched::TickCursor::progress`).
+const PROGRESS_EVERY: u32 = 64;
 
 /// How long not to ask about a sleep skip again after one was refused, at
 /// most, in cycles. A skip is refused when the next device event is too close
@@ -363,6 +367,9 @@ impl Hart {
         if !self.stretches() {
             return;
         }
+        // A stretch's sleep in a dispatched round keeps no further ahead than
+        // the other harts awake (`run_stretch`, `core::sched::Peers`).
+        cursor.pace_against_peers();
         if self.interleave != 0 {
             // Weak, because the cursor is kept by the inputs it lets go of.
             let lines = Arc::downgrade(&self.lines);
@@ -464,6 +471,7 @@ impl Hart {
                 .as_ref()
                 .map(|c| c.anchor().wrapping_add(owed).wrapping_sub(cycles));
             session.stops = session.timing.cursor.as_ref().and_then(TickCursor::stops);
+            session.peers = session.timing.cursor.as_ref().and_then(TickCursor::peers);
             owed
         };
         if owed >= ticks {
@@ -471,6 +479,7 @@ impl Hart {
             session.state.debt = owed - ticks;
             session.offset = None;
             session.stops = None;
+            session.peers = None;
             return ticks;
         }
         if self.lines.held() {
@@ -482,6 +491,7 @@ impl Hart {
             session.state.debt = 0;
             session.offset = None;
             session.stops = None;
+            session.peers = None;
             return ticks;
         }
         let (used, allowance) = self.run_stretch(ticks - owed);
@@ -507,6 +517,7 @@ impl Hart {
         }
         session.offset = None;
         session.stops = None;
+        session.peers = None;
         if used >= allowance {
             session.state.debt = used - allowance;
             owed + allowance
@@ -528,6 +539,13 @@ impl Hart {
         let mut ask_from = 0u64;
         let mut backoff = 1u64;
         let mut session = self.session.lock();
+        // Instructions since this hart last told its peers where it is
+        // (`core::sched::TickCursor::progress`).
+        let mut quiet = 0u32;
+        // The inputs' write count as the stretch last sampled them: what a
+        // sleep paced against peers wakes on a change from, so that a signal
+        // that landed between that sample and the sleep is not slept through.
+        let mut sampled = self.lines.version();
         while used < allowance {
             let paused = {
                 let Session {
@@ -542,6 +560,7 @@ impl Hart {
                     decode,
                     offset,
                     stops,
+                    peers,
                     ..
                 } = &mut *session;
                 let Some(space) = space.as_deref() else {
@@ -572,6 +591,7 @@ impl Hart {
                     let version = self.lines.version();
                     if seen != Some(version) {
                         seen = Some(version);
+                        sampled = version;
                         // `hold` first, and nothing else — the reset latch
                         // least of all — while it is asserted.
                         if self.lines.held() {
@@ -593,6 +613,30 @@ impl Hart {
                     used += n;
                     if n == 0 {
                         break Paused::Stop;
+                    }
+                    if peers.is_some() {
+                        quiet += 1;
+                        if quiet >= PROGRESS_EVERY {
+                            quiet = 0;
+                            if let Some(cursor) = &timing.cursor {
+                                let here = offset.unwrap_or(0).wrapping_add(exec.st.cycles);
+                                cursor.progress(here);
+                                // A peer returned short of where this
+                                // stretch ends: it stopped at an event and
+                                // the round closes there, so this stretch
+                                // ends too, as every turn after a stop does
+                                // in the deterministic round
+                                // (`core::sched::Peers::gone_bound`).
+                                let end = here.saturating_add(exec.room().saturating_sub(used));
+                                if peers
+                                    .as_ref()
+                                    .and_then(Peers::gone_bound)
+                                    .is_some_and(|gone| gone < end)
+                                {
+                                    break Paused::Stop;
+                                }
+                            }
+                        }
                     }
                     if self.idle_skip && exec.idle_step(before, n) && used >= ask_from {
                         break Paused::IdleLoop;
@@ -648,7 +692,15 @@ impl Hart {
                     used += rest;
                 }
                 Paused::IdleLoop => {
-                    let n = self.skip_idle_loop(&mut session, allowance.saturating_sub(used));
+                    let mut room = allowance.saturating_sub(used);
+                    // No further than an awake peer has got: what the loop
+                    // waits for is most likely that peer's to write.
+                    if let Some((peers, _, here)) = Self::paced(&session)
+                        && let Some(bound) = peers.awake_bound()
+                    {
+                        room = room.min(bound.saturating_sub(here));
+                    }
+                    let n = self.skip_idle_loop(&mut session, room);
                     used += n;
                     if n == 0 {
                         ask_from = used.saturating_add(backoff);
@@ -658,7 +710,32 @@ impl Hart {
                     }
                 }
                 Paused::Asleep => {
-                    let n = Self::skip_sleep(&mut session, allowance.saturating_sub(used));
+                    let room = allowance.saturating_sub(used);
+                    let n = match Self::paced(&session) {
+                        Some((peers, cursor, from)) => {
+                            // As far as the sleep would go, but no further
+                            // ahead than an awake peer, waiting for it
+                            // (`core::sched::Peers`) — with the session
+                            // lock released, so that the inputs a peer
+                            // drives are not held up by it.
+                            let want = Self::sleep_room(&session, room);
+                            drop(session);
+                            let (to, ends) =
+                                peers.sleep(&cursor, from, from.saturating_add(want), || {
+                                    self.lines.version() != sampled
+                                });
+                            session = self.session.lock();
+                            let n = to.saturating_sub(from);
+                            Self::charge_sleep(&mut session, n);
+                            if ends {
+                                // The round closes where a peer stopped,
+                                // and this stretch with it.
+                                allowance = used.saturating_add(n);
+                            }
+                            n
+                        }
+                        None => Self::skip_sleep(&mut session, room),
+                    };
                     used += n;
                     if n == 0 {
                         ask_from = used.saturating_add(backoff);
@@ -748,6 +825,13 @@ impl Hart {
     /// stepped, not skipped, so the event that ends the budget finds the hart
     /// having just looked at its inputs, as stepping would have left it.
     fn skip_sleep(session: &mut Session, max_cycles: u64) -> u64 {
+        let n = Self::sleep_room(session, max_cycles);
+        Self::charge_sleep(session, n);
+        n
+    }
+
+    /// How many cycles [`Hart::skip_sleep`] would step over.
+    fn sleep_room(session: &Session, max_cycles: u64) -> u64 {
         let mut room = max_cycles;
         if let (Some(cursor), Some(offset)) = (&session.timing.cursor, session.offset) {
             let at = offset.wrapping_add(session.state.cycles);
@@ -756,9 +840,13 @@ impl Hart {
                 room = room.min(deadline.saturating_sub(at).saturating_sub(1));
             }
         }
-        let n = room.saturating_sub(1);
+        room.saturating_sub(1)
+    }
+
+    /// Step over `n` cycles asleep.
+    fn charge_sleep(session: &mut Session, n: u64) {
         if n == 0 {
-            return 0;
+            return;
         }
         session.skipped = session.skipped.wrapping_add(n);
         let st = &mut session.state;
@@ -768,7 +856,19 @@ impl Hart {
         if st.csrs.mcountinhibit & 1 == 0 {
             st.csrs.mcycle = st.csrs.mcycle.wrapping_add(n);
         }
-        n
+    }
+
+    /// The peers this stretch paces itself against, its cursor, and where
+    /// the hart stands: `Some` only in a dispatched round that gave it peers
+    /// (`core::sched::Peers`), with the world not stopping.
+    fn paced(session: &Session) -> Option<(Peers, TickCursor, u64)> {
+        let peers = session.peers.as_ref()?;
+        let cursor = session.timing.cursor.as_ref()?;
+        if cursor.exit_requested() {
+            return None;
+        }
+        let here = session.offset?.wrapping_add(session.state.cycles);
+        Some((peers.clone(), cursor.clone(), here))
     }
 }
 

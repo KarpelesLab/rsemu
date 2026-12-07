@@ -147,7 +147,7 @@ use crate::core::error::{Error, Result};
 use crate::core::exec::{Exit, ExitMask, ExitingCore, Run};
 use crate::core::props::{Props, ValueKind};
 use crate::core::registry::Registry;
-use crate::core::sched::{Budget, Consumed, ExitFlag, LiveCounter, Stops, TickCursor};
+use crate::core::sched::{Budget, Consumed, ExitFlag, LiveCounter, Peers, Stops, TickCursor};
 use crate::core::space::{AddressSpace, MemAttrs, MonitorSlot, RequesterId};
 use crate::core::spin;
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
@@ -560,6 +560,9 @@ struct Session {
     offset: Option<u64>,
     /// What to ask whether an access moved the end of the stretch under way.
     stops: Option<Stops>,
+    /// The harts executing beside this one in a dispatched round, while a
+    /// stretch is under way (`sched`; `core::sched::Peers`).
+    peers: Option<Peers>,
     /// Cycles asleep that were stepped over: a diagnostic, not state.
     skipped: u64,
     /// The translation runtime, on a hart configured for it.
@@ -667,6 +670,7 @@ impl Hart {
                     decode: isa::DecodeCache::new(),
                     offset: None,
                     stops: None,
+                    peers: None,
                     skipped: 0,
                     timing: Timing::default(),
                     spin: spin::Watch::new(cfg.requester),

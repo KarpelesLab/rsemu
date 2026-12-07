@@ -77,11 +77,12 @@ fn every_shipped_machine_realizes() {
     }
 }
 
-/// A board whose cores ask to be coupled is refused rather than run
-/// uncoupled in a threading mode that cannot couple them.
+/// A board whose cores ask to be coupled still builds in a threading mode
+/// that cannot couple them: there each core is a job of its own, and the
+/// coupling is the deterministic round's alone.
 #[cfg(feature = "machine-rp2350a")]
 #[test]
-fn a_coupled_board_refuses_parallel_threading() {
+fn a_coupled_board_builds_under_parallel_threading() {
     let entry = machine("rp2350a").expect("shipped");
     let mut options = build_options().unwrap();
     for slot in entry.media {
@@ -91,9 +92,12 @@ fn a_coupled_board_refuses_parallel_threading() {
             .insert(*slot, fixture(entry.name, slot));
     }
     options.realize.threading = Some(crate::core::sched::ThreadingMode::Parallel);
-    let err = crate::machine::build(entry.name, entry.source, &registry().unwrap(), &options)
-        .expect_err("parallel threading cannot couple the cores");
-    assert!(err.to_string().contains("interleave"), "{err}");
+    let m = crate::machine::build(entry.name, entry.source, &registry().unwrap(), &options)
+        .unwrap_or_else(|e| panic!("a coupled board builds under parallel threading: {e}"));
+    assert_eq!(
+        m.threading_mode(),
+        crate::core::sched::ThreadingMode::Parallel
+    );
 }
 
 /// Which chunks two snapshots of the same machine disagree about.

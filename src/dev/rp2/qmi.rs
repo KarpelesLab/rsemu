@@ -138,16 +138,20 @@
 //! * the object is given `space =` (the space the windows are mapped in) and
 //!   `clock =` in the machine file;
 //! * the scheduler ends a round at a device's new event
-//!   ([`LazyHandle::ends_runs`]): the deterministic mode. Under
-//!   `--threading parallel` a round runs to its end whatever happens in it,
-//!   so a stale mapping would be read for up to a round — a changed
-//!   `ATRANS` among them — and the device does not map;
+//!   ([`LazyHandle::ends_runs`]): the deterministic and parallel modes. Under
+//!   `--accel` a round runs to its end whatever happens in it, so a stale
+//!   mapping would be read for up to a round — a changed `ATRANS` among
+//!   them — and the device does not map;
 //! * the processor honours the stop. `cpu.arm.v7m` does. A board that drives
 //!   this device from a core which does not ask (`TickCursor::settle`) must
 //!   not give it a space.
 //!
 //! The other processor on a two-core board sees the change where the round
-//! ends, as it sees everything else the first one does.
+//! ends, as it sees everything else the first one does — under `parallel`
+//! too, where it is in flight at the write and runs on to the round's
+//! planned end through the mapping as it was. Firmware that rewrites the
+//! translation does it with the other core parked in RAM
+//! (`multicore_lockout`), which reads nothing through it.
 //!
 //! ## `CTR_ACC`
 //!
@@ -2784,12 +2788,15 @@ machine "rp2350-xip-mapped" {
         ])));
     }
 
+    /// `parallel` threading ends a round at a device's new event too, so the
+    /// flash is mapped there as it is in `deterministic`, and taken away at
+    /// the write that falsifies it. (Only `accel`, which a machine file
+    /// cannot ask for, does not end a round there, and gets no mapping.)
     #[test]
-    fn a_scheduler_that_cannot_end_a_round_at_a_write_gets_no_mapping() {
+    fn a_parallel_scheduler_ends_a_round_at_a_write_and_gets_the_mapping() {
         let mut b = Mapped::new("4M", "threading parallel");
-        assert!(!b.plain(CACHED) && !b.plain(UNTRANSLATED));
+        assert!(b.plain(CACHED) && b.plain(UNTRANSLATED));
         assert_eq!(b.get(CACHED + 0x100), Ok(expect(0x100)));
-        // And the device's own path is all there is, as before.
         b.set(REGS + DIRECT_CSR, CSR_EN);
         assert_eq!(b.get(CACHED), Err(BusError::Protected));
     }
