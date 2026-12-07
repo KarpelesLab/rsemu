@@ -722,18 +722,19 @@ impl MemOps for Registers {
 // way wants.
 
 #[cfg(feature = "dev-riscv")]
-impl crate::dev::riscv::dt::DtSource for Registers {
-    fn dt_spec(&self) -> crate::dev::riscv::dt::NodeSpec {
-        let mut spec = crate::dev::riscv::dt::NodeSpec::peripheral("virtio_mmio", &["virtio,mmio"]);
+impl crate::core::dt::riscv::DtSource for Registers {
+    fn dt_spec(&self) -> crate::core::dt::riscv::NodeSpec {
+        let mut spec =
+            crate::core::dt::riscv::NodeSpec::peripheral("virtio_mmio", &["virtio,mmio"]);
         spec.irq_wire = self.links.lock().irq_wire;
         spec
     }
 }
 
 #[cfg(feature = "dev-arm")]
-impl crate::dev::arm::dt::DtSource for Registers {
-    fn dt_spec(&self) -> crate::dev::arm::dt::NodeSpec {
-        let mut spec = crate::dev::arm::dt::NodeSpec::peripheral("virtio_mmio", &["virtio,mmio"]);
+impl crate::core::dt::arm::DtSource for Registers {
+    fn dt_spec(&self) -> crate::core::dt::arm::NodeSpec {
+        let mut spec = crate::core::dt::arm::NodeSpec::peripheral("virtio_mmio", &["virtio,mmio"]);
         spec.irq_wire = self.links.lock().irq_wire;
         spec
     }
@@ -755,16 +756,16 @@ impl Device for VirtioMmio {
         // reads the one its own boot ROM was built against, so publishing into
         // the other costs a weak pointer nobody follows.
         #[cfg(feature = "dev-riscv")]
-        crate::dev::riscv::dt::publish(
+        crate::core::dt::riscv::publish(
             ctx.machine_objects(),
             &self.region,
-            Arc::downgrade(&self.regs) as alloc::sync::Weak<dyn crate::dev::riscv::dt::DtSource>,
+            Arc::downgrade(&self.regs) as alloc::sync::Weak<dyn crate::core::dt::riscv::DtSource>,
         )?;
         #[cfg(feature = "dev-arm")]
-        crate::dev::arm::dt::publish(
+        crate::core::dt::arm::publish(
             ctx.machine_objects(),
             &self.region,
-            Arc::downgrade(&self.regs) as alloc::sync::Weak<dyn crate::dev::arm::dt::DtSource>,
+            Arc::downgrade(&self.regs) as alloc::sync::Weak<dyn crate::core::dt::arm::DtSource>,
         )?;
         Ok(())
     }

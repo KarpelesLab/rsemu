@@ -2121,7 +2121,7 @@ dev-riscv = ["dev-fdt", "dev-uart-ns16550"]
 # exactly as it backs an ATA drive or an NVMe namespace (ROADMAP.md 7.1).
 dev-virtio = ["dev-medium"]
 
-# The flattened device tree *format* (src/dev/fdt.rs): the encoder of chapter 5
+# The flattened device tree *format* (src/core/dt/fdt.rs, re-exported as `dev::fdt`): the encoder of chapter 5
 # of the Devicetree Specification v0.4 -- the header, the memory reservation
 # block, the begin/property/end token stream and the interned strings block.
 # About four hundred lines, `no_std + alloc`, no `unsafe`, no dependencies.
@@ -2133,6 +2133,9 @@ dev-virtio = ["dev-medium"]
 # -- one-cell interrupts out of a PLIC and a `/soc` wrapper against three-cell
 # interrupts out of a GIC and a `psci` node -- that happen to share a container.
 # Both `dev-riscv` and `dev-arm` depend on this; neither depends on the other.
+# The module itself is part of `core` (with the seams a device publishes its
+# node through, `core::dt::{riscv,arm}`), so this feature only gates the
+# `dev::fdt` path.
 dev-fdt = []
 
 # Parallel NOR flash (src/dev/flash/cfi): the Common Flash Interface query

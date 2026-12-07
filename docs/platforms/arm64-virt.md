@@ -1502,7 +1502,7 @@ would fail if it were an ordinary store.
 
 ## The format is shared; the generator is not
 
-[`src/dev/fdt.rs`](../../src/dev/fdt.rs) is the DTB *encoder*, behind `dev-fdt`,
+[`src/core/dt/fdt.rs`](../../src/core/dt/fdt.rs) is the DTB *encoder* (`dev::fdt` behind `dev-fdt`),
 and both boards depend on it. It used to be two files — `dev/arm/fdt.rs` was a
 copy of `dev/riscv/fdt.rs`, written as a strict subset so the move would be a
 deletion, which is exactly what it turned out to be. Chapter 5 of the

@@ -95,8 +95,8 @@
 //!
 //! # What this module is not
 //!
-//! The DTB *format* is not here. It is [`dev::fdt`](crate::dev::fdt), behind
-//! `dev-fdt`, and this module's [`dt`] is one of the two generators that write
+//! The DTB *format* is not here. It is [`core::dt::fdt`](crate::core::dt::fdt) (also
+//! `dev::fdt`), and this module's [`dt`] is one of the two generators that write
 //! through it — the other being [`dev::riscv::dt`](crate::dev::riscv::dt).
 //! Chapter 5 of the Devicetree Specification describes a container that knows
 //! nothing about the architecture inside it; which nodes go in the container

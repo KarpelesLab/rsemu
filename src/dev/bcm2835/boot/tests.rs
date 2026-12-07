@@ -1,7 +1,7 @@
 use super::*;
+use crate::core::dt::fdt::FdtWriter;
 use crate::core::space::{RamStore, Region};
 use crate::core::value::Width;
-use crate::dev::fdt::FdtWriter;
 use crate::dev::sd::card::{BusMode, Identity, IdentityText, SdCard};
 
 fn space() -> Arc<AddressSpace> {

@@ -1690,13 +1690,13 @@ impl Cfi {
 }
 
 #[cfg(feature = "dev-riscv")]
-impl crate::dev::riscv::dt::DtSource for Array {
-    fn dt_spec(&self) -> crate::dev::riscv::dt::NodeSpec {
+impl crate::core::dt::riscv::DtSource for Array {
+    fn dt_spec(&self) -> crate::core::dt::riscv::NodeSpec {
         // `cfi-flash` is the generic binding every CFI driver looks for, and
         // `bank-width` is how it learns the bus is wider than one part. The
         // address and size are supplied by the generator from the mapping, so
         // nothing here writes one down.
-        crate::dev::riscv::dt::NodeSpec::peripheral("flash", &["cfi-flash"])
+        crate::core::dt::riscv::NodeSpec::peripheral("flash", &["cfi-flash"])
             .with_cells("bank-width", alloc::vec![self.geom.bus_width() as u32])
     }
 }
@@ -1858,11 +1858,11 @@ impl Device for Cfi {
         // when `RealizeCtx` carries the machine graph (`ROADMAP.md` §4.4) this
         // block goes away entirely.
         #[cfg(feature = "dev-riscv")]
-        crate::dev::riscv::dt::publish(
+        crate::core::dt::riscv::publish(
             ctx.machine_objects(),
             &self.region,
             alloc::sync::Arc::downgrade(&self.array)
-                as alloc::sync::Weak<dyn crate::dev::riscv::dt::DtSource>,
+                as alloc::sync::Weak<dyn crate::core::dt::riscv::DtSource>,
         )?;
         Ok(())
     }

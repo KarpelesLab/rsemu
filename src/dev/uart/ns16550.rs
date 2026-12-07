@@ -21,7 +21,7 @@
 //! did either.
 //!
 //! One thing a board *does* own is how it describes the chip to its guest, and
-//! that is the `dev::riscv::dt::DtSource` impl below: a flattened device tree
+//! that is the `core::dt::riscv::DtSource` impl below: a flattened device tree
 //! is a RISC-V board's mechanism, so the impl is behind `dev-riscv` and a PC
 //! build does not compile it. `dev::flash::cfi` publishes itself under exactly
 //! the same condition and for the same reason.
@@ -985,9 +985,9 @@ impl MemOps for Registers {
 /// itself under the same condition, for the same reason, and both blocks go
 /// away when `RealizeCtx` carries the machine graph (`ROADMAP.md` §4.4).
 #[cfg(feature = "dev-riscv")]
-impl crate::dev::riscv::dt::DtSource for Registers {
-    fn dt_spec(&self) -> crate::dev::riscv::dt::NodeSpec {
-        let mut spec = crate::dev::riscv::dt::NodeSpec::peripheral("serial", &["ns16550a"])
+impl crate::core::dt::riscv::DtSource for Registers {
+    fn dt_spec(&self) -> crate::core::dt::riscv::NodeSpec {
+        let mut spec = crate::core::dt::riscv::NodeSpec::peripheral("serial", &["ns16550a"])
             .with_cells("clock-frequency", alloc::vec![self.frequency_hz])
             // Spelled out rather than left to the binding's defaults: this
             // board decodes three address lines and puts the registers one
@@ -1033,10 +1033,10 @@ impl Device for Uart16550 {
         // tree. Conditional rather than unconditional because the generator is
         // a RISC-V board's, not this chip's — see the impl above.
         #[cfg(feature = "dev-riscv")]
-        crate::dev::riscv::dt::publish(
+        crate::core::dt::riscv::publish(
             ctx.machine_objects(),
             &self.region,
-            Arc::downgrade(&self.regs) as alloc::sync::Weak<dyn crate::dev::riscv::dt::DtSource>,
+            Arc::downgrade(&self.regs) as alloc::sync::Weak<dyn crate::core::dt::riscv::DtSource>,
         )?;
         Ok(())
     }

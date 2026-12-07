@@ -121,7 +121,7 @@ pub mod ata;
 
 #[cfg(feature = "dev-fdt")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-fdt")))]
-pub mod fdt;
+pub use crate::core::dt::fdt;
 
 #[cfg(feature = "dev-medium")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-medium")))]

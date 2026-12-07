@@ -82,11 +82,11 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crate::core::device::{Device, DeviceClass, PropertySpec, RealizeCtx, ResetKind};
+use crate::core::dt::fdt::FdtTree;
 use crate::core::error::{Error, Result};
 use crate::core::props::{Props, ValueKind};
 use crate::core::space::{AddressSpace, MemAttrs, RequesterId};
 use crate::core::sync::{LockRank, Mutex};
-use crate::dev::fdt::FdtTree;
 use crate::dev::sd::slots::{self, Slot};
 use crate::machine::realize::{BindCtx, Instance};
 

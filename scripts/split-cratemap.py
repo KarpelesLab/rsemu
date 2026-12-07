@@ -24,7 +24,7 @@ g('dev-storage','dev/storage','dev/ata','dev/ahci','dev/nvme','dev/scsi','dev/wd
 g('dev-display','dev/display','dev/lcd','dev/sitronix','dev/solomon','dev/ilitek','dev/ultrachip','dev/sharp_memlcd','dev/dsipanel')
 g('dev-secure','dev/secure','dev/atmel','dev/infineon','dev/tropic','dev/ds28c36','dev/st31','dev/st25dv','dev/st25r3916','dev/st21nfc')
 g('dev-periph','dev/periph','dev/adp5587','dev/ak77xx','dev/axp192','dev/bq2560x','dev/bu21023','dev/cst3xx','dev/ft6x06','dev/gt911','dev/pca9420','dev/rx8581','dev/sgm7220','dev/stc3115','dev/thd89','dev/camera','dev/keypad','dev/gm65','dev/i2c_regfile','dev/i2c_bridge')
-g('dev-platform','dev/platform','dev/fdt','dev/riscv','dev/arm','dev/virtio','dev/uart','dev/dw_apb_i2c','dev/apb_bridge','dev/watchdog','dev/linuxboot','dev/linux_printk','dev/net')
+g('dev-platform','dev/platform','dev/riscv','dev/arm','dev/virtio','dev/uart','dev/dw_apb_i2c','dev/apb_bridge','dev/watchdog','dev/linuxboot','dev/linux_printk','dev/net')
 g('host','host/audio','host/display','host/input','host/gdb','host/monitor','host/vnc','host/window','host/trace','host/listen','host/terminal','host/signal','host/media')
 g('accel','accel/mod','accel/board','accel/cpu','accel/kvm','accel/preempt','accel/state','accel/sys','accel/tests')
 g('usermode','usermode'); g('umbrella','wasm','ffi','bin','build_info')
@@ -55,8 +55,6 @@ F = {
     # §2.3 gdb: the descriptor types go to core; the per-CPU statics in the
     # same file are what step A9 moves out, so they report as core -> cpu-*.
     'host/gdb/arch.rs': 'core',
-    # §2.2: the FDT writer joins the device-tree seam in core.
-    'dev/fdt.rs': 'core', 'dev/fdt/': 'core',
     # §1.2 row 5: a bus bridge, so STM32 boards need not pull dev-platform.
     'dev/apb_bridge.rs': 'bus', 'dev/apb_bridge/': 'bus',
 }
