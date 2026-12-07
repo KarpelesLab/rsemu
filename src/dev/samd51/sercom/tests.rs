@@ -1,4 +1,5 @@
     use super::*;
+    use crate::core::device::Device;
     use crate::core::hosts::HostObjects;
     use crate::host::chardev::CharPort;
 
@@ -228,4 +229,184 @@
         let (b, _) = usart();
         periph::round_trip(&a, &b);
         assert_eq!(b.peek_n(0x18, 1), a.peek_n(0x18, 1));
+    }
+
+    /// A SERCOM on end `a` of the link `l`, and end `b`: the far end.
+    fn on_link() -> (Block<Sercom>, Arc<LinkEnd>) {
+        let hosts = Arc::new(HostObjects::new());
+        let props = Props::new().with("link", "l").with_hosts(Arc::clone(&hosts));
+        let block = build(&props).unwrap();
+        let far = links::open(&hosts, "l").unwrap().end(Side::B);
+        (block, far)
+    }
+
+    /// One 8N1 character at `usart_up`'s rate: ten bits of sixteen ticks.
+    const CHAR: u64 = 160;
+
+    /// Take what the far end has been sent.
+    fn drain(far: &LinkEnd) -> Vec<u8> {
+        let mut out = [0u8; 16];
+        let n = far.read(&mut out);
+        out[..n].to_vec()
+    }
+
+    #[test]
+    fn on_a_link_each_character_lands_a_character_time_after_the_last() {
+        let (b, far) = on_link();
+        usart_up(&b);
+        assert_eq!(far.write(b"abc"), 3);
+        // The arrival hook published an event at the next tick.
+        let start = b.current_tick();
+        assert_eq!(b.next_event_tick(), Some(start + 1));
+        let mut landed = Vec::new();
+        while landed.len() < 3 {
+            periph::run_for(&b, 1);
+            if b.peek_n(0x18, 1) & RXC != 0 {
+                landed.push((b.current_tick() - start, b.peek_n(0x28, 1) as u8));
+            }
+            assert!(b.current_tick() - start < 10 * CHAR, "{landed:?}");
+        }
+        assert_eq!(
+            landed,
+            [(CHAR, b'a'), (2 * CHAR, b'b'), (3 * CHAR, b'c')],
+            "one character a character time, each at the end of its own frame"
+        );
+        assert_eq!(b.next_event_tick(), None, "the line is quiet");
+    }
+
+    #[test]
+    fn on_a_link_a_written_character_reaches_the_far_end_after_its_character_time() {
+        let (b, far) = on_link();
+        usart_up(&b);
+        b.poke_n(0x28, 1, u32::from(b'h'));
+        b.poke_n(0x28, 1, u32::from(b'i'));
+        periph::run_for(&b, CHAR - 1);
+        assert_eq!(drain(&far), b"");
+        periph::run_for(&b, 1);
+        assert_eq!(drain(&far), b"h");
+        assert_eq!(b.peek_n(0x18, 1) & (DRE | TXC), DRE);
+        periph::run_for(&b, CHAR - 1);
+        assert_eq!(drain(&far), b"");
+        periph::run_for(&b, 1);
+        assert_eq!(drain(&far), b"i");
+        assert_eq!(b.peek_n(0x18, 1) & TXC, TXC);
+    }
+
+    #[test]
+    fn on_a_link_a_character_nobody_reads_in_time_overflows_the_buffer() {
+        let (b, far) = on_link();
+        usart_up(&b);
+        far.write(b"abcde");
+        // a and b fill the buffer and c waits in the shift register; d's
+        // start bit, as c's frame ends, is the overflow (§34.6.2, "Data
+        // Reception").
+        periph::run_for(&b, 3 * CHAR - 1);
+        assert_eq!(b.peek_n(0x1a, 2) & BUFOVF, 0, "nothing lost yet");
+        periph::run_for(&b, 2);
+        assert_eq!(b.peek_n(0x18, 1) & ERROR, ERROR);
+        assert_eq!(b.peek_n(0x1a, 2) & BUFOVF, BUFOVF);
+        periph::run_for(&b, 3 * CHAR);
+        for want in *b"abc" {
+            assert_eq!(b.peek_n(0x18, 1) & RXC, RXC);
+            assert_eq!(b.peek_n(0x28, 1), u32::from(want));
+        }
+        assert_eq!(b.peek_n(0x18, 1) & RXC, 0, "d and e were lost");
+        // With the flags cleared, the line carries on.
+        b.poke_n(0x1a, 2, BUFOVF);
+        b.poke_n(0x18, 1, ERROR);
+        far.write(b"f");
+        periph::run_for(&b, CHAR + 1);
+        assert_eq!(b.peek_n(0x28, 1), u32::from(b'f'));
+        assert_eq!(b.peek_n(0x18, 1) & ERROR, 0);
+        assert_eq!(b.peek_n(0x1a, 2) & BUFOVF, 0);
+    }
+
+    #[test]
+    fn a_receiver_that_is_off_leaves_the_bytes_on_the_link() {
+        let (b, far) = on_link();
+        far.write(b"x");
+        periph::run_for(&b, 4 * CHAR);
+        assert_eq!(b.next_event_tick(), None, "nothing to receive it");
+        usart_up(&b);
+        assert_eq!(b.peek_n(0x18, 1) & RXC, 0);
+        periph::run_for(&b, CHAR + 1);
+        assert_eq!(b.peek_n(0x28, 1), u32::from(b'x'));
+    }
+
+    #[test]
+    fn a_snapshot_mid_frame_carries_the_frame_and_the_bytes_on_the_link() {
+        let (a, far_a) = on_link();
+        usart_up(&a);
+        far_a.write(b"wxyz");
+        a.poke_n(0x28, 1, u32::from(b'q'));
+        periph::run_for(&a, CHAR / 2);
+        let (b, far_b) = on_link();
+        periph::round_trip(&a, &b);
+        for (block, far) in [(&a, &far_a), (&b, &far_b)] {
+            periph::run_for(block, 2 * CHAR);
+            assert_eq!(drain(far), b"q");
+            let got: Vec<u32> = (0..2).map(|_| block.peek_n(0x28, 1)).collect();
+            assert_eq!(got, [u32::from(b'w'), u32::from(b'x')]);
+            periph::run_for(block, 2 * CHAR);
+            let got: Vec<u32> = (0..2).map(|_| block.peek_n(0x28, 1)).collect();
+            assert_eq!(got, [u32::from(b'y'), u32::from(b'z')]);
+            assert_eq!(block.peek_n(0x1a, 2) & BUFOVF, 0);
+        }
+    }
+
+    #[test]
+    fn a_v2_snapshot_upgrades_to_v3() {
+        use crate::core::state::{MachineShape, Migrations, StateReader, StateWriter};
+
+        let (saved, port) = usart();
+        usart_up(&saved);
+        port.feed(b"z");
+        saved.poke_n(0x28, 1, u32::from(b'q'));
+        periph::run_for(&saved, 100);
+        let mut shape = MachineShape::new();
+        shape.add_device("sercom", CLASS_NAME).unwrap();
+        let mut w = StateWriter::new(shape.clone());
+        {
+            let mut chunk = w.chunk("sercom", CLASS_NAME, STATE_VERSION).unwrap();
+            Device::save(&saved, &mut chunk).unwrap();
+        }
+        let v3 = w.to_vec().unwrap();
+        let reader = StateReader::new(&v3).unwrap();
+        let (_, _, body) = reader.load_raw("sercom").unwrap();
+        // v3's tail: two u32s, a u64, and an empty byte string on a port.
+        let mut empty = Vec::new();
+        empty.write_bytes(&[]).unwrap();
+        let cut = 4 + 8 + 4 + empty.len();
+        let mut w = StateWriter::new(shape);
+        w.raw_chunk("sercom", CLASS_NAME, 2, &body[..body.len() - cut])
+            .unwrap();
+        let old = w.to_vec().unwrap();
+        let mut steps = Migrations::new();
+        migrations(&mut steps).unwrap();
+        let reader = StateReader::new(&old).unwrap();
+        let chunk = reader
+            .load("sercom", CLASS_NAME, STATE_VERSION, &steps)
+            .unwrap();
+        assert!(chunk.migrated());
+        let (restored, _) = usart();
+        Device::load(&restored, &mut chunk.reader()).unwrap();
+        let want = saved.peripheral().state.lock().clone();
+        let got = restored.peripheral().state.lock().clone();
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn port_and_link_together_are_refused() {
+        let hosts = Arc::new(HostObjects::new());
+        let props = Props::new()
+            .with("port", "u")
+            .with("link", "l")
+            .with_hosts(Arc::clone(&hosts));
+        let err = build(&props).unwrap_err();
+        assert!(err.to_string().contains("`port` and `link`"), "{err}");
+        let props = Props::new()
+            .with("link", "l")
+            .with("side", "c")
+            .with_hosts(hosts);
+        assert!(build(&props).is_err());
     }

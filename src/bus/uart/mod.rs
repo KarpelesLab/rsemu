@@ -225,6 +225,15 @@ impl LinkEnd {
         *self.link.arrival[self.side as usize].lock() = Some(hook);
     }
 
+    /// How many bytes the other end has written and this one not yet read,
+    /// without taking any: for a receiver that starts a frame only when one
+    /// is waiting.
+    #[must_use]
+    pub fn pending(&self) -> usize {
+        let (inbound, _) = self.link.queues(self.side);
+        inbound.lock().len()
+    }
+
     /// Write the bytes on their way to this end into its device's chunk.
     ///
     /// # Errors

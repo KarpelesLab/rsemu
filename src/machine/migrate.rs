@@ -159,6 +159,8 @@ pub fn default_migrations() -> Result<Migrations> {
     crate::dev::stm32::pwr::migrations(&mut migrations)?;
     #[cfg(feature = "dev-stm32-flash-h7")]
     crate::dev::stm32::flash_h7::migrations(&mut migrations)?;
+    #[cfg(feature = "dev-samd51")]
+    crate::dev::samd51::sercom::migrations(&mut migrations)?;
     Ok(migrations)
 }
 

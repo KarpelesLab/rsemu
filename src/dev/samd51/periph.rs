@@ -696,6 +696,21 @@ impl<P: Peripheral> Shared<P> {
         }
     }
 
+    /// Publish an event at the block's next tick and tell the scheduler, for
+    /// a hook that runs inside another device's call — a far end writing
+    /// into a serial link, say — and may take no lock of the block's: only
+    /// atomics and the lazy handle are touched. The advance there finds what
+    /// arrived and publishes the real next event.
+    pub fn event_soon(&self) {
+        if P::LAZY {
+            let soon = self.hub.tick.load(Ordering::Relaxed).saturating_add(1);
+            self.hub.next.fetch_min(soon, Ordering::Relaxed);
+            if let Some(handle) = self.hub.lazy.handle() {
+                handle.event_moved();
+            }
+        }
+    }
+
     /// Tell the scheduler the block's next event has moved, from a path that
     /// is not a bus access — a sibling's call, say.
     pub fn reschedule(&self) {

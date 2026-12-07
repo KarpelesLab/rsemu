@@ -22,7 +22,8 @@
 //!
 //! # USART (§34)
 //!
-//! On the character port named by `port`. A character is a start bit,
+//! On the character port named by `port`, or on a line to another device on
+//! the board, `link` (see *A link to another device*). A character is a start bit,
 //! `CHSIZE` data bits, a parity bit if `FORM` asks for one, and one or two
 //! stop bits (`SBMODE`); its time is that many bits at the rate `BAUD` sets
 //! from the object's clock — `GCLK_SERCOMx_CORE`, which `samd51.clocks`
@@ -39,6 +40,43 @@
 //!   read of `DATA` takes the oldest — except a debugger's, which takes
 //!   nothing. A byte the port offers while the buffer is full stays in the
 //!   port. Parity, framing and overflow errors do not happen.
+//!
+//! ## A link to another device
+//!
+//! `link = "<name>"` puts the USART on one end (`side`, default `"a"`) of a
+//! [`bus::uart`](crate::bus::uart) link instead of a character port: the
+//! serial line runs to another chip on the board — the BitBox02 Nova's
+//! Bluetooth co-processor on SERCOM0 — rather than out of the machine, so
+//! nothing on it is recorded as host input. `port` and `link` are two
+//! different lines, and naming both is refused.
+//!
+//! The far end hands its bytes over all at once; the line spaces them out.
+//! With `RXEN` set and the receiver idle, a byte waiting on the link starts
+//! a frame, which ends a character time later (§34.6.2, "Data Reception"):
+//! the character moves into the two-level receive buffer and `RXC` rises,
+//! one character a character time, and the next byte's frame starts as the
+//! last ends. The link tells the SERCOM when the far end writes
+//! ([`LinkEnd::on_arrival`]), so the first frame starts at the SERCOM's next
+//! tick rather than wherever the scheduler's round happens to close. Bytes
+//! the far end sends while the receiver is off wait on the link, as on
+//! `st.usart`.
+//!
+//! The line does not wait for software. A character that ends with the
+//! buffer full stays in the receive shift register, and a start bit that
+//! arrives while it is there is an overflow (§34.6.2, "Data Reception";
+//! §34.8, `STATUS.BUFOVF`): `BUFOVF` and `INTFLAG.ERROR` are set and that
+//! frame is lost. Reading `DATA` makes room, and the waiting character moves
+//! into the buffer. `BUFOVF` is set at the overflow whatever `CTRLA.IBON`
+//! says; its in-stream position for `IBON` = 0 is not modelled.
+//!
+//! A character written to `DATA` reaches the link when its character time
+//! on the wire has passed, as on a port. The frame being received, the
+//! character waiting in the shift register and the bytes on the link not yet
+//! taken are all in the snapshot.
+//!
+//! The DMAC's trigger inputs follow `RXC` and `DRE` as for a port; it serves
+//! a request a tick of its own clock after it rises (`dev::samd51::dmac`),
+//! far inside a character time.
 //!
 //! # SPI master (§35)
 //!
@@ -87,13 +125,16 @@
 //! emulator source of any licence was consulted.
 
 use alloc::collections::VecDeque;
+use alloc::format;
+use alloc::string::ToString;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crate::bus::i2c::{self, Ack, Address, Direction, I2cBus};
 use crate::bus::spi::{self, ChipSelect, SpiBus};
 use crate::core::device::{DeviceClass, PropertySpec, ResetKind};
-use crate::core::error::Result;
+use crate::bus::uart::{LinkEnd, Side, links};
+use crate::core::error::{Error, Result};
 use crate::core::props::{Props, ValueKind};
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
 use crate::core::sync::{LockRank, Mutex};
@@ -103,10 +144,22 @@ use crate::host::chardev::{CharDevice, ports};
 use crate::machine::validate::{PortDir, PropSchema};
 
 const CLASS_NAME: &str = "samd51.sercom";
-const STATE_VERSION: u32 = 2;
+/// The snapshot chunk version. Version 3 appended the link's receive frame,
+/// the character waiting in the shift register and the bytes in flight
+/// toward this end of a `link` ([`migrations`]).
+const STATE_VERSION: u32 = 3;
 
 /// "No byte in flight" in [`State::sb_due`].
 const NO_BYTE: u64 = u64::MAX;
+
+/// "No character" in [`State::rx_frame`] and [`State::rx_held`].
+const NO_CHAR: u32 = u32::MAX;
+/// In [`State::rx_frame`]: the frame started while the shift register was
+/// still holding a character, so it is lost (`BUFOVF`).
+const LOST: u32 = 1 << 31;
+
+/// `STATUS.BUFOVF` (§34.8).
+const BUFOVF: u32 = 1 << 2;
 
 const SWRST: u32 = 1 << 0;
 const ENABLE: u32 = 1 << 1;
@@ -179,6 +232,13 @@ struct State {
     rx: VecDeque<u16>,
     /// USART: when the port is next sampled.
     rx_next: u64,
+    /// USART on a link: the character being received, with [`LOST`] if the
+    /// frame overflowed, or [`NO_CHAR`]; and the tick its frame ends.
+    rx_frame: u32,
+    rx_end: u64,
+    /// USART on a link: a received character waiting in the shift register
+    /// for room in the buffer, or [`NO_CHAR`].
+    rx_held: u32,
     /// I²C: the byte in `DATA`, and whether the transaction reads.
     data: u32,
     reading: bool,
@@ -208,6 +268,9 @@ impl State {
             tx_done: 0,
             rx: VecDeque::new(),
             rx_next: 0,
+            rx_frame: NO_CHAR,
+            rx_end: 0,
+            rx_held: NO_CHAR,
             data: 0,
             reading: false,
             sb_due: NO_BYTE,
@@ -236,6 +299,32 @@ impl State {
 
     fn usart(&self) -> bool {
         self.mode() <= MODE_USART_INT
+    }
+
+    /// The USART's receiver is on.
+    fn receiving(&self) -> bool {
+        self.enabled() && self.usart() && self.ctrlb & RXEN != 0
+    }
+
+    /// Move the character waiting in the shift register into the buffer, if
+    /// there is room for it.
+    fn unhold(&mut self) {
+        if self.rx_held != NO_CHAR && self.rx.len() < RX_DEPTH {
+            self.rx.push_back(self.rx_held as u16);
+            self.rx_held = NO_CHAR;
+        }
+    }
+
+    /// The tick of the receiver's next event on a link: the end of the frame
+    /// on the wire, or the next tick if a byte is waiting to start one.
+    fn link_rx_event(&self, waiting: bool) -> Option<u64> {
+        if self.rx_frame != NO_CHAR {
+            Some(self.rx_end)
+        } else if waiting && self.receiving() {
+            Some(self.tick + 1)
+        } else {
+            None
+        }
     }
 
     fn chsize_mask(&self) -> u16 {
@@ -309,6 +398,9 @@ impl State {
 #[derive(Debug)]
 pub struct Sercom {
     port: Option<Arc<dyn CharDevice>>,
+    /// `link = "<name>"`: the USART's line is this end of a link to another
+    /// device on the board, in place of `port`.
+    link: Option<Arc<LinkEnd>>,
     spi: Option<(Arc<SpiBus>, ChipSelect)>,
     i2c: Option<Arc<I2cBus>>,
     /// Whether a board wired `ss`; configuration, fixed at construction.
@@ -491,6 +583,50 @@ impl Sercom {
     fn start_shift(s: &mut State) {
         s.tx_done = s.tick + s.char_ticks();
     }
+
+    /// Whether a byte is waiting on the link to start a frame.
+    fn link_waiting(&self) -> bool {
+        self.link.as_ref().is_some_and(|end| end.pending() > 0)
+    }
+
+    /// On a link, with the receiver on and idle: start the frame of the next
+    /// byte waiting there, at `s.tick`. A start bit that comes while the
+    /// shift register holds a character the full buffer had no room for is
+    /// an overflow (§34.6.2), and that frame is lost.
+    fn start_frame(&self, s: &mut State) {
+        let Some(end) = self.link.as_ref() else {
+            return;
+        };
+        if s.rx_frame != NO_CHAR || !s.receiving() {
+            return;
+        }
+        let Some(byte) = end.read_byte() else {
+            return;
+        };
+        let lost = s.rx_held != NO_CHAR;
+        if lost {
+            s.status |= BUFOVF;
+            s.flag |= ERROR;
+        }
+        s.rx_frame = u32::from(u16::from(byte) & s.chsize_mask()) | if lost { LOST } else { 0 };
+        s.rx_end = s.tick + s.char_ticks();
+    }
+
+    /// On a link: the frame on the wire ended at `s.tick`. Its character
+    /// moves into the buffer, or waits in the shift register if the buffer
+    /// is full; then the next byte waiting starts its frame.
+    fn end_frame(&self, s: &mut State) {
+        let c = s.rx_frame;
+        s.rx_frame = NO_CHAR;
+        if c & LOST == 0 && s.receiving() {
+            if s.rx.len() < RX_DEPTH {
+                s.rx.push_back(c as u16);
+            } else {
+                s.rx_held = c;
+            }
+        }
+        self.start_frame(s);
+    }
 }
 
 impl Peripheral for Sercom {
@@ -498,6 +634,20 @@ impl Peripheral for Sercom {
 
     fn class(&self) -> &'static DeviceClass {
         &CLASS
+    }
+
+    fn attached(&self, shared: &Arc<periph::Shared<Self>>) {
+        if let Some(end) = &self.link {
+            // Told when the far end writes, so the frame its first byte
+            // starts is an event the scheduler hears of now rather than at
+            // the close of a long round.
+            let shared = Arc::downgrade(shared);
+            end.on_arrival(Arc::new(move || {
+                if let Some(shared) = shared.upgrade() {
+                    shared.event_soon();
+                }
+            }));
+        }
     }
 
     fn pac_exempt(&self, offset: u32) -> u32 {
@@ -538,6 +688,7 @@ impl Peripheral for Sercom {
                         let front = s.rx.front().copied().unwrap_or(0);
                         if !debug {
                             s.rx.pop_front();
+                            s.unhold();
                         }
                         u32::from(front)
                     }
@@ -730,7 +881,13 @@ impl Peripheral for Sercom {
         w.write_bool(s.reading)?;
         w.write_bool(s.ss_low)?;
         w.write_u64(s.tick)?;
-        w.write_u64(s.sb_due)
+        w.write_u64(s.sb_due)?;
+        // Version 3: a link's frame on the wire, the character waiting in
+        // the shift register, and the bytes on the link not yet taken.
+        w.write_u32(s.rx_frame)?;
+        w.write_u64(s.rx_end)?;
+        w.write_u32(s.rx_held)?;
+        crate::bus::uart::save_in_flight(self.link.as_deref(), w)
     }
 
     fn load(&self, r: &mut ChunkReader<'_>) -> Result<()> {
@@ -763,6 +920,19 @@ impl Peripheral for Sercom {
         s.ss_low = r.read_bool()?;
         s.tick = r.read_u64()?;
         s.sb_due = r.read_u64()?;
+        let char_or_none = |c: u32, lost: u32| -> Result<u32> {
+            if c == NO_CHAR || c & !lost <= 0x1ff {
+                Ok(c)
+            } else {
+                Err(Error::State(format!(
+                    "a samd51.sercom snapshot holds {c:#x} as a received character"
+                )))
+            }
+        };
+        s.rx_frame = char_or_none(r.read_u32()?, LOST)?;
+        s.rx_end = r.read_u64()?;
+        s.rx_held = char_or_none(r.read_u32()?, 0)?;
+        crate::bus::uart::load_in_flight(self.link.as_deref(), r)?;
         if let Some((bus, cs)) = self.spi.as_ref()
             && s.ss_low
         {
@@ -785,7 +955,11 @@ impl Peripheral for Sercom {
             return None;
         }
         let tx = (!s.tx.is_empty()).then_some(s.tx_done);
-        let rx = (s.ctrlb & RXEN != 0 && self.port.is_some()).then_some(s.rx_next);
+        let rx = if self.link.is_some() {
+            s.link_rx_event(self.link_waiting())
+        } else {
+            (s.ctrlb & RXEN != 0 && self.port.is_some()).then_some(s.rx_next)
+        };
         let next = match (tx, rx) {
             (Some(a), Some(b)) => a.min(b),
             (a, b) => a.or(b)?,
@@ -813,9 +987,16 @@ impl Peripheral for Sercom {
                 }
                 return;
             }
+            // A byte the link has been holding while the receiver was idle
+            // starts its frame where the receiver stands.
+            self.start_frame(&mut s);
             let next = if s.enabled() && s.usart() {
                 let tx = (!s.tx.is_empty()).then_some(s.tx_done);
-                let rx = (s.ctrlb & RXEN != 0 && self.port.is_some()).then_some(s.rx_next);
+                let rx = if self.link.is_some() {
+                    (s.rx_frame != NO_CHAR).then_some(s.rx_end)
+                } else {
+                    (s.ctrlb & RXEN != 0 && self.port.is_some()).then_some(s.rx_next)
+                };
                 match (tx, rx) {
                     (Some(a), Some(b)) => Some(a.min(b)),
                     (a, b) => a.or(b),
@@ -834,7 +1015,11 @@ impl Peripheral for Sercom {
                             Sercom::start_shift(&mut s);
                         }
                     }
-                    if s.ctrlb & RXEN != 0 && s.rx_next <= s.tick {
+                    if self.link.is_some() {
+                        if s.rx_frame != NO_CHAR && s.rx_end <= s.tick {
+                            self.end_frame(&mut s);
+                        }
+                    } else if s.ctrlb & RXEN != 0 && s.rx_next <= s.tick {
                         sample = s.rx.len() < RX_DEPTH;
                         s.rx_next = s.tick + s.char_ticks();
                     }
@@ -842,8 +1027,14 @@ impl Peripheral for Sercom {
                 _ => s.tick = to,
             }
         }
-        if let (Some(c), Some(port)) = (sent, self.port.as_ref()) {
-            port.write_byte(c as u8);
+        if let Some(c) = sent {
+            // A link that is full drops the character, as a port does: the
+            // line does not wait for the far end.
+            if let Some(end) = self.link.as_ref() {
+                end.write_byte(c as u8);
+            } else if let Some(port) = self.port.as_ref() {
+                port.write_byte(c as u8);
+            }
         }
         if sample && let Some(byte) = self.port.as_ref().and_then(|p| p.read_byte()) {
             self.state.lock().rx.push_back(u16::from(byte));
@@ -856,13 +1047,25 @@ impl Peripheral for Sercom {
 pub static CLASS: DeviceClass = DeviceClass {
     name: CLASS_NAME,
     version: STATE_VERSION,
-    summary: "SAM D5x SERCOM: a USART on a character port, an SPI master or an I2C master, as CTRLA.MODE says",
+    summary: "SAM D5x SERCOM: a USART on a character port or a link, an SPI master or an I2C master, as CTRLA.MODE says",
     properties: &[
         PropertySpec {
             name: "port",
             kind: ValueKind::Str,
             required: false,
             summary: "the character port the USART talks to",
+        },
+        PropertySpec {
+            name: "link",
+            kind: ValueKind::Str,
+            required: false,
+            summary: "a serial link to another device on the board, by name, instead of a character port",
+        },
+        PropertySpec {
+            name: "side",
+            kind: ValueKind::Str,
+            required: false,
+            summary: "which end of the `link` this is: \"a\" (the default) or \"b\"",
         },
         PropertySpec {
             name: "spi",
@@ -888,9 +1091,38 @@ pub static CLASS: DeviceClass = DeviceClass {
 
 pub(super) fn build(props: &Props) -> Result<Block<Sercom>> {
     periph::build(props, |r, props| {
-        let port = match r.optional_str("port")? {
-            Some(name) => Some(ports::attach(props, name)? as Arc<dyn CharDevice>),
-            None => None,
+        let port_name = r.optional_str("port")?;
+        let link_name = r.optional_str("link")?;
+        let side = r.optional_str("side")?;
+        let (port, link) = match (port_name, link_name) {
+            (Some(_), Some(_)) => {
+                return Err(Error::Property(
+                    "`port` and `link` are two different lines: a SERCOM USART on a link to \
+                     another device has no character port"
+                        .to_string(),
+                ));
+            }
+            (_, Some(name)) => {
+                let side = match side {
+                    None => Side::A,
+                    Some(side) => Side::parse(side).ok_or_else(|| {
+                        Error::Property(format!("`side` is \"a\" or \"b\", not {side:?}"))
+                    })?,
+                };
+                (None, Some(links::attach(props, name)?.end(side)))
+            }
+            (Some(name), None) => (
+                Some(ports::attach(props, name)? as Arc<dyn CharDevice>),
+                None,
+            ),
+            (None, None) => {
+                if side.is_some() {
+                    return Err(Error::Property(
+                        "`side` is only read with `link`".to_string(),
+                    ));
+                }
+                (None, None)
+            }
         };
         let cs = r.or_range("cs", 0u64, 0..=(spi::MAX_CHIP_SELECTS as u64 - 1))? as u8;
         let spi = match r.optional_str("spi")? {
@@ -903,6 +1135,7 @@ pub(super) fn build(props: &Props) -> Result<Block<Sercom>> {
         };
         Ok(Sercom {
             port,
+            link,
             spi,
             i2c,
             ss_wired: Mutex::with_rank(LockRank::DEVICE, false),
@@ -912,10 +1145,37 @@ pub(super) fn build(props: &Props) -> Result<Block<Sercom>> {
     })
 }
 
+/// Snapshot upgrades for `samd51.sercom`, which
+/// `crate::machine::default_migrations` collects.
+///
+/// # v2 -> v3: a link's receiver and bytes in flight
+///
+/// v3 appends the frame a `link` is receiving (`u32`, `u32::MAX` for none),
+/// the tick it ends (`u64`), the character waiting in the shift register
+/// (`u32`, `u32::MAX` for none) and the bytes in flight toward this end of
+/// the link (a byte string). A v2 build had no `link`, so the step appends
+/// none of each.
+///
+/// # Errors
+///
+/// [`Error::State`] if a step is already registered for this class.
+pub fn migrations(migrations: &mut crate::core::state::Migrations) -> Result<()> {
+    migrations.register(CLASS_NAME, 2, |r, out| {
+        let body = r.take(r.remaining())?;
+        out.extend_from_slice(body);
+        out.write_u32(NO_CHAR)?;
+        out.write_u64(0)?;
+        out.write_u32(NO_CHAR)?;
+        out.write_bytes(&[])
+    })
+}
+
 glue!(
     build,
     periph::schema(CLASS_NAME, &["irq0", "irq1", "irq2", "irq3"])
         .prop(PropSchema::new("port", ValueKind::Str))
+        .prop(PropSchema::new("link", ValueKind::Str))
+        .prop(PropSchema::new("side", ValueKind::Str).values(&["a", "b"]))
         .prop(PropSchema::new("spi", ValueKind::Str))
         .prop(PropSchema::new("cs", ValueKind::Uint))
         .prop(PropSchema::new("i2c", ValueKind::Str))

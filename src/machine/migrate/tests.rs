@@ -44,6 +44,8 @@ const CLASSES: &[&str] = &[
     "st.pwr",
     #[cfg(feature = "dev-stm32-flash-h7")]
     "st.flash-h7",
+    #[cfg(feature = "dev-samd51")]
+    "samd51.sercom",
 ];
 
 #[test]
