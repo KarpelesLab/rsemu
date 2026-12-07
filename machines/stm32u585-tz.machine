@@ -701,17 +701,21 @@ machine "stm32u585-tz" {
   wire gpioc.p13 -> tamp.in1
   wire gpioc.p13 -> rtc.ts
 
-  # Resets. Each watchdog latches its own cause in RCC_CSR; they meet at a
+  # Resets. Each source latches its own cause in RCC_CSR; they meet at a
   # wire.or rather than sharing a net, so firmware can still tell which one
-  # rebooted it. OBL_LAUNCH reloads the option bytes, which is a reset too.
-  object sysreset "wire.or" { inputs = 3 }
-  wire iwdg.reset   -> rcc.iwdgrst
-  wire iwdg.reset   -> sysreset.in0
-  wire wwdg.reset   -> rcc.wwdgrst
-  wire wwdg.reset   -> sysreset.in1
-  wire eflash.reset -> rcc.oblrst
-  wire eflash.reset -> sysreset.in2
-  wire sysreset.out -> cpu.reset
+  # rebooted it. SYSRESETREQ is the software reset (`NVIC_SystemReset()`,
+  # RCC_CSR.SFTRSTF, RM0456 §11); OBL_LAUNCH reloads the option bytes,
+  # which is a reset too.
+  object sysreset "wire.or" { inputs = 4 }
+  wire cpu.sysresetreq -> rcc.sftrst
+  wire cpu.sysresetreq -> sysreset.in3
+  wire iwdg.reset      -> rcc.iwdgrst
+  wire iwdg.reset      -> sysreset.in0
+  wire wwdg.reset      -> rcc.wwdgrst
+  wire wwdg.reset      -> sysreset.in1
+  wire eflash.reset    -> rcc.oblrst
+  wire eflash.reset    -> sysreset.in2
+  wire sysreset.out    -> cpu.reset
   wire dbgmcu.iwdg  -> iwdg.freeze
   wire dbgmcu.wwdg  -> wwdg.freeze
 }

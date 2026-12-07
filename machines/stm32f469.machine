@@ -1302,11 +1302,13 @@ machine "stm32f469" {
 
   # -- resets ----------------------------------------------------------------
   #
-  # Either watchdog expiring pulses `reset`, and a watchdog reset on the part is
-  # a system reset: the core restarts and `RCC_CSR` remembers which of the two
-  # did it, because the flag is RCC's state and not the watchdog's. So each
-  # pulse goes two places — the core's reset input, and the matching cause pin
-  # on RCC. That is the whole of the difference between a board that reboots and
+  # Either watchdog expiring pulses `reset`, and so does the core's own
+  # `SYSRESETREQ` (`AIRCR = 0x05FA0004`, which is `NVIC_SystemReset()`); each
+  # is a system reset on the part: the core restarts and `RCC_CSR` remembers
+  # which of the three did it, because the flag is RCC's state and not the
+  # source's (RM0090 §6.1.2, §7.3.21: `SFTRSTF` for the software reset). So
+  # each pulse goes two places — the core's reset input, and the matching
+  # cause pin on RCC. That is the whole of the difference between a board that reboots and
   # a board whose firmware can tell you *why* it rebooted.
   #
   # `cpu.reset` resets the core and not the peripherals, which is narrower than
@@ -1330,14 +1332,19 @@ machine "stm32f469" {
   # rebooted it. Every unit test in the tree passes with that wiring;
   # `tests/stm32f407_watchdog.rs` is what catches it.
   #
-  # So each watchdog keeps its own net, reaching only its own cause pin and one
+  # So each source keeps its own net, reaching only its own cause pin and one
   # input of the gate, and the gate is the single thing that drives the core.
-  object wdgreset "wire.or" { inputs = 2 }
-  wire iwdg.reset   -> rcc.iwdgrst
-  wire iwdg.reset   -> wdgreset.in0
-  wire wwdg.reset   -> rcc.wwdgrst
-  wire wwdg.reset   -> wdgreset.in1
-  wire wdgreset.out -> cpu.reset
+  # `SYSRESETREQ` is no different: on the watchdogs' net it would set
+  # `SFTRSTF` on every watchdog reset, and on `cpu.reset`'s own net, every
+  # watchdog reset would look like a software one.
+  object sysreset "wire.or" { inputs = 3 }
+  wire cpu.sysresetreq -> rcc.sftrst
+  wire cpu.sysresetreq -> sysreset.in0
+  wire iwdg.reset      -> rcc.iwdgrst
+  wire iwdg.reset      -> sysreset.in1
+  wire wwdg.reset      -> rcc.wwdgrst
+  wire wwdg.reset      -> sysreset.in2
+  wire sysreset.out    -> cpu.reset
 
   # -- the debug freeze lines ------------------------------------------------
   #
