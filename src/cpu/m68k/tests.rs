@@ -627,7 +627,10 @@ fn construction_from_properties_validates_what_it_is_given() {
 
     let mut registry = Registry::new();
     super::register_classes(&mut registry).unwrap();
-    assert!(super::register_classes(&mut registry).is_err(), "no double claims");
+    assert!(
+        super::register_classes(&mut registry).is_err(),
+        "no double claims"
+    );
     let device = registry.create("cpu.m68k", &Props::new()).unwrap();
     assert_eq!(device.class().name, "cpu.m68k");
 }

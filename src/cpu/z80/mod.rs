@@ -1331,9 +1331,10 @@ pub static CLASS: DeviceClass = DeviceClass {
     construct: |props| Ok(Box::new(Z80::from_props(props)?)),
 };
 
-/// Register the Z80 core with a [`Catalog`](crate::machine::Catalog), under the
-/// family key `cpu-z80`: classes, bindings, schemas and snapshot migrations
-/// (`docs/split/design.md` §2.1). A second call is a no-op.
+/// Register the Z80 core with a
+/// [`Catalog`](crate::machine::Catalog), under the family key `cpu-z80`: its
+/// classes, bindings, schemas and snapshot migrations (`docs/split/design.md`
+/// §2.1). A second call is a no-op.
 ///
 /// # Errors
 ///

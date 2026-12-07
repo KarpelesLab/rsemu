@@ -571,9 +571,10 @@ pub static CLASS: DeviceClass = DeviceClass {
     construct: |props| Ok(Box::new(Spc700::from_props(props)?)),
 };
 
-/// Register the SPC700 core with a [`Catalog`](crate::machine::Catalog), under the
-/// family key `cpu-spc700`: classes, bindings, schemas and snapshot migrations
-/// (`docs/split/design.md` §2.1). A second call is a no-op.
+/// Register the SPC700 core with a
+/// [`Catalog`](crate::machine::Catalog), under the family key `cpu-spc700`: its
+/// classes, bindings, schemas and snapshot migrations (`docs/split/design.md`
+/// §2.1). A second call is a no-op.
 ///
 /// # Errors
 ///

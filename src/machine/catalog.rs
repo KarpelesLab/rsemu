@@ -1887,6 +1887,23 @@ fn families() -> Vec<(&'static str, Register)> {
         feature = "cpu-arm-v7m"
     ))]
     out.push(("cpu-arm", crate::cpu::arm::register));
+    out.push(("bus", crate::bus::family::register));
+    out.push(("dev-platform", crate::dev::platform::register));
+    out.push(("dev-storage", crate::dev::storage::register));
+    out.push(("dev-display", crate::dev::display::register));
+    out.push(("dev-periph", crate::dev::periph::register));
+    out.push(("dev-secure", crate::dev::secure::register));
+    #[cfg(any(
+        feature = "dev-usb-ehci",
+        feature = "dev-usb-chipidea",
+        feature = "dev-usb-dwc2",
+        feature = "dev-usb-hid",
+        feature = "dev-usb-cdc-host",
+        feature = "dev-usb-msd",
+        feature = "dev-usb-hub",
+        feature = "dev-usb-xhci"
+    ))]
+    out.push(("dev-usb", crate::dev::usb::register));
     out.push(("rsemu-unmoved", unmoved));
     out
 }
@@ -1912,140 +1929,30 @@ fn unmoved(c: &mut Catalog) -> Result<()> {
         crate::dev::ppu::register(reg)?;
         #[cfg(feature = "dev-nes")]
         crate::dev::apu::register(reg)?;
-        #[cfg(any(feature = "dev-at24c", feature = "dev-atecc"))]
-        crate::dev::atmel::register(reg)?;
-        #[cfg(feature = "dev-st25dv")]
-        crate::dev::st25dv::register(reg)?;
-        #[cfg(feature = "dev-st25r3916")]
-        crate::dev::st25r3916::register(reg)?;
-        #[cfg(feature = "dev-optiga")]
-        crate::dev::infineon::register(reg)?;
-        #[cfg(feature = "dev-tropic01")]
-        crate::dev::tropic::register(reg)?;
-        #[cfg(feature = "dev-ds28c36")]
-        crate::dev::ds28c36::register(reg)?;
-        #[cfg(feature = "dev-st31")]
-        crate::dev::st31::register(reg)?;
         #[cfg(feature = "dev-apple1")]
         crate::dev::apple1::register(reg)?;
         #[cfg(feature = "dev-amiga")]
         crate::dev::amiga::register(reg)?;
         #[cfg(feature = "dev-mac")]
         crate::dev::mac::register(reg)?;
-        #[cfg(feature = "dev-arm")]
-        crate::dev::arm::register(reg)?;
-        #[cfg(feature = "dev-riscv")]
-        crate::dev::riscv::register(reg)?;
-        #[cfg(feature = "dev-virtio")]
-        crate::dev::virtio::register(reg)?;
-        #[cfg(feature = "dev-uart-ns16550")]
-        crate::dev::uart::ns16550::register(reg)?;
         #[cfg(feature = "dev-rcar")]
         crate::dev::rcar::register(reg)?;
         #[cfg(feature = "dev-bcm2835")]
         crate::dev::bcm2835::register(reg)?;
         #[cfg(feature = "dev-esp32")]
         crate::dev::esp32::register(reg)?;
-        #[cfg(feature = "dev-watchdog-pin")]
-        crate::dev::watchdog::register(reg)?;
-        #[cfg(feature = "dev-apb-bridge")]
-        crate::dev::apb_bridge::register(reg)?;
-        #[cfg(feature = "dev-i2c-regfile")]
-        crate::dev::i2c_regfile::register(reg)?;
-        #[cfg(feature = "dev-i2c-bridge")]
-        crate::dev::i2c_bridge::register(reg)?;
-        #[cfg(feature = "dev-ak77xx")]
-        crate::dev::ak77xx::register(reg)?;
-        #[cfg(feature = "dev-bu21023")]
-        crate::dev::bu21023::register(reg)?;
-        #[cfg(feature = "dev-ft6x06")]
-        crate::dev::ft6x06::register(reg)?;
-        #[cfg(feature = "dev-gt911")]
-        crate::dev::gt911::register(reg)?;
-        #[cfg(feature = "dev-cst3xx")]
-        crate::dev::cst3xx::register(reg)?;
-        #[cfg(feature = "dev-thd89")]
-        crate::dev::thd89::register(reg)?;
-        #[cfg(feature = "dev-dsi-panel")]
-        crate::dev::dsipanel::register(reg)?;
-        #[cfg(feature = "dev-camera")]
-        crate::dev::camera::sensor::register(reg)?;
-        #[cfg(feature = "dev-rx8581")]
-        crate::dev::rx8581::register(reg)?;
-        #[cfg(feature = "dev-stc3115")]
-        crate::dev::stc3115::register(reg)?;
-        #[cfg(feature = "dev-st21nfc")]
-        crate::dev::st21nfc::register(reg)?;
-        #[cfg(feature = "dev-pca9420")]
-        crate::dev::pca9420::register(reg)?;
-        #[cfg(feature = "dev-sgm7220")]
-        crate::dev::sgm7220::register(reg)?;
-        #[cfg(feature = "dev-bq2560x")]
-        crate::dev::bq2560x::register(reg)?;
-        #[cfg(feature = "dev-gm65")]
-        crate::dev::gm65::register(reg)?;
-        #[cfg(feature = "dev-sharp-memlcd")]
-        crate::dev::sharp_memlcd::register(reg)?;
-        #[cfg(feature = "dev-axp192")]
-        crate::dev::axp192::register(reg)?;
-        #[cfg(feature = "dev-adp5587")]
-        crate::dev::adp5587::register(reg)?;
-        #[cfg(feature = "dev-linux-printk")]
-        crate::dev::linux_printk::register(reg)?;
         #[cfg(feature = "dev-sgx")]
         crate::dev::sgx::register(reg)?;
         #[cfg(feature = "dev-navi")]
         crate::dev::navi::register(reg)?;
-        #[cfg(any(feature = "dev-flash-cfi", feature = "dev-flash-spinor"))]
-        crate::dev::flash::register(reg)?;
-        #[cfg(feature = "dev-psram-qspi")]
-        crate::dev::psram::register(reg)?;
-        #[cfg(feature = "dev-sd-card")]
-        crate::dev::sd::register(reg)?;
-        #[cfg(feature = "dev-keypad-matrix")]
-        crate::dev::keypad::register(reg)?;
-        #[cfg(feature = "dev-ata-disk")]
-        crate::dev::ata::register(reg)?;
-        #[cfg(feature = "dev-scsi")]
-        crate::dev::scsi::register(reg)?;
-        #[cfg(feature = "dev-wd33c93")]
-        crate::dev::wd33c93::register(reg)?;
-        #[cfg(feature = "dev-ncr53c710")]
-        crate::dev::ncr53c710::register(reg)?;
-        #[cfg(feature = "dev-ncr5380")]
-        crate::dev::ncr5380::register(reg)?;
         #[cfg(feature = "dev-wdc")]
         crate::dev::wdc::register(reg)?;
         #[cfg(feature = "dev-mos8520")]
         crate::dev::mos::register(reg)?;
-        #[cfg(feature = "dev-ne2000")]
-        crate::dev::net::ne2000::register(reg)?;
-        #[cfg(feature = "dev-ahci")]
-        crate::dev::ahci::register(reg)?;
-        #[cfg(feature = "dev-nvme")]
-        crate::dev::nvme::register(reg)?;
         #[cfg(feature = "dev-pc")]
         crate::dev::pc::register(reg)?;
         #[cfg(feature = "dev-q35")]
         crate::dev::q35::register(reg)?;
-        #[cfg(feature = "dev-linuxboot")]
-        crate::dev::linuxboot::register(reg)?;
-        #[cfg(feature = "dev-dfuse")]
-        crate::dev::dfuse::register(reg)?;
-        #[cfg(feature = "bus-spi")]
-        crate::bus::spi::controller::register(reg)?;
-        #[cfg(any(feature = "dev-st7272a", feature = "dev-st77xx"))]
-        crate::dev::sitronix::register(reg)?;
-        #[cfg(feature = "dev-ili9488")]
-        crate::dev::ilitek::register(reg)?;
-        #[cfg(any(
-            feature = "dev-ssd1306",
-            feature = "dev-ssd1322",
-            feature = "dev-ssd16xx"
-        ))]
-        crate::dev::solomon::register(reg)?;
-        #[cfg(feature = "dev-uc81xx")]
-        crate::dev::ultrachip::register(reg)?;
         #[cfg(any(
             feature = "dev-stm32",
             feature = "dev-stm32-dma",
@@ -2091,19 +1998,6 @@ fn unmoved(c: &mut Catalog) -> Result<()> {
         crate::dev::nrf52::register(reg)?;
         #[cfg(feature = "dev-samd51")]
         crate::dev::samd51::register(reg)?;
-        #[cfg(feature = "dev-lcdc")]
-        crate::dev::lcd::register(reg)?;
-        #[cfg(any(
-            feature = "dev-usb-ehci",
-            feature = "dev-usb-chipidea",
-            feature = "dev-usb-dwc2",
-            feature = "dev-usb-hid",
-            feature = "dev-usb-cdc-host",
-            feature = "dev-usb-msd",
-            feature = "dev-usb-hub",
-            feature = "dev-usb-xhci"
-        ))]
-        crate::dev::usb::register(reg)?;
         let b = c.bindings_mut();
         #[cfg(feature = "dev-gb")]
         crate::dev::gb::bind(b)?;
@@ -2119,140 +2013,30 @@ fn unmoved(c: &mut Catalog) -> Result<()> {
         crate::dev::ppu::bind(b)?;
         #[cfg(feature = "dev-nes")]
         crate::dev::apu::bind(b)?;
-        #[cfg(any(feature = "dev-at24c", feature = "dev-atecc"))]
-        crate::dev::atmel::bind(b)?;
-        #[cfg(feature = "dev-st25dv")]
-        crate::dev::st25dv::bind(b)?;
-        #[cfg(feature = "dev-st25r3916")]
-        crate::dev::st25r3916::bind(b)?;
-        #[cfg(feature = "dev-optiga")]
-        crate::dev::infineon::bind(b)?;
-        #[cfg(feature = "dev-tropic01")]
-        crate::dev::tropic::bind(b)?;
-        #[cfg(feature = "dev-ds28c36")]
-        crate::dev::ds28c36::bind(b)?;
-        #[cfg(feature = "dev-st31")]
-        crate::dev::st31::bind(b)?;
         #[cfg(feature = "dev-apple1")]
         crate::dev::apple1::bind(b)?;
         #[cfg(feature = "dev-amiga")]
         crate::dev::amiga::bind(b)?;
         #[cfg(feature = "dev-mac")]
         crate::dev::mac::bind(b)?;
-        #[cfg(feature = "dev-arm")]
-        crate::dev::arm::bind(b)?;
-        #[cfg(feature = "dev-riscv")]
-        crate::dev::riscv::bind(b)?;
-        #[cfg(feature = "dev-virtio")]
-        crate::dev::virtio::bind(b)?;
-        #[cfg(feature = "dev-uart-ns16550")]
-        crate::dev::uart::ns16550::bind(b)?;
         #[cfg(feature = "dev-rcar")]
         crate::dev::rcar::bind(b)?;
         #[cfg(feature = "dev-bcm2835")]
         crate::dev::bcm2835::bind(b)?;
         #[cfg(feature = "dev-esp32")]
         crate::dev::esp32::bind(b)?;
-        #[cfg(feature = "dev-watchdog-pin")]
-        crate::dev::watchdog::bind(b)?;
-        #[cfg(feature = "dev-apb-bridge")]
-        crate::dev::apb_bridge::bind(b)?;
-        #[cfg(feature = "dev-i2c-regfile")]
-        crate::dev::i2c_regfile::bind(b)?;
-        #[cfg(feature = "dev-i2c-bridge")]
-        crate::dev::i2c_bridge::bind(b)?;
-        #[cfg(feature = "dev-ak77xx")]
-        crate::dev::ak77xx::bind(b)?;
-        #[cfg(feature = "dev-bu21023")]
-        crate::dev::bu21023::bind(b)?;
-        #[cfg(feature = "dev-ft6x06")]
-        crate::dev::ft6x06::bind(b)?;
-        #[cfg(feature = "dev-gt911")]
-        crate::dev::gt911::bind(b)?;
-        #[cfg(feature = "dev-cst3xx")]
-        crate::dev::cst3xx::bind(b)?;
-        #[cfg(feature = "dev-thd89")]
-        crate::dev::thd89::bind(b)?;
-        #[cfg(feature = "dev-dsi-panel")]
-        crate::dev::dsipanel::bind(b)?;
-        #[cfg(feature = "dev-camera")]
-        crate::dev::camera::sensor::bind(b)?;
-        #[cfg(feature = "dev-rx8581")]
-        crate::dev::rx8581::bind(b)?;
-        #[cfg(feature = "dev-stc3115")]
-        crate::dev::stc3115::bind(b)?;
-        #[cfg(feature = "dev-st21nfc")]
-        crate::dev::st21nfc::bind(b)?;
-        #[cfg(feature = "dev-pca9420")]
-        crate::dev::pca9420::bind(b)?;
-        #[cfg(feature = "dev-sgm7220")]
-        crate::dev::sgm7220::bind(b)?;
-        #[cfg(feature = "dev-bq2560x")]
-        crate::dev::bq2560x::bind(b)?;
-        #[cfg(feature = "dev-gm65")]
-        crate::dev::gm65::bind(b)?;
-        #[cfg(feature = "dev-sharp-memlcd")]
-        crate::dev::sharp_memlcd::bind(b)?;
-        #[cfg(feature = "dev-axp192")]
-        crate::dev::axp192::bind(b)?;
-        #[cfg(feature = "dev-adp5587")]
-        crate::dev::adp5587::bind(b)?;
-        #[cfg(feature = "dev-linux-printk")]
-        crate::dev::linux_printk::bind(b)?;
         #[cfg(feature = "dev-sgx")]
         crate::dev::sgx::bind(b)?;
         #[cfg(feature = "dev-navi")]
         crate::dev::navi::bind(b)?;
-        #[cfg(any(feature = "dev-flash-cfi", feature = "dev-flash-spinor"))]
-        crate::dev::flash::bind(b)?;
-        #[cfg(feature = "dev-psram-qspi")]
-        crate::dev::psram::bind(b)?;
-        #[cfg(feature = "dev-sd-card")]
-        crate::dev::sd::bind(b)?;
-        #[cfg(feature = "dev-keypad-matrix")]
-        crate::dev::keypad::bind(b)?;
-        #[cfg(feature = "dev-ata-disk")]
-        crate::dev::ata::bind(b)?;
-        #[cfg(feature = "dev-scsi")]
-        crate::dev::scsi::bind(b)?;
-        #[cfg(feature = "dev-wd33c93")]
-        crate::dev::wd33c93::bind(b)?;
-        #[cfg(feature = "dev-ncr53c710")]
-        crate::dev::ncr53c710::bind(b)?;
-        #[cfg(feature = "dev-ncr5380")]
-        crate::dev::ncr5380::bind(b)?;
         #[cfg(feature = "dev-wdc")]
         crate::dev::wdc::bind(b)?;
         #[cfg(feature = "dev-mos8520")]
         crate::dev::mos::bind(b)?;
-        #[cfg(feature = "dev-ne2000")]
-        crate::dev::net::ne2000::bind(b)?;
-        #[cfg(feature = "dev-ahci")]
-        crate::dev::ahci::bind(b)?;
-        #[cfg(feature = "dev-nvme")]
-        crate::dev::nvme::bind(b)?;
         #[cfg(feature = "dev-pc")]
         crate::dev::pc::bind(b)?;
         #[cfg(feature = "dev-q35")]
         crate::dev::q35::bind(b)?;
-        #[cfg(feature = "dev-linuxboot")]
-        crate::dev::linuxboot::bind(b)?;
-        #[cfg(feature = "dev-dfuse")]
-        crate::dev::dfuse::bind(b)?;
-        #[cfg(feature = "bus-spi")]
-        crate::bus::spi::controller::bind(b)?;
-        #[cfg(any(feature = "dev-st7272a", feature = "dev-st77xx"))]
-        crate::dev::sitronix::bind(b)?;
-        #[cfg(feature = "dev-ili9488")]
-        crate::dev::ilitek::bind(b)?;
-        #[cfg(any(
-            feature = "dev-ssd1306",
-            feature = "dev-ssd1322",
-            feature = "dev-ssd16xx"
-        ))]
-        crate::dev::solomon::bind(b)?;
-        #[cfg(feature = "dev-uc81xx")]
-        crate::dev::ultrachip::bind(b)?;
         #[cfg(any(
             feature = "dev-stm32",
             feature = "dev-stm32-dma",
@@ -2298,19 +2082,6 @@ fn unmoved(c: &mut Catalog) -> Result<()> {
         crate::dev::nrf52::bind(b)?;
         #[cfg(feature = "dev-samd51")]
         crate::dev::samd51::bind(b)?;
-        #[cfg(feature = "dev-lcdc")]
-        crate::dev::lcd::bind(b)?;
-        #[cfg(any(
-            feature = "dev-usb-ehci",
-            feature = "dev-usb-chipidea",
-            feature = "dev-usb-dwc2",
-            feature = "dev-usb-hid",
-            feature = "dev-usb-cdc-host",
-            feature = "dev-usb-msd",
-            feature = "dev-usb-hub",
-            feature = "dev-usb-xhci"
-        ))]
-        crate::dev::usb::bind(b)?;
         let table = c.classes_mut();
         #[cfg(feature = "dev-gb")]
         for schema in crate::dev::gb::schemas() {
@@ -2334,28 +2105,6 @@ fn unmoved(c: &mut Catalog) -> Result<()> {
         table.insert(crate::dev::ppu::schema());
         #[cfg(feature = "dev-nes")]
         table.insert(crate::dev::apu::schema());
-        #[cfg(any(feature = "dev-at24c", feature = "dev-atecc"))]
-        for schema in crate::dev::atmel::schemas() {
-            table.insert(schema);
-        }
-        #[cfg(feature = "dev-st25dv")]
-        table.insert(crate::dev::st25dv::schema());
-        #[cfg(feature = "dev-st25r3916")]
-        table.insert(crate::dev::st25r3916::schema());
-        #[cfg(feature = "dev-optiga")]
-        for schema in crate::dev::infineon::schemas() {
-            table.insert(schema);
-        }
-        #[cfg(feature = "dev-tropic01")]
-        for schema in crate::dev::tropic::schemas() {
-            table.insert(schema);
-        }
-        #[cfg(feature = "dev-ds28c36")]
-        table.insert(crate::dev::ds28c36::schema());
-        #[cfg(feature = "dev-st31")]
-        for schema in crate::dev::st31::schemas() {
-            table.insert(schema);
-        }
         #[cfg(feature = "dev-amiga")]
         for schema in crate::dev::amiga::schemas() {
             table.insert(schema);
@@ -2368,26 +2117,6 @@ fn unmoved(c: &mut Catalog) -> Result<()> {
         for schema in crate::dev::apple1::schemas() {
             table.insert(schema);
         }
-        #[cfg(feature = "dev-arm")]
-        for schema in crate::dev::arm::schemas() {
-            table.insert(schema);
-        }
-        #[cfg(feature = "dev-ne2000")]
-        table.insert(crate::dev::net::ne2000::schema());
-        #[cfg(feature = "dev-ahci")]
-        table.insert(crate::dev::ahci::schema());
-        #[cfg(feature = "dev-nvme")]
-        table.insert(crate::dev::nvme::schema());
-        #[cfg(feature = "dev-riscv")]
-        for schema in crate::dev::riscv::schemas() {
-            table.insert(schema);
-        }
-        #[cfg(feature = "dev-virtio")]
-        for schema in crate::dev::virtio::schemas() {
-            table.insert(schema);
-        }
-        #[cfg(feature = "dev-uart-ns16550")]
-        table.insert(crate::dev::uart::ns16550::schema());
         #[cfg(feature = "dev-rcar")]
         for schema in crate::dev::rcar::schemas() {
             table.insert(schema);
@@ -2400,114 +2129,18 @@ fn unmoved(c: &mut Catalog) -> Result<()> {
         for schema in crate::dev::esp32::schemas() {
             table.insert(schema);
         }
-        #[cfg(feature = "dev-watchdog-pin")]
-        table.insert(crate::dev::watchdog::schema());
-        #[cfg(feature = "dev-apb-bridge")]
-        table.insert(crate::dev::apb_bridge::schema());
-        #[cfg(feature = "dev-i2c-regfile")]
-        table.insert(crate::dev::i2c_regfile::schema());
-        #[cfg(feature = "dev-i2c-bridge")]
-        table.insert(crate::dev::i2c_bridge::schema());
-        #[cfg(feature = "dev-ak77xx")]
-        table.insert(crate::dev::ak77xx::schema());
-        #[cfg(feature = "dev-bu21023")]
-        table.insert(crate::dev::bu21023::schema());
-        #[cfg(feature = "dev-ft6x06")]
-        table.insert(crate::dev::ft6x06::schema());
-        #[cfg(feature = "dev-gt911")]
-        table.insert(crate::dev::gt911::schema());
-        #[cfg(feature = "dev-cst3xx")]
-        table.insert(crate::dev::cst3xx::schema());
-        #[cfg(feature = "dev-thd89")]
-        table.insert(crate::dev::thd89::schema());
-        #[cfg(feature = "dev-dsi-panel")]
-        for schema in crate::dev::dsipanel::schemas() {
-            table.insert(schema);
-        }
-        #[cfg(feature = "dev-camera")]
-        table.insert(crate::dev::camera::sensor::schema());
-        #[cfg(feature = "dev-rx8581")]
-        table.insert(crate::dev::rx8581::schema());
-        #[cfg(feature = "dev-stc3115")]
-        table.insert(crate::dev::stc3115::schema());
-        #[cfg(feature = "dev-st21nfc")]
-        table.insert(crate::dev::st21nfc::schema());
-        #[cfg(feature = "dev-pca9420")]
-        table.insert(crate::dev::pca9420::schema());
-        #[cfg(feature = "dev-sgm7220")]
-        table.insert(crate::dev::sgm7220::schema());
-        #[cfg(feature = "dev-bq2560x")]
-        table.insert(crate::dev::bq2560x::schema());
-        #[cfg(feature = "dev-gm65")]
-        table.insert(crate::dev::gm65::schema());
-        #[cfg(feature = "dev-sharp-memlcd")]
-        table.insert(crate::dev::sharp_memlcd::schema());
-        #[cfg(feature = "dev-axp192")]
-        table.insert(crate::dev::axp192::schema());
-        #[cfg(feature = "dev-adp5587")]
-        table.insert(crate::dev::adp5587::schema());
-        #[cfg(feature = "dev-linux-printk")]
-        table.insert(crate::dev::linux_printk::schema());
         #[cfg(feature = "dev-sgx")]
         table.insert(crate::dev::sgx::schema());
         #[cfg(feature = "dev-navi")]
         for schema in crate::dev::navi::schemas() {
             table.insert(schema);
         }
-        #[cfg(any(feature = "dev-flash-cfi", feature = "dev-flash-spinor"))]
-        for schema in crate::dev::flash::schemas() {
-            table.insert(schema);
-        }
-        #[cfg(feature = "dev-psram-qspi")]
-        table.insert(crate::dev::psram::schema());
-        #[cfg(feature = "dev-sd-card")]
-        for schema in crate::dev::sd::schemas() {
-            table.insert(schema);
-        }
-        #[cfg(feature = "dev-keypad-matrix")]
-        table.insert(crate::dev::keypad::schema());
-        #[cfg(feature = "dev-ata-disk")]
-        for schema in crate::dev::ata::schemas() {
-            table.insert(schema);
-        }
-        #[cfg(feature = "dev-scsi")]
-        for schema in crate::dev::scsi::schemas() {
-            table.insert(schema);
-        }
-        #[cfg(feature = "dev-wd33c93")]
-        table.insert(crate::dev::wd33c93::schema());
-        #[cfg(feature = "dev-ncr53c710")]
-        table.insert(crate::dev::ncr53c710::schema());
-        #[cfg(feature = "dev-ncr5380")]
-        table.insert(crate::dev::ncr5380::schema());
         #[cfg(feature = "dev-wdc")]
         for schema in crate::dev::wdc::schemas() {
             table.insert(schema);
         }
         #[cfg(feature = "dev-mos8520")]
         for schema in crate::dev::mos::schemas() {
-            table.insert(schema);
-        }
-        #[cfg(feature = "bus-spi")]
-        table.insert(crate::bus::spi::controller::schema());
-        #[cfg(any(feature = "dev-st7272a", feature = "dev-st77xx"))]
-        for schema in crate::dev::sitronix::schemas() {
-            table.insert(schema);
-        }
-        #[cfg(feature = "dev-ili9488")]
-        for schema in crate::dev::ilitek::schemas() {
-            table.insert(schema);
-        }
-        #[cfg(any(
-            feature = "dev-ssd1306",
-            feature = "dev-ssd1322",
-            feature = "dev-ssd16xx"
-        ))]
-        for schema in crate::dev::solomon::schemas() {
-            table.insert(schema);
-        }
-        #[cfg(feature = "dev-uc81xx")]
-        for schema in crate::dev::ultrachip::schemas() {
             table.insert(schema);
         }
         #[cfg(any(
@@ -2573,38 +2206,13 @@ fn unmoved(c: &mut Catalog) -> Result<()> {
         for schema in crate::dev::q35::schemas() {
             table.insert(schema);
         }
-        #[cfg(feature = "dev-linuxboot")]
-        table.insert(crate::dev::linuxboot::schema());
-        #[cfg(feature = "dev-dfuse")]
-        table.insert(crate::dev::dfuse::schema());
-        #[cfg(feature = "dev-lcdc")]
-        for schema in crate::dev::lcd::schemas() {
-            table.insert(schema);
-        }
-        #[cfg(any(
-            feature = "dev-usb-ehci",
-            feature = "dev-usb-chipidea",
-            feature = "dev-usb-dwc2",
-            feature = "dev-usb-hid",
-            feature = "dev-usb-cdc-host",
-            feature = "dev-usb-msd",
-            feature = "dev-usb-hub",
-            feature = "dev-usb-xhci"
-        ))]
-        for schema in crate::dev::usb::schemas() {
-            table.insert(schema);
-        }
         let migrations = c.migrations_mut();
-        #[cfg(feature = "dev-flash-spinor")]
-        crate::dev::flash::spinor::migrations(migrations)?;
         #[cfg(feature = "dev-stm32-octospi")]
         crate::dev::stm32::octospi::migrations(migrations)?;
         #[cfg(feature = "dev-stm32")]
         crate::dev::stm32::usart::migrations(migrations)?;
         #[cfg(feature = "dev-stm32-flash")]
         crate::dev::stm32::flash::migrations(migrations)?;
-        #[cfg(feature = "dev-usb-dwc2")]
-        crate::dev::usb::dwc2::migrations(migrations)?;
         #[cfg(feature = "dev-stm32-sdio")]
         crate::dev::stm32::sdio::migrations(migrations)?;
         #[cfg(feature = "dev-stm32-sdmmc")]
@@ -2613,12 +2221,6 @@ fn unmoved(c: &mut Catalog) -> Result<()> {
         crate::dev::stm32::i2c::migrations(migrations)?;
         #[cfg(feature = "dev-stm32-sysboot")]
         crate::dev::stm32::sysboot::migrations(migrations)?;
-        #[cfg(feature = "dev-atecc")]
-        crate::dev::atmel::atecc::migrations(migrations)?;
-        #[cfg(feature = "dev-st77xx")]
-        crate::dev::sitronix::st77xx::migrations(migrations)?;
-        #[cfg(feature = "dev-ili9488")]
-        crate::dev::ilitek::ili9488::migrations(migrations)?;
         #[cfg(feature = "dev-nes")]
         crate::dev::apu::migrations(migrations)?;
         #[cfg(feature = "dev-nes")]
@@ -2633,10 +2235,6 @@ fn unmoved(c: &mut Catalog) -> Result<()> {
         crate::dev::sgx::migrations(migrations)?;
         #[cfg(feature = "dev-amiga")]
         crate::dev::amiga::akiko::migrations(migrations)?;
-        #[cfg(feature = "dev-st25dv")]
-        crate::dev::st25dv::migrations(migrations)?;
-        #[cfg(feature = "dev-ssd1306")]
-        crate::dev::solomon::ssd1306::migrations(migrations)?;
         #[cfg(feature = "dev-stm32-rcc")]
         crate::dev::stm32::rcc::migrations(migrations)?;
         #[cfg(feature = "dev-stm32-pwr")]

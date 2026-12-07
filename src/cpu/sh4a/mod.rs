@@ -840,9 +840,10 @@ pub static CLASS: DeviceClass = DeviceClass {
     construct: |props| Ok(Box::new(Cpu::from_props(props)?)),
 };
 
-/// Register the SH-4A core with a [`Catalog`](crate::machine::Catalog), under the
-/// family key `cpu-sh4a`: classes, bindings, schemas and snapshot migrations
-/// (`docs/split/design.md` §2.1). A second call is a no-op.
+/// Register the SH-4A core with a
+/// [`Catalog`](crate::machine::Catalog), under the family key `cpu-sh4a`: its
+/// classes, bindings, schemas and snapshot migrations (`docs/split/design.md`
+/// §2.1). A second call is a no-op.
 ///
 /// # Errors
 ///

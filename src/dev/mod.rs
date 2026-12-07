@@ -69,6 +69,15 @@
 //! The seam and the NE2000 itself are `no_std + alloc` and dependency-free, so
 //! the `--no-default-features` sweep runs their tests.
 
+// The registration of the families that span several modules here, none of
+// them compiled for every member (`docs/split/design.md` §1.2). Always
+// compiled; each component is an arm under its own feature.
+pub mod display;
+pub mod periph;
+pub mod platform;
+pub mod secure;
+pub mod storage;
+
 #[cfg(any(feature = "dev-at24c", feature = "dev-atecc"))]
 #[cfg_attr(docsrs, doc(cfg(any(feature = "dev-at24c", feature = "dev-atecc"))))]
 pub mod atmel;

@@ -2359,9 +2359,10 @@ or 68030, and `68040` — the on-chip one, and the default — on a 68040",
     construct: |props| Ok(Box::new(M68k::from_props(props)?)),
 };
 
-/// Register the 68000-family core with a [`Catalog`](crate::machine::Catalog), under the
-/// family key `cpu-m68k`: classes, bindings, schemas and snapshot migrations
-/// (`docs/split/design.md` §2.1). A second call is a no-op.
+/// Register the 68000-family core with a
+/// [`Catalog`](crate::machine::Catalog), under the family key `cpu-m68k`: its
+/// classes, bindings, schemas and snapshot migrations (`docs/split/design.md`
+/// §2.1). A second call is a no-op.
 ///
 /// # Errors
 ///

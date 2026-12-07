@@ -47,6 +47,10 @@
 //! becomes the fabric's registry and every device-facing signature here stays
 //! as it is.
 
+// The bus family's registration: always compiled, each component an arm under
+// its own feature.
+pub mod family;
+
 #[cfg(feature = "bus-dsi")]
 #[cfg_attr(docsrs, doc(cfg(feature = "bus-dsi")))]
 pub mod dsi;
