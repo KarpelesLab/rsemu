@@ -82,8 +82,7 @@
 //! Where the public data sheets stop short, the model follows what a stock
 //! Coldcard bootloader needs of the part, from the interface-level analysis on
 //! rsemu #27 (tracked as #76), and says so at each place: an erased data zone
-//! reads `FF`; a slot locks alone before the data zone does, against the CRC
-//! of the whole slot; block 2 of a 72-byte slot takes a 32-byte write and
+//! reads `FF`; block 2 of a 72-byte slot takes a 32-byte write and
 //! keeps eight bytes; an `EncryptRead` slot answers `plain XOR TempKey` under
 //! a `GenDig` of its `ReadKey`, and an encrypted write is bound the same way to
 //! its `WriteKey`; `SHA` has the 608's HMAC start and output targets; `GenDig`
@@ -1351,10 +1350,8 @@ impl Atecc {
             config: alloc::vec![0u8; CONFIG_BYTES],
             otp: alloc::vec![0xff_u8; OTP_BYTES],
             // Erased EEPROM, as the OTP zone: a factory part's data zone reads
-            // `FF` wherever nothing was written, and a provisioning script's
-            // slot-lock CRCs are computed over exactly that padding (rsemu
-            // #27's comment, §3.3). An image shorter than the zone leaves the
-            // rest erased.
+            // `FF` wherever nothing was written (rsemu #27's comment, §3.3).
+            // An image shorter than the zone leaves the rest erased.
             data: alloc::vec![0xff_u8; DATA_BYTES],
             serial: [0x01, 0x23, 0, 0, 0, 0, 0, 0, 0xee],
             power: Power::Sleep,
@@ -2944,53 +2941,76 @@ impl Shared {
         Ok(alloc::vec![STATUS_OK])
     }
 
-    /// `Lock` (§9.2): the two-stage lock, and the summary CRC that proves the
-    /// host and the part agree about what is being frozen.
+    /// `Lock`: the two-stage lock, the summary CRC that proves the host and
+    /// the part agree about what is being frozen, and the single-slot lock.
+    ///
+    /// DS20005927A §9.10, the ATECC508A complete data sheet. Mode (Table
+    /// 9-31): bit 7 skips the summary check, bit 6 is "Unused, must be zero",
+    /// bits 5–2 are the slot "if bits<1:0> have a value of 0b10; otherwise,
+    /// these bits must be zero", and bits 1–0 pick the zone, `11` being
+    /// "Illegal value". A bit that must be zero and is not is a parse error
+    /// (Table 9-3: "parameters are illegal regardless of the state").
     fn op_lock(
         &self,
         state: &mut State,
         mode: u8,
         param2: u16,
     ) -> core::result::Result<Vec<u8>, u8> {
-        let ignore_crc = mode & 0x80 != 0;
-        match mode & 0x03 {
-            // The configuration zone.
+        let zone = mode & 0x03;
+        if zone == 0x03 || mode & 0x40 != 0 || (zone != 0x02 && mode & 0x3c != 0) {
+            return Err(STATUS_PARSE);
+        }
+        let check_crc = mode & 0x80 == 0;
+        match zone {
+            // The configuration zone: the CRC is "calculated over all 128
+            // bytes within the Configuration zone using the current value of
+            // the LockConfig at address 87" (§9.10).
             0x00 => {
                 if state.config_locked() {
                     return Err(STATUS_EXEC);
                 }
-                if !ignore_crc {
-                    let summary = crc16(&state.config);
-                    if u16::from_le_bytes(summary) != param2 {
-                        return Err(STATUS_MISCOMPARE);
-                    }
+                if check_crc && u16::from_le_bytes(crc16(&state.config)) != param2 {
+                    return Err(STATUS_MISCOMPARE);
                 }
                 state.config[LOCKCONFIG_OFFSET] = LOCKED;
             }
-            // The data and OTP zones together.
+            // The data and OTP zones together: "The slot contents are
+            // concatenated in numerical order ... Slots that are configured
+            // to contain an ECC private key are never included in the
+            // summary CRC calculation. The OTP zone is then concatenated
+            // after the last Data slot" (§9.10).
             0x01 => {
                 if !state.config_locked() || state.data_locked() {
                     return Err(STATUS_EXEC);
                 }
-                if !ignore_crc {
-                    let mut both = state.data.clone();
-                    both.extend_from_slice(&state.otp);
-                    let summary = crc16(&both);
-                    if u16::from_le_bytes(summary) != param2 {
+                if check_crc {
+                    let mut summed = Vec::with_capacity(state.data.len() + state.otp.len());
+                    for slot in (0..SLOTS).filter(|&slot| !state.is_private(slot)) {
+                        let base = slot_offset(slot) as usize;
+                        summed
+                            .extend_from_slice(&state.data[base..base + SLOT_SIZES[slot] as usize]);
+                    }
+                    summed.extend_from_slice(&state.otp);
+                    if u16::from_le_bytes(crc16(&summed)) != param2 {
                         return Err(STATUS_MISCOMPARE);
                     }
                 }
                 state.config[LOCKVALUE_OFFSET] = LOCKED;
             }
-            // A single slot (§2.2, `SlotLocked`).
+            // A single slot (`SlotLocked`). The summary is not checked
+            // whatever `Param2` and Mode<7> say: "This summary digest (CRC) is
+            // always ignored when locking an individual slot" (§9.10), Mode<7>
+            // "is ignored when locking individual data slots" (Table 9-31),
+            // and the ATECC608A-TFLXTLS sheet (DS40002138A §5.1.3.1) says the
+            // same of its SlotLock: "the Summary CRC and Data fields are
+            // ignored".
             //
-            // Needs the configuration zone locked — the slot's `KeyConfig`
-            // must be fixed to say it is `Lockable` — but not the data zone:
-            // a Coldcard locks slots 0, 2 and 4 *before* the data lock, and a
-            // failure there is fatal to its provisioning, so production parts
-            // accept it (rsemu #27's comment, §3.3). `param2` is the CRC-16 of
-            // the whole slot, 36 or 72 or 416 bytes, unless bit 7 skips it.
-            0x02 => {
+            // It needs the configuration zone locked, a `Lockable` slot, and
+            // one not locked already (§2.4.3, Table 2-15, "Individual Slot
+            // Locking After Configuration Zone is Locked"), but not the data
+            // zone: "the Lock command can be used to modify the SlotLocked
+            // bit either before or after the Data zone is locked" (§2.4.3).
+            _ => {
                 if !state.config_locked() {
                     return Err(STATUS_EXEC);
                 }
@@ -2998,20 +3018,12 @@ impl Shared {
                 if !state.lockable(slot) || state.slot_locked(slot) {
                     return Err(STATUS_EXEC);
                 }
-                if !ignore_crc {
-                    let base = slot_offset(slot) as usize;
-                    let whole = &state.data[base..base + SLOT_SIZES[slot] as usize];
-                    if u16::from_le_bytes(crc16(whole)) != param2 {
-                        return Err(STATUS_MISCOMPARE);
-                    }
-                }
                 let mut word = u16::from(state.config[SLOTLOCKED_OFFSET])
                     | (u16::from(state.config[SLOTLOCKED_OFFSET + 1]) << 8);
                 word &= !(1u16 << slot);
                 state.config[SLOTLOCKED_OFFSET] = (word & 0xff) as u8;
                 state.config[SLOTLOCKED_OFFSET + 1] = (word >> 8) as u8;
             }
-            _ => return Err(STATUS_PARSE),
         }
         Ok(alloc::vec![STATUS_OK])
     }

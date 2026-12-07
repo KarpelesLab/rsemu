@@ -347,6 +347,167 @@ fn the_data_zone_cannot_be_locked_first_or_read_before_it_is() {
     );
 }
 
+/// The fixture with slot 0 holding a P-256 private key that may be locked on
+/// its own: `KeyConfig` `01B3` — `Private`, `PubInfo`, `KeyType` 4, `Lockable`
+/// (bit 5), `ReqRandom`, `ReqAuth` — as a bootloader provisions it (#195).
+/// Nothing is locked; the caller locks what it needs.
+fn lockable_slot_0() -> (Atecc, Arc<I2cBus>) {
+    let mut config = config_image();
+    config[KEYCONFIG_OFFSET] = 0xb3;
+    config[KEYCONFIG_OFFSET + 1] = 0x01;
+    let (dev, bus) = build(&[
+        ("config", Value::Media(Media::new("config", config))),
+        ("data", Value::Media(Media::new("data", data_image()))),
+        ("watchdog-ticks", Value::Uint(0)),
+    ]);
+    wake(&bus);
+    let _ = read_packet(&bus);
+    (dev, bus)
+}
+
+/// `SlotLocked`, bytes 88 and 89, as the word a host reads back.
+fn slot_locked_word(dev: &Atecc) -> u16 {
+    let config = dev.config();
+    u16::from_le_bytes([config[SLOTLOCKED_OFFSET], config[SLOTLOCKED_OFFSET + 1]])
+}
+
+#[test]
+fn a_slot_lock_ignores_the_summary_crc() {
+    // #195, the provisioning sequence: configuration locked with the CRC
+    // skipped, a key made in slot 0, then `17 02 0000`. DS20005927A §9.10:
+    // "This summary digest (CRC) is always ignored when locking an individual
+    // slot", and Table 9-31 has Mode<7> "ignored when locking individual data
+    // slots"; DS40002138A §5.1.3.1 (ATECC608A-TFLXTLS): "the Summary CRC and
+    // Data fields are ignored".
+    let (dev, bus) = lockable_slot_0();
+    assert_eq!(
+        status(&dev, &bus, &command(OP_LOCK, 0x80, 0x0000, &[])),
+        STATUS_OK
+    );
+    let public = call(&dev, &bus, &command(OP_GENKEY, 0x04, 0x0000, &[]));
+    assert_eq!(public.len(), 64, "GenKey made a key in slot 0");
+    assert_eq!(slot_locked_word(&dev), 0xffff);
+    assert_eq!(
+        status(&dev, &bus, &command(OP_LOCK, 0x02, 0x0000, &[])),
+        STATUS_OK
+    );
+    assert_eq!(slot_locked_word(&dev), 0xfffe, "slot 0 reads locked");
+    // A slot locked on its own is not written again, data zone or not
+    // (§2.4.3, Table 2-15).
+    assert_eq!(
+        status(&dev, &bus, &command(OP_GENKEY, 0x04, 0x0000, &[])),
+        STATUS_EXEC
+    );
+    // And it locks once: "This command fails if the designated area is
+    // already locked" (§9.10).
+    assert_eq!(
+        status(&dev, &bus, &command(OP_LOCK, 0x02, 0x0000, &[])),
+        STATUS_EXEC
+    );
+}
+
+#[test]
+fn a_slot_lock_takes_any_summary_and_either_mode_7() {
+    // The summary is ignored, not required to be zero: a host that sends the
+    // slot's CRC, or garbage, or sets Mode<7>, locks the slot just the same.
+    for (mode, param2) in [(0x02u8, 0x1234u16), (0x82, 0x0000), (0x82, 0xbeef)] {
+        let (dev, bus) = lockable_slot_0();
+        assert_eq!(
+            status(&dev, &bus, &command(OP_LOCK, 0x80, 0x0000, &[])),
+            STATUS_OK
+        );
+        assert_eq!(
+            status(&dev, &bus, &command(OP_LOCK, mode, param2, &[])),
+            STATUS_OK,
+            "mode {mode:#04x} summary {param2:#06x}"
+        );
+        assert_eq!(slot_locked_word(&dev), 0xfffe);
+    }
+}
+
+#[test]
+fn a_slot_lock_still_needs_a_locked_config_and_a_lockable_slot() {
+    let (dev, bus) = lockable_slot_0();
+    // §2.4.3: `Lockable` governs `Lock` "After the configuration zone is
+    // locked"; before it, `SlotLocked` is the `Write` command's to set.
+    assert_eq!(
+        status(&dev, &bus, &command(OP_LOCK, 0x02, 0x0000, &[])),
+        STATUS_EXEC,
+        "configuration zone unlocked"
+    );
+    assert_eq!(slot_locked_word(&dev), 0xffff);
+    assert_eq!(
+        status(&dev, &bus, &command(OP_LOCK, 0x80, 0x0000, &[])),
+        STATUS_OK
+    );
+    // Table 2-15: SlotLocked 1, Lockable 0 is "Writeable but not lockable".
+    assert_eq!(
+        status(&dev, &bus, &command(OP_LOCK, 0x02 | (1 << 2), 0x0000, &[])),
+        STATUS_EXEC,
+        "slot 1 is not Lockable"
+    );
+    assert_eq!(slot_locked_word(&dev), 0xffff);
+}
+
+#[test]
+fn a_zone_lock_checks_its_summary_and_the_data_summary_skips_private_keys() {
+    let (dev, bus) = lockable_slot_0();
+    let config_crc = u16::from_le_bytes(crc16(&dev.config()));
+    assert_eq!(
+        status(&dev, &bus, &command(OP_LOCK, 0x00, config_crc ^ 1, &[])),
+        STATUS_MISCOMPARE
+    );
+    assert_eq!(
+        status(&dev, &bus, &command(OP_LOCK, 0x00, config_crc, &[])),
+        STATUS_OK
+    );
+    // DS20005927A §9.10: "The slot contents are concatenated in numerical
+    // order ... Slots that are configured to contain an ECC private key are
+    // never included in the summary CRC calculation. The OTP zone is then
+    // concatenated after the last Data slot". Slots 0, 1 and 2 are private
+    // here.
+    let otp = dev.shared.state.lock().otp.clone();
+    let mut summed = Vec::new();
+    for slot in 3..SLOTS {
+        summed.extend(dev.slot(slot).unwrap());
+    }
+    summed.extend_from_slice(&otp);
+    let data_crc = u16::from_le_bytes(crc16(&summed));
+    let mut everything = Vec::new();
+    for slot in 0..SLOTS {
+        everything.extend(dev.slot(slot).unwrap());
+    }
+    everything.extend_from_slice(&otp);
+    let with_keys = u16::from_le_bytes(crc16(&everything));
+    assert_ne!(with_keys, data_crc, "the fixture tells the two apart");
+    assert_eq!(
+        status(&dev, &bus, &command(OP_LOCK, 0x01, with_keys, &[])),
+        STATUS_MISCOMPARE
+    );
+    assert_eq!(dev.config()[LOCKVALUE_OFFSET], UNLOCKED);
+    assert_eq!(
+        status(&dev, &bus, &command(OP_LOCK, 0x01, data_crc, &[])),
+        STATUS_OK
+    );
+    assert_eq!(dev.config()[LOCKVALUE_OFFSET], LOCKED);
+}
+
+#[test]
+fn lock_mode_bits_that_must_be_zero_are_a_parse_error() {
+    // Table 9-31: bit 6 "Unused, must be zero"; bits 5-2 "must be zero"
+    // unless bits 1-0 are `10`; `11` is "Illegal value". Table 9-3: a parse
+    // error is "parameters are illegal regardless of the state".
+    let (dev, bus) = lockable_slot_0();
+    for mode in [0x03u8, 0x83, 0x40, 0x42, 0x04, 0x84, 0x3d, 0xc1] {
+        assert_eq!(
+            status(&dev, &bus, &command(OP_LOCK, mode, 0x0000, &[])),
+            STATUS_PARSE,
+            "mode {mode:#04x}"
+        );
+    }
+    assert_eq!(dev.config()[LOCKCONFIG_OFFSET], UNLOCKED);
+}
+
 #[test]
 fn reading_an_issecret_slot_is_an_execution_error_and_writing_a_never_slot_too() {
     let (dev, bus) = provisioned();
@@ -2150,17 +2311,16 @@ fn provisioned_short_of_the_data_lock() -> (Atecc, Arc<I2cBus>) {
             );
         }
     }
-    // §3.3: each slot lock's CRC is over the whole slot, the 32 bytes
-    // written and the `FF` an erased part reads beyond them.
+    // §3.3: the host sends each slot lock with the CRC of the whole slot,
+    // the 32 bytes written and the `FF` an erased part reads beyond them —
+    // which the part ignores (DS20005927A §9.10), so one off by a bit locks
+    // the slot all the same.
     for (slot, first) in [(0usize, *COPYRIGHT), (2, [2; 32]), (4, [4; 32])] {
         let mut whole = first.to_vec();
         whole.extend_from_slice(&[0xff; 4]);
         let crc = u16::from_le_bytes(crc16(&whole));
+        let crc = if slot == 2 { crc ^ 1 } else { crc };
         let mode = 0x02 | ((slot as u8) << 2);
-        assert_eq!(
-            status(&dev, &bus, &command(OP_LOCK, mode, crc ^ 1, &[])),
-            STATUS_MISCOMPARE
-        );
         assert_eq!(
             status(&dev, &bus, &command(OP_LOCK, mode, crc, &[])),
             STATUS_OK,
