@@ -176,144 +176,56 @@ fn the_computed_marker_and_the_hook_name_the_same_registers() {
     }
 }
 
-#[cfg(feature = "cpu-arm-a64")]
+/// The umbrella's list and the composed catalog's hooks are the same set, in
+/// the same order per class — so a stub handed either serves the same maps.
 #[test]
-fn the_aarch64_g_packet_is_gdbs_own_layout() {
-    // 31 * 8 + sp + pc + a four-byte cpsr, which is what GDB's AArch64
-    // gdbarch expects of `org.gnu.gdb.aarch64.core`.
-    assert_eq!(A64.packet_len(), 268);
-    assert_eq!(A64.regs[31].name, "sp");
-    assert_eq!(A64.regs[A64.pc].name, "pc");
-    assert_eq!(A64.regs[33].name, "cpsr");
-    // The chunk has to be long enough for the fields behind the exclusive
-    // monitor even when the monitor is disarmed and they are at their
-    // lowest offsets.
-    assert_eq!(A64.chunk_reach(), a64_layout::MIN_REACH);
-}
-
-#[cfg(feature = "cpu-w65c816")]
-#[test]
-fn the_65816_map_reads_its_own_snapshot() {
-    use crate::core::device::Device;
-    use crate::core::state::{MachineShape, Migrations, Source, StateReader, StateWriter};
-    use crate::cpu::w65c816::{CLASS, Regs, W65c816};
-
-    assert_eq!(W65C816.packet_len(), 18);
-    assert!(W65C816.check());
-    let cpu = W65c816::new();
-    cpu.set_regs(Regs {
-        a: 0x1122,
-        x: 0x3344,
-        y: 0x5566,
-        s: 0x7788,
-        d: 0x99aa,
-        pc: 0xbbcc,
-        pbr: 0xdd,
-        dbr: 0xee,
-        p: 0x0f,
-        e: false,
-    });
-    let mut shape = MachineShape::new();
-    shape.add_device("cpu", CLASS.name).unwrap();
-    let mut w = StateWriter::new(shape);
-    cpu.save(&mut w.chunk("cpu", CLASS.name, CLASS.version).unwrap())
-        .unwrap();
-    let bytes = w.to_vec().unwrap();
-    let reader = StateReader::new(&bytes).unwrap();
-    let chunk = reader
-        .load("cpu", CLASS.name, CLASS.version, &Migrations::new())
-        .unwrap();
-    let mut rd = chunk.reader();
-    let n = rd.remaining();
-    let raw = rd.take(n).unwrap();
-    let reg = |i: usize| {
-        let r = &W65C816.regs[i];
-        let bytes = match W65C816.read_computed(raw, i) {
-            Some(v) => v.expect("readable"),
-            None => raw[r.offset..r.offset + r.bytes].to_vec(),
-        };
-        let mut v = 0u64;
-        for (k, b) in bytes.iter().enumerate() {
-            v |= u64::from(*b) << (8 * k);
+fn the_composed_catalog_registers_every_map_this_list_has() {
+    let catalog = crate::machine::catalog::compose().expect("the catalog composes");
+    let registered = catalog.hooks().gdb_arches();
+    assert_eq!(registered.len(), all().len());
+    for arch in all() {
+        assert!(
+            registered.iter().any(|r| core::ptr::eq(*r, *arch)),
+            "{} is not registered by its core",
+            arch.class.name
+        );
+        assert!(core::ptr::eq(
+            crate::core::debug::for_class(registered, arch.class.name).unwrap(),
+            for_class(arch.class.name).unwrap()
+        ));
+        for bits in [
+            None,
+            Some(16),
+            Some(20),
+            Some(32),
+            Some(33),
+            Some(48),
+            Some(64),
+        ] {
+            assert!(core::ptr::eq(
+                crate::core::debug::for_cpu(registered, arch.class.name, bits).unwrap(),
+                for_cpu(arch.class.name, bits).unwrap()
+            ));
         }
-        v
-    };
-    assert_eq!(
-        (0..10).map(reg).collect::<Vec<_>>(),
-        [
-            0x1122, 0x3344, 0x5566, 0x7788, 0x99aa, 0xddbbcc, 0xdd, 0xee, 0x0f, 0
-        ]
-    );
-    let mut patched = raw.to_vec();
-    assert_eq!(
-        W65C816.write_computed(&mut patched, 5, &[0x34, 0x12, 0x7e, 0]),
-        Some(true)
-    );
-    assert_eq!(&patched[10..13], &[0x34, 0x12, 0x7e]);
-    assert_eq!(
-        W65C816.write_computed(&mut patched, 5, &[0, 0, 0, 1]),
-        Some(false),
-        "no 65C816 address has a fourth byte"
-    );
+    }
 }
 
-#[cfg(feature = "cpu-mos6502")]
+/// `cpu.x86`'s two views, chosen by the width of the space as they always
+/// were: the 64-bit one only past thirty-two bits.
+#[cfg(feature = "cpu-x86")]
 #[test]
-fn the_6502_g_packet_is_seven_bytes() {
-    assert_eq!(MOS6502.packet_len(), 7);
-    assert_eq!(MOS6502.chunk_reach(), 15);
-}
-
-/// One single-feature description, pinned whole.
-///
-/// [`Arch::features`] replaced a single `feature: &str`, and the thing that
-/// change could have broken without any other test noticing is the *shape*
-/// of the document a one-feature core emits — every core but ARMv7-M. So
-/// one of them is written out here in full: byte for byte what the stub
-/// sent before the split existed.
-#[cfg(feature = "cpu-mos6502")]
-#[test]
-fn a_single_feature_description_is_the_document_it_always_was() {
-    assert_eq!(
-        MOS6502.target_xml(),
-        "<?xml version=\"1.0\"?>\n\
-             <!DOCTYPE target SYSTEM \"gdb-target.dtd\">\n\
-             <target version=\"1.0\">\n  \
-               <feature name=\"org.rsemu.mos6502\">\n    \
-                 <reg name=\"a\" bitsize=\"8\" type=\"int\" regnum=\"0\"/>\n    \
-                 <reg name=\"x\" bitsize=\"8\" type=\"int\" regnum=\"1\"/>\n    \
-                 <reg name=\"y\" bitsize=\"8\" type=\"int\" regnum=\"2\"/>\n    \
-                 <reg name=\"sp\" bitsize=\"8\" type=\"data_ptr\" regnum=\"3\"/>\n    \
-                 <reg name=\"p\" bitsize=\"8\" type=\"int\" regnum=\"4\"/>\n    \
-                 <reg name=\"pc\" bitsize=\"16\" type=\"code_ptr\" regnum=\"5\"/>\n  \
-               </feature>\n\
-             </target>\n"
-    );
-}
-
-/// The split description, which is the whole point of [`Feature`].
-#[cfg(feature = "cpu-arm-v7m")]
-#[test]
-fn the_m_profile_description_has_two_features_and_keeps_one_numbering() {
-    let xml = V7M.target_xml();
-    let profile = xml
-        .find("<feature name=\"org.gnu.gdb.arm.m-profile\">")
-        .expect("the core feature");
-    let system = xml
-        .find("<feature name=\"org.gnu.gdb.arm.m-system\">")
-        .expect("the system feature");
-    assert!(profile < system, "the core feature comes first");
-    // `xpsr` is the last register of the core feature and `msp` the first
-    // of the system one, and the numbering runs straight through: GDB
-    // numbers by `regnum`, not by feature.
-    assert!(xml.contains("<reg name=\"xpsr\" bitsize=\"32\" type=\"int\" regnum=\"16\"/>"));
-    assert!(xml.contains("<reg name=\"msp\" bitsize=\"32\" type=\"data_ptr\" regnum=\"17\"/>"));
-    assert!(xml.contains("<reg name=\"control\" bitsize=\"32\" type=\"int\" regnum=\"22\"/>"));
-    assert_eq!(V7M.feature_of(16), Some("org.gnu.gdb.arm.m-profile"));
-    assert_eq!(V7M.feature_of(17), Some("org.gnu.gdb.arm.m-system"));
-    assert_eq!(V7M.feature_of(23), None);
-    // Twenty-three words: seventeen in the core feature and six in the
-    // system one, which is what the `g` packet is once the description
-    // declares them.
-    assert_eq!(V7M.packet_len(), 92);
+fn the_x86_view_follows_the_address_space() {
+    for bits in [None, Some(16), Some(20), Some(32)] {
+        assert!(
+            core::ptr::eq(for_cpu("cpu.x86", bits).unwrap(), &I386),
+            "{bits:?}"
+        );
+    }
+    for bits in [Some(33), Some(36), Some(48), Some(64)] {
+        assert!(
+            core::ptr::eq(for_cpu("cpu.x86", bits).unwrap(), &AMD64),
+            "{bits:?}"
+        );
+    }
+    assert!(core::ptr::eq(for_class("cpu.x86").unwrap(), &I386));
 }

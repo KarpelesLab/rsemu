@@ -55,9 +55,11 @@ F = {
     # §2.3 input: `Pads`/`PadSink` and the `MouseSink`/`mouse` aliases are the
     # umbrella's compatibility surface over the families' `PadPort`s.
     'host/input/compat.rs': 'umbrella', 'host/input/compat/': 'umbrella',
-    # §2.3 gdb: the descriptor types go to core; the per-CPU statics in the
-    # same file are what step A9 moves out, so they report as core -> cpu-*.
-    'host/gdb/arch.rs': 'core',
+    # §2.3 gdb: the descriptor types are `core/debug.rs` and the maps live
+    # with their cores (`cpu/<x>/gdb.rs`, A9). What is left of `arch.rs` is
+    # the umbrella's: the old paths, and `all()`/`for_class`/`for_cpu` over
+    # every map the build has.
+    'host/gdb/arch.rs': 'umbrella', 'host/gdb/arch/': 'umbrella',
     # §1.2 row 5: a bus bridge, so STM32 boards need not pull dev-platform.
     'dev/apb_bridge.rs': 'bus', 'dev/apb_bridge/': 'bus',
 }

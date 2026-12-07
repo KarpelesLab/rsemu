@@ -86,6 +86,7 @@
 
 pub mod disasm;
 mod exec;
+pub mod gdb;
 pub mod isa;
 
 #[cfg(test)]
@@ -887,6 +888,7 @@ pub static CLASS: DeviceClass = DeviceClass {
 /// If another family already claimed one of the classes or migration steps.
 pub fn register(c: &mut crate::machine::Catalog) -> crate::core::Result<()> {
     c.family("cpu-w65c816", |c| {
+        c.add_gdb_arch(&gdb::W65C816);
         c.add_classes(register_classes, bind, [schema()])?;
         migrations(c.migrations_mut())
     })
@@ -990,7 +992,7 @@ impl Device for W65c816 {
         }
     }
 
-    // The layout is load-bearing beyond this file: `host::gdb::arch` reads
+    // The layout is load-bearing beyond this file: `cpu::w65c816::gdb` reads
     // registers out of it by offset. `pc` then `pbr` make a little-endian
     // 24-bit program counter at offset 10.
     fn save(&self, w: &mut ChunkWriter<'_>) -> Result<()> {

@@ -105,7 +105,7 @@ fn the_sm83_register_map_agrees_with_the_core() {
     use rsemu::cpu::sm83::Sm83;
 
     let (mut m, cpu) = board_with_core("gdb-sm83.machine", SM83_MINI, "cpu.sm83", Sm83::from_props);
-    let mut target = MachineTarget::new(&mut m);
+    let mut target = MachineTarget::new(&mut m, rsemu::host::gdb::arch::all());
     assert_eq!(target.cpu_count(), 1, "the Game Boy's core is a thread now");
     let arch = target.arch(0).expect("a register map");
     assert_eq!(arch.class.name, "cpu.sm83");
@@ -202,7 +202,7 @@ fn the_v7m_register_map_agrees_with_the_core() {
         "cpu.arm.v7m",
         ArmV7m::from_props,
     );
-    let mut target = MachineTarget::new(&mut m);
+    let mut target = MachineTarget::new(&mut m, rsemu::host::gdb::arch::all());
     assert_eq!(target.cpu_count(), 1, "the STM32's core is a thread now");
     let arch = target.arch(0).expect("a register map");
     assert_eq!(arch.class.name, "cpu.arm.v7m");
@@ -305,7 +305,7 @@ fn the_m68k_register_map_agrees_with_the_core() {
     use rsemu::cpu::m68k::M68k;
 
     let (mut m, cpu) = board_with_core("gdb-m68k.machine", M68K_MINI, "cpu.m68k", M68k::from_props);
-    let mut target = MachineTarget::new(&mut m);
+    let mut target = MachineTarget::new(&mut m, rsemu::host::gdb::arch::all());
     assert_eq!(target.cpu_count(), 1, "the 68000 is a thread now");
     let arch = target.arch(0).expect("a register map");
     assert_eq!(arch.class.name, "cpu.m68k");

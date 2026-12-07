@@ -116,7 +116,7 @@ fn board(name: &str, src: &str) -> Machine {
 #[test]
 fn the_map_declares_the_f4_sectors_as_flash_and_the_rom_as_rom() {
     let mut machine = board("gdb-flash.machine", BOARD);
-    let target = MachineTarget::new(&mut machine);
+    let target = MachineTarget::new(&mut machine, rsemu::host::gdb::arch::all());
     let map = target.memory_map(0).expect("a map");
 
     // RM0090 Table 5: four sectors of 16 KiB, one of 64 KiB, then 128 KiB to
@@ -171,7 +171,7 @@ fn the_map_declares_the_f4_sectors_as_flash_and_the_rom_as_rom() {
 #[test]
 fn the_map_document_carries_a_blocksize_for_every_flash_region() {
     let mut machine = board("gdb-flash.machine", BOARD);
-    let target = MachineTarget::new(&mut machine);
+    let target = MachineTarget::new(&mut machine, rsemu::host::gdb::arch::all());
     let xml = memory_map_xml(&target.memory_map(0).expect("a map"));
 
     // The one property the memory-map DTD defines, and the one GDB refuses to
@@ -197,7 +197,7 @@ fn the_map_document_carries_a_blocksize_for_every_flash_region() {
 #[test]
 fn a_board_with_no_array_has_no_flash_and_refuses_the_operations() {
     let mut machine = board("gdb-no-flash.machine", NO_FLASH);
-    let mut target = MachineTarget::new(&mut machine);
+    let mut target = MachineTarget::new(&mut machine, rsemu::host::gdb::arch::all());
     let map = target.memory_map(0).expect("a map");
     assert!(
         !map.iter().any(|r| r.kind.is_flash()),
@@ -243,7 +243,7 @@ fn a_board_with_no_array_has_no_flash_and_refuses_the_operations() {
 #[test]
 fn an_erase_clears_whole_sectors_and_leaves_them_reading_as_ones() {
     let mut machine = board("gdb-flash.machine", BOARD);
-    let mut target = MachineTarget::new(&mut machine);
+    let mut target = MachineTarget::new(&mut machine, rsemu::host::gdb::arch::all());
 
     // Program two sectors' worth of a recognisable pattern.
     let image: Vec<u8> = (0..(SECTOR0 as usize * 2))
@@ -273,7 +273,7 @@ fn an_erase_clears_whole_sectors_and_leaves_them_reading_as_ones() {
 #[test]
 fn a_flash_operation_outside_flash_is_refused_and_changes_nothing() {
     let mut machine = board("gdb-flash.machine", BOARD);
-    let mut target = MachineTarget::new(&mut machine);
+    let mut target = MachineTarget::new(&mut machine, rsemu::host::gdb::arch::all());
 
     target
         .write_memory(0, RAM, &[0x11, 0x22, 0x33, 0x44])
@@ -427,7 +427,7 @@ impl Server {
             .spawn(move || {
                 let mut server = server;
                 let mut machine = board("gdb-flash.machine", BOARD);
-                let mut target = MachineTarget::new(&mut machine);
+                let mut target = MachineTarget::new(&mut machine, rsemu::host::gdb::arch::all());
                 while !flag.load(Ordering::Relaxed) {
                     match server.poll(&mut target) {
                         Ok(Progress::Kill) => break,

@@ -176,7 +176,7 @@ mod r {
 #[test]
 fn the_m_system_registers_are_the_core_s_own() {
     let (mut m, cpu) = board("m-system");
-    let mut target = MachineTarget::new(&mut m);
+    let mut target = MachineTarget::new(&mut m, rsemu::host::gdb::arch::all());
 
     let arch = target.arch(0).expect("a register map");
     for (index, name) in [
@@ -241,7 +241,7 @@ fn the_m_system_registers_are_the_core_s_own() {
 #[test]
 fn a_wide_write_to_a_one_bit_mask_register_sets_the_bit() {
     let (mut m, cpu) = board("masks");
-    let mut target = MachineTarget::new(&mut m);
+    let mut target = MachineTarget::new(&mut m, rsemu::host::gdb::arch::all());
     set_reg(&mut target, r::PRIMASK, 0xffff_ffff);
     set_reg(&mut target, r::FAULTMASK, 0x0000_0002);
     assert!(cpu.regs().primask);
@@ -261,7 +261,7 @@ fn a_wide_write_to_a_one_bit_mask_register_sets_the_bit() {
 #[test]
 fn writing_control_moves_sp_to_the_bank_it_selects() {
     let (mut m, cpu) = board("spsel");
-    let mut target = MachineTarget::new(&mut m);
+    let mut target = MachineTarget::new(&mut m, rsemu::host::gdb::arch::all());
     let mut regs = cpu.regs();
     regs.xpsr = xpsr::T; // Thread mode: `SPSEL` means something here.
     regs.msp = 0x2000_1000;
@@ -294,7 +294,7 @@ fn writing_control_moves_sp_to_the_bank_it_selects() {
 #[test]
 fn a_whole_file_write_keeps_the_two_stacks_apart() {
     let (mut m, cpu) = board("gpacket");
-    let mut target = MachineTarget::new(&mut m);
+    let mut target = MachineTarget::new(&mut m, rsemu::host::gdb::arch::all());
     let mut regs = cpu.regs();
     regs.xpsr = xpsr::T;
     regs.msp = 0x2000_1000;
@@ -349,7 +349,7 @@ const SPIN: u16 = 0xe7fe;
 #[test]
 fn a_breakpoint_on_a_wide_instruction_stops_before_it_executes() {
     let (mut m, _cpu) = board("wide-bp");
-    let mut target = MachineTarget::new(&mut m);
+    let mut target = MachineTarget::new(&mut m, rsemu::host::gdb::arch::all());
     let wide = mov_w(0, 0x11);
     assemble(
         &mut target,
@@ -418,7 +418,7 @@ const fn cmp_t1(rn: u16, imm8: u16) -> u16 {
 #[test]
 fn stepping_an_it_block_takes_one_instruction_at_a_time() {
     let (mut m, _cpu) = board("it-block");
-    let mut target = MachineTarget::new(&mut m);
+    let mut target = MachineTarget::new(&mut m, rsemu::host::gdb::arch::all());
     assemble(
         &mut target,
         CODE,
@@ -495,7 +495,7 @@ const SVC_VECTOR: u64 = 11 * 4;
 #[test]
 fn stepping_into_an_exception_lands_on_the_handler_s_first_instruction() {
     let (mut m, _cpu) = board("exception");
-    let mut target = MachineTarget::new(&mut m);
+    let mut target = MachineTarget::new(&mut m, rsemu::host::gdb::arch::all());
     assemble(&mut target, CODE, &[SVC_0, SPIN]);
     assemble(&mut target, HANDLER, &[mov_t1(3, 0x33), SPIN]);
     // The vector table, at `VTOR`'s reset value of zero: the handler's address
@@ -571,7 +571,7 @@ fn the_memory_map_is_read_off_the_machine_s_own_address_space() {
     use rsemu::host::gdb::memory_map_xml;
 
     let (mut m, _cpu) = board("memory-map");
-    let target = MachineTarget::new(&mut m);
+    let target = MachineTarget::new(&mut m, rsemu::host::gdb::arch::all());
     let map = target
         .memory_map(0)
         .expect("this machine can describe itself");

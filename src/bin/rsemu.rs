@@ -2078,7 +2078,7 @@ fn monitor_session(
     };
 
     let mut monitor = Monitor::new();
-    let mut target = rsemu::host::gdb::MachineTarget::new(machine);
+    let mut target = rsemu::host::gdb::MachineTarget::new(machine, rsemu::host::gdb::arch::all());
     // The devices are told, exactly as a debugger tells them: a board's debug
     // unit turns this into the freeze lines that stop a watchdog resetting the
     // machine while somebody is reading it.
@@ -2276,35 +2276,36 @@ fn debug_session(
     }
 
     let terminal = port.map(|_| Terminal::open());
-    let status = match rsemu::host::gdb::serve(machine, &mut server, |m| {
-        // A debugger owns when the machine advances, but not whether the
-        // process may be asked to stop: `SIGTERM` ends a session that no
-        // client is driving just as it ends a free-running one.
-        if interrupted(m) {
-            return false;
-        }
-        // Once a turn, which under a client that has said `continue` is once
-        // per free-running slice — ten milliseconds of virtual time, the same
-        // bound `DRAIN_SLICE` is chosen for. A halted machine produces no
-        // samples, so a session spent single-stepping simply drains nothing.
-        if let Some(stream) = audio.as_mut() {
-            stream.pull();
-        }
-        drains.pump();
-        if let (Some(term), Some(port)) = (terminal.as_ref(), port) {
-            term.pump(port);
-            if term.interrupted() {
+    let status =
+        match rsemu::host::gdb::serve(machine, rsemu::host::gdb::arch::all(), &mut server, |m| {
+            // A debugger owns when the machine advances, but not whether the
+            // process may be asked to stop: `SIGTERM` ends a session that no
+            // client is driving just as it ends a free-running one.
+            if interrupted(m) {
                 return false;
             }
-        }
-        true
-    }) {
-        Ok(ExitReason::Killed | ExitReason::Stopped) => ExitCode::SUCCESS,
-        Err(e) => {
-            eprintln!("rsemu: {e}");
-            ExitCode::FAILURE
-        }
-    };
+            // Once a turn, which under a client that has said `continue` is once
+            // per free-running slice — ten milliseconds of virtual time, the same
+            // bound `DRAIN_SLICE` is chosen for. A halted machine produces no
+            // samples, so a session spent single-stepping simply drains nothing.
+            if let Some(stream) = audio.as_mut() {
+                stream.pull();
+            }
+            drains.pump();
+            if let (Some(term), Some(port)) = (terminal.as_ref(), port) {
+                term.pump(port);
+                if term.interrupted() {
+                    return false;
+                }
+            }
+            true
+        }) {
+            Ok(ExitReason::Killed | ExitReason::Stopped) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("rsemu: {e}");
+                ExitCode::FAILURE
+            }
+        };
     if let Some(term) = terminal {
         term.flush();
     }

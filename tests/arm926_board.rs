@@ -480,7 +480,7 @@ fn a_gdb_memory_read_at_a_virtual_address_lands_on_the_mapped_page() {
     use rsemu::host::gdb::{DebugTarget, MachineTarget};
 
     let mut m = boot_mmu();
-    let mut target = MachineTarget::new(&mut m);
+    let mut target = MachineTarget::new(&mut m, rsemu::host::gdb::arch::all());
 
     let mut got = [0u8; 4];
     target

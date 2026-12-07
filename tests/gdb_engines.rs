@@ -160,7 +160,7 @@ fn a_breakpoint_inside_a_compiled_block_is_not_missed() {
     for engine in ["interp", "jit", "jit-host"] {
         for addr in [LOOP_TOP, MID_BLOCK, LAST_INSN] {
             let mut machine = board(engine, &format!("bp.{engine}.{addr:x}"));
-            let mut target = MachineTarget::new(&mut machine);
+            let mut target = MachineTarget::new(&mut machine, rsemu::host::gdb::arch::all());
             target.add_breakpoint(addr, false).expect("Z0");
             target.begin_resume();
             let mut stop = None;
@@ -194,7 +194,7 @@ fn a_breakpoint_inside_a_compiled_block_is_not_missed() {
 fn a_debugger_patch_over_a_compiled_block_is_executed() {
     for engine in ["interp", "jit", "jit-host"] {
         let mut machine = board(engine, &format!("smc.{engine}"));
-        let mut target = MachineTarget::new(&mut machine);
+        let mut target = MachineTarget::new(&mut machine, rsemu::host::gdb::arch::all());
         // Warm the cache: nothing is armed, so this runs flat out on whichever
         // engine the board was built with.
         for _ in 0..2 {

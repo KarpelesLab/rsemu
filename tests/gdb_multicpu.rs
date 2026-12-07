@@ -111,7 +111,7 @@ fn cpu_named(target: &MachineTarget<'_>, class: &str) -> usize {
 #[test]
 fn two_cores_are_two_threads_with_their_own_spaces() {
     let mut m = board(ThreadingMode::Deterministic);
-    let mut target = MachineTarget::new(&mut m);
+    let mut target = MachineTarget::new(&mut m, rsemu::host::gdb::arch::all());
     assert_eq!(target.cpu_count(), 2, "a hart and a 6502");
 
     let mos = cpu_named(&target, "cpu.mos6502");
@@ -152,7 +152,7 @@ fn two_cores_are_two_threads_with_their_own_spaces() {
 #[test]
 fn a_watchpoint_is_polled_through_the_cpu_that_set_it() {
     let mut m = board(ThreadingMode::Deterministic);
-    let mut target = MachineTarget::new(&mut m);
+    let mut target = MachineTarget::new(&mut m, rsemu::host::gdb::arch::all());
     let mos = cpu_named(&target, "cpu.mos6502");
 
     // A watchpoint on an address that only exists in the 6502's space. Before
@@ -190,7 +190,7 @@ fn a_debugger_drives_a_parallel_machine() {
     // joins every worker before it returns (`ROADMAP.md` §4.7).
     let mut m = board(ThreadingMode::Parallel);
     assert_eq!(m.threading_mode(), ThreadingMode::Parallel);
-    let mut target = MachineTarget::new(&mut m);
+    let mut target = MachineTarget::new(&mut m, rsemu::host::gdb::arch::all());
     let mos = cpu_named(&target, "cpu.mos6502");
     let hart = cpu_named(&target, "cpu.riscv");
 
@@ -232,7 +232,7 @@ fn monitor_commands_answer_for_the_thread_they_were_typed_on() {
     // whatever thread the user had selected would be showing them somebody
     // else's memory and saying nothing about it.
     let mut m = board(ThreadingMode::Deterministic);
-    let mut target = MachineTarget::new(&mut m);
+    let mut target = MachineTarget::new(&mut m, rsemu::host::gdb::arch::all());
     let mos = cpu_named(&target, "cpu.mos6502");
     let hart = cpu_named(&target, "cpu.riscv");
 

@@ -80,6 +80,7 @@
 
 pub mod disasm;
 mod exec;
+pub mod gdb;
 pub mod isa;
 
 #[cfg(test)]
@@ -1343,6 +1344,7 @@ pub mod machines;
 /// If another family already claimed one of the classes or migration steps.
 pub fn register(c: &mut crate::machine::Catalog) -> crate::core::Result<()> {
     c.family("cpu-z80", |c| {
+        c.add_gdb_arch(&gdb::Z80);
         c.add_classes(register_classes, bind, [schema()])?;
         migrations(c.migrations_mut())?;
         machines::register(c)

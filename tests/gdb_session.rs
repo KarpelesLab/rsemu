@@ -141,7 +141,7 @@ impl Server {
                     &[("rom", rsemu::dev::apple1::RSMON)],
                 )
                 .expect("apple1 builds");
-                let mut target = MachineTarget::new(&mut machine);
+                let mut target = MachineTarget::new(&mut machine, rsemu::host::gdb::arch::all());
                 while !flag.load(Ordering::Relaxed) {
                     match server.poll(&mut target) {
                         Ok(Progress::Kill) => break,

@@ -187,7 +187,7 @@ impl Server {
             .spawn(move || {
                 let mut server = server;
                 let mut machine = build();
-                let mut target = MachineTarget::new(&mut machine);
+                let mut target = MachineTarget::new(&mut machine, rsemu::host::gdb::arch::all());
                 while !flag.load(Ordering::Relaxed) {
                     match server.poll(&mut target) {
                         Ok(Progress::Kill) => break,
@@ -239,7 +239,7 @@ fn the_fixture_board_realizes_and_resets_into_its_rom() {
     use rsemu::host::gdb::DebugTarget;
 
     let mut m = board();
-    let mut target = MachineTarget::new(&mut m);
+    let mut target = MachineTarget::new(&mut m, rsemu::host::gdb::arch::all());
     assert_eq!(target.cpu_count(), 1, "one 8086");
     assert_eq!(target.arch(0).expect("an arch").class.name, "cpu.x86");
 
@@ -587,7 +587,7 @@ fn the_x86_64_register_map_agrees_with_the_core() {
     ];
 
     let (mut m, cpu) = x86_board_with_core("gdb-x86-64.machine", X86_64_MINI);
-    let mut target = MachineTarget::new(&mut m);
+    let mut target = MachineTarget::new(&mut m, rsemu::host::gdb::arch::all());
     assert_eq!(target.cpu_count(), 1, "one core");
     let arch = target.arch(0).expect("a register map");
     assert_eq!(arch.class.name, "cpu.x86");
@@ -734,13 +734,13 @@ fn the_register_view_follows_the_address_space_width() {
     use rsemu::host::gdb::DebugTarget;
 
     let (mut wide, _) = x86_board_with_core("gdb-x86-64.machine", X86_64_MINI);
-    let target = MachineTarget::new(&mut wide);
+    let target = MachineTarget::new(&mut wide, rsemu::host::gdb::arch::all());
     let arch = target.arch(0).expect("a map");
     assert_eq!(arch.architecture, Some("i386:x86-64"));
     assert_eq!(arch.regs[0].name, "rax");
 
     let (mut narrow, _) = x86_board_with_core("gdb-x86-32.machine", X86_32_MINI);
-    let target = MachineTarget::new(&mut narrow);
+    let target = MachineTarget::new(&mut narrow, rsemu::host::gdb::arch::all());
     let arch = target.arch(0).expect("a map");
     assert_eq!(arch.architecture, None);
     assert_eq!(arch.regs[0].name, "eax");
@@ -754,7 +754,7 @@ fn the_register_view_follows_the_address_space_width() {
     // And the 20-bit fixture the session test drives, which is the case that
     // would break loudly if the threshold ever moved.
     let mut mini = board();
-    let target = MachineTarget::new(&mut mini);
+    let target = MachineTarget::new(&mut mini, rsemu::host::gdb::arch::all());
     assert_eq!(target.arch(0).expect("a map").regs[0].name, "eax");
 }
 
@@ -1037,7 +1037,7 @@ fn the_aarch64_register_map_agrees_with_the_core() {
     const CPSR: usize = 33;
 
     let (mut m, cpu) = a64_board_with_core();
-    let mut target = MachineTarget::new(&mut m);
+    let mut target = MachineTarget::new(&mut m, rsemu::host::gdb::arch::all());
     assert_eq!(target.cpu_count(), 1, "one AArch64 core");
     let arch = target.arch(0).expect("a register map");
     assert_eq!(arch.class.name, "cpu.arm.a64");
@@ -1141,7 +1141,7 @@ fn a_whole_register_file_write_lands_the_stack_pointer_in_the_selected_bank() {
     use rsemu::host::gdb::DebugTarget;
 
     let (mut m, cpu) = a64_board_with_core();
-    let mut target = MachineTarget::new(&mut m);
+    let mut target = MachineTarget::new(&mut m, rsemu::host::gdb::arch::all());
 
     // Start at EL1t, so `SP` names `SP_EL0` and the packet below has to move
     // the selection before its stack pointer means anything.
@@ -1190,7 +1190,7 @@ fn the_exclusive_monitor_does_not_move_the_register_map() {
     const CPSR: usize = 33;
 
     let (mut m, cpu) = a64_board_with_core();
-    let mut target = MachineTarget::new(&mut m);
+    let mut target = MachineTarget::new(&mut m, rsemu::host::gdb::arch::all());
     let mut sys = cpu.sysregs();
     sys.sp_el1 = 0x4444_0000;
     sys.spsel = true;
@@ -1255,7 +1255,7 @@ fn an_aarch64_guest_stops_where_the_breakpoint_is() {
     use rsemu::host::gdb::{DebugTarget, StopKind};
 
     let (mut m, cpu) = a64_board_with_core();
-    let mut target = MachineTarget::new(&mut m);
+    let mut target = MachineTarget::new(&mut m, rsemu::host::gdb::arch::all());
     assert_eq!(cpu.pc(), 0, "the core resets to its RVBAR");
 
     // `strb w0, [x1]`, the third instruction: reached only by going round the
