@@ -60,6 +60,9 @@ F = {
     # the umbrella's: the old paths, and `all()`/`for_class`/`for_cpu` over
     # every map the build has.
     'host/gdb/arch.rs': 'umbrella', 'host/gdb/arch/': 'umbrella',
+    # §2.3 trace: the per-CPU collectors are `cpu/<x>/trace.rs` (A10); the
+    # list of every one, and `install` over it, are the umbrella's.
+    'host/trace/compat.rs': 'umbrella', 'host/trace/compat/': 'umbrella',
     # §1.2 row 5: a bus bridge, so STM32 boards need not pull dev-platform.
     'dev/apb_bridge.rs': 'bus', 'dev/apb_bridge/': 'bus',
 }

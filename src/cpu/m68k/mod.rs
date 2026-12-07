@@ -390,6 +390,8 @@ pub mod isa;
 mod mmu;
 mod mmu040;
 mod timing;
+#[cfg(feature = "cpu-m68k-lift")]
+pub mod trace;
 mod transcend;
 
 // The IR frontend, the engine that runs what it lifts, and the harness that
@@ -2372,6 +2374,8 @@ pub mod machines;
 /// If another family already claimed one of the classes or migration steps.
 pub fn register(c: &mut crate::machine::Catalog) -> crate::core::Result<()> {
     c.family("cpu-m68k", |c| {
+        #[cfg(feature = "cpu-m68k-lift")]
+        c.add_trace_hook(trace::HOOK);
         c.add_gdb_arch(&gdb::M68K);
         c.add_classes(register_classes, bind, [schema()])?;
         machines::register(c)

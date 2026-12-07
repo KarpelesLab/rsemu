@@ -100,6 +100,8 @@ mod exec;
 pub mod gdb;
 pub mod isa;
 mod sched;
+#[cfg(all(feature = "cpu-riscv-lift", feature = "jit"))]
+pub mod trace;
 
 pub use sched::{HoldPin, IrqPin, UnblockPin};
 
@@ -1781,6 +1783,8 @@ pub static CLASS: DeviceClass = DeviceClass {
 /// If another family already claimed one of the classes or migration steps.
 pub fn register(c: &mut crate::machine::Catalog) -> crate::core::Result<()> {
     c.family("cpu-riscv", |c| {
+        #[cfg(all(feature = "cpu-riscv-lift", feature = "jit"))]
+        c.add_trace_hook(trace::HOOK);
         c.add_gdb_arch(&gdb::RISCV);
         c.add_classes(register_classes, bind, [schema()])
     })
