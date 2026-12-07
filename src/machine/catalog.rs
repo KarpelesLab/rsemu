@@ -1921,6 +1921,55 @@ fn families() -> Vec<(&'static str, Register)> {
     out.push(("dev-mac", crate::dev::mac::register));
     #[cfg(feature = "dev-pc")]
     out.push(("dev-pc", crate::dev::pc::register));
+    #[cfg(any(
+        feature = "dev-stm32",
+        feature = "dev-stm32-dma",
+        feature = "dev-stm32-dma2d",
+        feature = "dev-stm32-ltdc",
+        feature = "dev-stm32-dsi",
+        feature = "dev-stm32-dmamux",
+        feature = "dev-stm32-sdmmc",
+        feature = "dev-stm32-sdio",
+        feature = "dev-stm32-spi",
+        feature = "dev-stm32-spi-h7",
+        feature = "dev-stm32-octospi",
+        feature = "dev-stm32-quadspi",
+        feature = "dev-stm32-i2c",
+        feature = "dev-stm32-i2c-v2",
+        feature = "dev-stm32-tim",
+        feature = "dev-stm32-exti",
+        feature = "dev-stm32-firewall",
+        feature = "dev-stm32-gtzc",
+        feature = "dev-stm32-gpdma",
+        feature = "dev-stm32-wdg",
+        feature = "dev-stm32-dbgmcu",
+        feature = "dev-stm32-crc",
+        feature = "dev-stm32-fmc",
+        feature = "dev-stm32-usbfs",
+        feature = "dev-stm32-hash",
+        feature = "dev-stm32-cryp",
+        feature = "dev-stm32-saes",
+        feature = "dev-stm32-aes",
+        feature = "dev-stm32-pka",
+        feature = "dev-stm32-flash",
+        feature = "dev-stm32-flash-h7",
+        feature = "dev-stm32-flash-f0",
+        feature = "dev-stm32-rcc",
+        feature = "dev-stm32-rcc-f0",
+        feature = "dev-stm32-pwr",
+        feature = "dev-stm32-icache",
+        feature = "dev-stm32-rtc",
+        feature = "dev-stm32-tamp",
+        feature = "dev-stm32-rng",
+        feature = "dev-stm32-ipcc",
+        feature = "dev-stm32-hsem",
+        feature = "dev-stm32-crs",
+        feature = "dev-stm32-adc",
+        feature = "dev-stm32-tsc",
+        feature = "dev-stm32-wb-cpu2",
+        feature = "machine-spi-flash"
+    ))]
+    out.push(("dev-stm32", crate::dev::stm32::register));
     out.push(("rsemu-unmoved", unmoved));
     out
 }
@@ -1942,43 +1991,6 @@ fn unmoved(c: &mut Catalog) -> Result<()> {
         crate::dev::sgx::register(reg)?;
         #[cfg(feature = "dev-navi")]
         crate::dev::navi::register(reg)?;
-        #[cfg(any(
-            feature = "dev-stm32",
-            feature = "dev-stm32-dma",
-            feature = "dev-stm32-dma2d",
-            feature = "dev-stm32-ltdc",
-            feature = "dev-stm32-dmamux",
-            feature = "dev-stm32-sdmmc",
-            feature = "dev-stm32-sdio",
-            feature = "dev-stm32-spi",
-            feature = "dev-stm32-octospi",
-            feature = "dev-stm32-i2c",
-            feature = "dev-stm32-tim",
-            feature = "dev-stm32-i2c-v2",
-            feature = "dev-stm32-exti",
-            feature = "dev-stm32-firewall",
-            feature = "dev-stm32-gtzc",
-            feature = "dev-stm32-gpdma",
-            feature = "dev-stm32-wdg",
-            feature = "dev-stm32-dbgmcu",
-            feature = "dev-stm32-crc",
-            feature = "dev-stm32-fmc",
-            feature = "dev-stm32-hash",
-            feature = "dev-stm32-flash",
-            feature = "dev-stm32-rcc",
-            feature = "dev-stm32-pwr",
-            feature = "dev-stm32-icache",
-            feature = "dev-stm32-rtc",
-            feature = "dev-stm32-rng",
-            feature = "dev-stm32-ipcc",
-            feature = "dev-stm32-hsem",
-            feature = "dev-stm32-crs",
-            feature = "dev-stm32-adc",
-            feature = "dev-stm32-tsc",
-            feature = "dev-stm32-wb-cpu2",
-            feature = "machine-spi-flash"
-        ))]
-        crate::dev::stm32::register(reg)?;
         #[cfg(feature = "dev-rp2350")]
         crate::dev::rp2::register(reg)?;
         #[cfg(feature = "dev-k210")]
@@ -1998,43 +2010,6 @@ fn unmoved(c: &mut Catalog) -> Result<()> {
         crate::dev::sgx::bind(b)?;
         #[cfg(feature = "dev-navi")]
         crate::dev::navi::bind(b)?;
-        #[cfg(any(
-            feature = "dev-stm32",
-            feature = "dev-stm32-dma",
-            feature = "dev-stm32-dma2d",
-            feature = "dev-stm32-ltdc",
-            feature = "dev-stm32-dmamux",
-            feature = "dev-stm32-sdmmc",
-            feature = "dev-stm32-sdio",
-            feature = "dev-stm32-spi",
-            feature = "dev-stm32-octospi",
-            feature = "dev-stm32-i2c",
-            feature = "dev-stm32-tim",
-            feature = "dev-stm32-i2c-v2",
-            feature = "dev-stm32-exti",
-            feature = "dev-stm32-firewall",
-            feature = "dev-stm32-gtzc",
-            feature = "dev-stm32-gpdma",
-            feature = "dev-stm32-wdg",
-            feature = "dev-stm32-dbgmcu",
-            feature = "dev-stm32-crc",
-            feature = "dev-stm32-fmc",
-            feature = "dev-stm32-hash",
-            feature = "dev-stm32-flash",
-            feature = "dev-stm32-rcc",
-            feature = "dev-stm32-pwr",
-            feature = "dev-stm32-icache",
-            feature = "dev-stm32-rtc",
-            feature = "dev-stm32-rng",
-            feature = "dev-stm32-ipcc",
-            feature = "dev-stm32-hsem",
-            feature = "dev-stm32-crs",
-            feature = "dev-stm32-adc",
-            feature = "dev-stm32-tsc",
-            feature = "dev-stm32-wb-cpu2",
-            feature = "machine-spi-flash"
-        ))]
-        crate::dev::stm32::bind(b)?;
         #[cfg(feature = "dev-rp2350")]
         crate::dev::rp2::bind(b)?;
         #[cfg(feature = "dev-k210")]
@@ -2062,45 +2037,6 @@ fn unmoved(c: &mut Catalog) -> Result<()> {
         for schema in crate::dev::navi::schemas() {
             table.insert(schema);
         }
-        #[cfg(any(
-            feature = "dev-stm32",
-            feature = "dev-stm32-dma",
-            feature = "dev-stm32-dma2d",
-            feature = "dev-stm32-ltdc",
-            feature = "dev-stm32-dmamux",
-            feature = "dev-stm32-sdmmc",
-            feature = "dev-stm32-sdio",
-            feature = "dev-stm32-spi",
-            feature = "dev-stm32-octospi",
-            feature = "dev-stm32-i2c",
-            feature = "dev-stm32-tim",
-            feature = "dev-stm32-i2c-v2",
-            feature = "dev-stm32-exti",
-            feature = "dev-stm32-firewall",
-            feature = "dev-stm32-gtzc",
-            feature = "dev-stm32-gpdma",
-            feature = "dev-stm32-wdg",
-            feature = "dev-stm32-dbgmcu",
-            feature = "dev-stm32-crc",
-            feature = "dev-stm32-fmc",
-            feature = "dev-stm32-hash",
-            feature = "dev-stm32-flash",
-            feature = "dev-stm32-rcc",
-            feature = "dev-stm32-pwr",
-            feature = "dev-stm32-icache",
-            feature = "dev-stm32-rtc",
-            feature = "dev-stm32-rng",
-            feature = "dev-stm32-ipcc",
-            feature = "dev-stm32-hsem",
-            feature = "dev-stm32-crs",
-            feature = "dev-stm32-adc",
-            feature = "dev-stm32-tsc",
-            feature = "dev-stm32-wb-cpu2",
-            feature = "machine-spi-flash"
-        ))]
-        for schema in crate::dev::stm32::schemas() {
-            table.insert(schema);
-        }
         #[cfg(feature = "dev-rp2350")]
         for schema in crate::dev::rp2::schemas() {
             table.insert(schema);
@@ -2118,32 +2054,12 @@ fn unmoved(c: &mut Catalog) -> Result<()> {
             table.insert(schema);
         }
         let migrations = c.migrations_mut();
-        #[cfg(feature = "dev-stm32-octospi")]
-        crate::dev::stm32::octospi::migrations(migrations)?;
-        #[cfg(feature = "dev-stm32")]
-        crate::dev::stm32::usart::migrations(migrations)?;
-        #[cfg(feature = "dev-stm32-flash")]
-        crate::dev::stm32::flash::migrations(migrations)?;
-        #[cfg(feature = "dev-stm32-sdio")]
-        crate::dev::stm32::sdio::migrations(migrations)?;
-        #[cfg(feature = "dev-stm32-sdmmc")]
-        crate::dev::stm32::sdmmc::migrations(migrations)?;
-        #[cfg(feature = "dev-stm32-i2c")]
-        crate::dev::stm32::i2c::migrations(migrations)?;
-        #[cfg(feature = "dev-stm32-sysboot")]
-        crate::dev::stm32::sysboot::migrations(migrations)?;
         #[cfg(feature = "dev-rcar")]
         crate::dev::rcar::scif::migrations(migrations)?;
         #[cfg(feature = "dev-navi")]
         crate::dev::navi::psc::migrations(migrations)?;
         #[cfg(feature = "dev-sgx")]
         crate::dev::sgx::migrations(migrations)?;
-        #[cfg(feature = "dev-stm32-rcc")]
-        crate::dev::stm32::rcc::migrations(migrations)?;
-        #[cfg(feature = "dev-stm32-pwr")]
-        crate::dev::stm32::pwr::migrations(migrations)?;
-        #[cfg(feature = "dev-stm32-flash-h7")]
-        crate::dev::stm32::flash_h7::migrations(migrations)?;
         #[cfg(feature = "dev-samd51")]
         crate::dev::samd51::sercom::migrations(migrations)?;
         Ok(())

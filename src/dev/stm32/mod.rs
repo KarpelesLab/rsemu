@@ -328,12 +328,86 @@ use alloc::vec::Vec;
 use crate::core::error::Result;
 use crate::machine::validate::ClassSchema;
 
+/// Register the STM32 family with a
+/// [`Catalog`](crate::machine::Catalog), under the family key `dev-stm32`: its
+/// classes, bindings, schemas and snapshot migrations (`docs/split/design.md`
+/// §2.1). A second call is a no-op.
+///
+/// # Errors
+///
+/// If another family already claimed one of the classes or migration steps.
+// Every component is optional, and a build with none of them still
+// compiles this module.
+#[allow(unused_variables)]
+pub fn register(c: &mut crate::machine::Catalog) -> crate::core::Result<()> {
+    c.family("dev-stm32", |c| {
+        #[cfg(any(
+            feature = "dev-stm32",
+            feature = "dev-stm32-dma",
+            feature = "dev-stm32-dma2d",
+            feature = "dev-stm32-ltdc",
+            feature = "dev-stm32-dmamux",
+            feature = "dev-stm32-sdmmc",
+            feature = "dev-stm32-sdio",
+            feature = "dev-stm32-spi",
+            feature = "dev-stm32-octospi",
+            feature = "dev-stm32-i2c",
+            feature = "dev-stm32-tim",
+            feature = "dev-stm32-i2c-v2",
+            feature = "dev-stm32-exti",
+            feature = "dev-stm32-firewall",
+            feature = "dev-stm32-gtzc",
+            feature = "dev-stm32-gpdma",
+            feature = "dev-stm32-wdg",
+            feature = "dev-stm32-dbgmcu",
+            feature = "dev-stm32-crc",
+            feature = "dev-stm32-fmc",
+            feature = "dev-stm32-hash",
+            feature = "dev-stm32-flash",
+            feature = "dev-stm32-rcc",
+            feature = "dev-stm32-pwr",
+            feature = "dev-stm32-icache",
+            feature = "dev-stm32-rtc",
+            feature = "dev-stm32-rng",
+            feature = "dev-stm32-ipcc",
+            feature = "dev-stm32-hsem",
+            feature = "dev-stm32-crs",
+            feature = "dev-stm32-adc",
+            feature = "dev-stm32-tsc",
+            feature = "dev-stm32-wb-cpu2",
+            feature = "machine-spi-flash"
+        ))]
+        c.add_classes(register_classes, bind, schemas())?;
+        #[cfg(feature = "dev-stm32-octospi")]
+        octospi::migrations(c.migrations_mut())?;
+        #[cfg(feature = "dev-stm32")]
+        usart::migrations(c.migrations_mut())?;
+        #[cfg(feature = "dev-stm32-flash")]
+        flash::migrations(c.migrations_mut())?;
+        #[cfg(feature = "dev-stm32-sdio")]
+        sdio::migrations(c.migrations_mut())?;
+        #[cfg(feature = "dev-stm32-sdmmc")]
+        sdmmc::migrations(c.migrations_mut())?;
+        #[cfg(feature = "dev-stm32-i2c")]
+        i2c::migrations(c.migrations_mut())?;
+        #[cfg(feature = "dev-stm32-sysboot")]
+        sysboot::migrations(c.migrations_mut())?;
+        #[cfg(feature = "dev-stm32-rcc")]
+        rcc::migrations(c.migrations_mut())?;
+        #[cfg(feature = "dev-stm32-pwr")]
+        pwr::migrations(c.migrations_mut())?;
+        #[cfg(feature = "dev-stm32-flash-h7")]
+        flash_h7::migrations(c.migrations_mut())?;
+        Ok(())
+    })
+}
+
 /// Add every class in this module to a registry.
 ///
 /// # Errors
 ///
 /// If something already claimed one of the names.
-pub fn register(registry: &mut crate::core::Registry) -> Result<()> {
+pub fn register_classes(registry: &mut crate::core::Registry) -> Result<()> {
     #[cfg(feature = "dev-stm32")]
     devinfo::register(registry)?;
     #[cfg(feature = "dev-stm32")]
