@@ -52,6 +52,9 @@ F = {
     'host/audio/mod.rs': 'core', 'host/audio/filter.rs': 'core',
     'host/audio/resample.rs': 'core', 'host/audio/wav.rs': 'core',
     'host/input.rs': 'core',
+    # §2.3 input: `Pads`/`PadSink` and the `MouseSink`/`mouse` aliases are the
+    # umbrella's compatibility surface over the families' `PadPort`s.
+    'host/input/compat.rs': 'umbrella', 'host/input/compat/': 'umbrella',
     # §2.3 gdb: the descriptor types go to core; the per-CPU statics in the
     # same file are what step A9 moves out, so they report as core -> cpu-*.
     'host/gdb/arch.rs': 'core',

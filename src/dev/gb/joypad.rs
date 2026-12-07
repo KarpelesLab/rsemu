@@ -483,6 +483,57 @@ pub mod pads {
             }
         }))
     }
+
+    /// The first pad port this build opened, whatever its name: what a
+    /// frontend drives when it has one set of buttons to give.
+    #[must_use]
+    pub fn find(hosts: &HostObjects) -> Option<Arc<GbPad>> {
+        names(hosts)
+            .iter()
+            .find_map(|n| get(hosts, n).ok().flatten())
+    }
+
+    /// [`find`] as the seam sees it.
+    #[must_use]
+    pub fn port(hosts: &HostObjects) -> Option<Arc<dyn crate::host::input::PadPort>> {
+        find(hosts).map(|pad| pad as Arc<dyn crate::host::input::PadPort>)
+    }
+
+    /// This family's [`PadHook`](crate::host::input::PadHook): how a frontend
+    /// finds its pads without naming the family.
+    pub const HOOK: crate::host::input::PadHook = crate::host::input::PadHook::new("gb", port);
+}
+
+/// The host's button mask in the matrix's own order.
+///
+/// One pad, so port 1 is nobody: a Game Boy has a single matrix and pressing a
+/// second controller on it would be inventing hardware.
+///
+/// Bit order (Pan Docs, "Joypad Input", and [`Button`]): 0 Right, 1 Left,
+/// 2 Up, 3 Down, 4 A, 5 B, 6 Select, 7 Start.
+impl crate::host::input::PadPort for GbPad {
+    fn set(&self, port: usize, mask: u16) {
+        use crate::host::input::buttons;
+        if port != 0 {
+            return;
+        }
+        let mut out = 0u8;
+        for (from, to) in [
+            (buttons::RIGHT, 0),
+            (buttons::LEFT, 1),
+            (buttons::UP, 2),
+            (buttons::DOWN, 3),
+            (buttons::A, 4),
+            (buttons::B, 5),
+            (buttons::SELECT, 6),
+            (buttons::START, 7),
+        ] {
+            if mask & from != 0 {
+                out |= 1 << to;
+            }
+        }
+        self.set_buttons(out);
+    }
 }
 
 /// The `$FF00` register.

@@ -303,6 +303,35 @@ pub mod pads {
     fn make_sink(object: &Arc<dyn core::any::Any + Send + Sync>) -> Option<Arc<dyn InputSink>> {
         Some(sink(&Arc::clone(object).downcast::<Pad>().ok()?))
     }
+
+    /// The first pad port this build opened, whatever its name: what a
+    /// frontend drives when it has one set of buttons to give.
+    #[must_use]
+    pub fn find(hosts: &HostObjects) -> Option<Arc<Pad>> {
+        names(hosts)
+            .iter()
+            .find_map(|n| get(hosts, n).ok().flatten())
+    }
+
+    /// [`find`] as the seam sees it.
+    #[must_use]
+    pub fn port(hosts: &HostObjects) -> Option<Arc<dyn crate::host::input::PadPort>> {
+        find(hosts).map(|pad| pad as Arc<dyn crate::host::input::PadPort>)
+    }
+
+    /// This family's [`PadHook`](crate::host::input::PadHook): how a frontend
+    /// finds its pads without naming the family.
+    pub const HOOK: crate::host::input::PadHook = crate::host::input::PadHook::new("nes", port);
+}
+
+/// The host's button mask is this console's own order, so the low byte passes
+/// straight through; the SNES's four extra buttons are not on this pad.
+/// (`host::input`'s tests assert the two orders agree bit for bit.)
+impl crate::host::input::PadPort for Pad {
+    fn set(&self, port: usize, mask: u16) {
+        #[allow(clippy::cast_possible_truncation)]
+        Pad::set(self, port, mask as u8);
+    }
 }
 
 // ---------------------------------------------------------------------------

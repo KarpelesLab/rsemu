@@ -39,6 +39,10 @@
 //! that moves this mouse is a caller that knows what virtual time it is — a
 //! test, or an embedder that has thought about it.
 //!
+//! The record/replay seam exists now, and [`pointer`](mod@pointer) is the frontend's door
+//! through it: a [`MouseSink`](pointer::MouseSink) fed from
+//! `host::input::Feed`, and the capture that finds this mouse in a build.
+//!
 //! # Sources
 //!
 //! **USB 2.0** §9 for the device framework, the **Device Class Definition for
@@ -658,6 +662,8 @@ impl HidMouse {
         self.load(&mut r)
     }
 }
+
+pub mod pointer;
 
 #[cfg(test)]
 mod tests;

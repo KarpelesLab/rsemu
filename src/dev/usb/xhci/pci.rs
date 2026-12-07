@@ -13,7 +13,7 @@
 //! interrupt off whichever router input the swizzle landed the pin on. Nothing
 //! here could answer any of that, so no board in `machines/` had a display and
 //! a USB port at once — which is exactly what
-//! [`host::input::mouse::capture`](crate::host::input::mouse::capture) reports
+//! [`hid::pointer::capture`](crate::dev::usb::hid::pointer::capture) reports
 //! when it says a machine with a pointer does not exist yet.
 //!
 //! # The split, and what the transport actually contributes

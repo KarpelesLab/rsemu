@@ -167,6 +167,53 @@ pub mod pads {
     fn make_sink(object: &Arc<dyn core::any::Any + Send + Sync>) -> Option<Arc<dyn InputSink>> {
         Some(sink(&Arc::clone(object).downcast::<Pad>().ok()?))
     }
+
+    /// The first pad port this build opened, whatever its name: what a
+    /// frontend drives when it has one set of buttons to give.
+    #[must_use]
+    pub fn find(hosts: &HostObjects) -> Option<Arc<Pad>> {
+        names(hosts)
+            .iter()
+            .find_map(|n| get(hosts, n).ok().flatten())
+    }
+
+    /// [`find`] as the seam sees it.
+    #[must_use]
+    pub fn port(hosts: &HostObjects) -> Option<Arc<dyn crate::host::input::PadPort>> {
+        find(hosts).map(|pad| pad as Arc<dyn crate::host::input::PadPort>)
+    }
+
+    /// This family's [`PadHook`](crate::host::input::PadHook): how a frontend
+    /// finds its pads without naming the family.
+    pub const HOOK: crate::host::input::PadHook = crate::host::input::PadHook::new("snes", port);
+}
+
+/// The host's button mask in the pad's own order ([`buttons`]), B first: all
+/// twelve buttons.
+impl crate::host::input::PadPort for Pad {
+    fn set(&self, port: usize, mask: u16) {
+        use crate::host::input::buttons as host;
+        let mut out = 0u16;
+        for (from, to) in [
+            (host::B, buttons::B),
+            (host::Y, buttons::Y),
+            (host::SELECT, buttons::SELECT),
+            (host::START, buttons::START),
+            (host::UP, buttons::UP),
+            (host::DOWN, buttons::DOWN),
+            (host::LEFT, buttons::LEFT),
+            (host::RIGHT, buttons::RIGHT),
+            (host::A, buttons::A),
+            (host::X, buttons::X),
+            (host::L, buttons::L),
+            (host::R, buttons::R),
+        ] {
+            if mask & from != 0 {
+                out |= to;
+            }
+        }
+        Pad::set(self, port, out);
+    }
 }
 
 #[cfg(test)]

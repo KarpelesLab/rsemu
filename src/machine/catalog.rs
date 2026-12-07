@@ -2046,6 +2046,9 @@ pub fn compose() -> Result<Catalog> {
         for (name, source) in templates() {
             c.add_template(name, source)?;
         }
+        for hook in crate::host::input::PAD_HOOKS {
+            c.add_pad_hook(*hook);
+        }
         Ok(())
     })?;
     Ok(catalog)

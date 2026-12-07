@@ -727,6 +727,57 @@ pub mod pads {
             }
         }))
     }
+
+    /// The first pad port this build opened, whatever its name: what a
+    /// frontend drives when it has one set of buttons to give.
+    #[must_use]
+    pub fn find(hosts: &HostObjects) -> Option<Arc<SmsPads>> {
+        names(hosts)
+            .iter()
+            .find_map(|n| get(hosts, n).ok().flatten())
+    }
+
+    /// [`find`] as the seam sees it.
+    #[must_use]
+    pub fn port(hosts: &HostObjects) -> Option<Arc<dyn crate::host::input::PadPort>> {
+        find(hosts).map(|pad| pad as Arc<dyn crate::host::input::PadPort>)
+    }
+
+    /// This family's [`PadHook`](crate::host::input::PadHook): how a frontend
+    /// finds its pads without naming the family.
+    pub const HOOK: crate::host::input::PadHook = crate::host::input::PadHook::new("sms", port);
+}
+
+/// The host's button mask on this console's six lines a pad ([`Button`]):
+/// 0 Up, 1 Down, 2 Left, 3 Right, 4 button 1, 5 button 2. A and B become the
+/// two buttons the console actually has.
+///
+/// **Start is the Pause button**, which is not on the pad at all — it is a
+/// switch on the console driving `/NMI`. Holding it is correct rather than
+/// approximate: the pin latches the rising edge, so one press is one interrupt
+/// however long a thumb rests on it. Select has nowhere to go, and inventing a
+/// seventh line for it would be worse than dropping it.
+impl crate::host::input::PadPort for SmsPads {
+    fn set(&self, port: usize, mask: u16) {
+        use crate::host::input::buttons;
+        let mut out = 0u8;
+        for (from, to) in [
+            (buttons::UP, 0),
+            (buttons::DOWN, 1),
+            (buttons::LEFT, 2),
+            (buttons::RIGHT, 3),
+            (buttons::A, 4),
+            (buttons::B, 5),
+        ] {
+            if mask & from != 0 {
+                out |= 1 << to;
+            }
+        }
+        self.set_buttons(port, out);
+        if port == 0 {
+            self.set_pause(mask & buttons::START != 0);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
