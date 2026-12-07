@@ -10,16 +10,17 @@
 //! users on it is `rsemu_load` in `crate::wasm`, reached from a button in
 //! `web/src/session.js`: nobody there is in a position to build a table.
 //!
-//! # Why a flat list rather than a chain through every `mod.rs`
+//! # Each family registers its own steps
 //!
-//! The registry and the bindings are assembled by chaining `dev::…::register`
-//! calls down the module tree, and this deliberately is not. A migration table
-//! is a thing to *read*: "which classes can carry an old save state forward,
-//! and how far" should be answerable by opening one file, and the answer is
-//! short enough to be a list for a long time yet. A chain would also put a
-//! `migrations` function in every subsystem's `mod.rs` whether or not it has a
-//! single step to contribute, which is a lot of empty scaffolding for a table
-//! with one entry in it.
+//! This used to be one flat list, on the argument that "which classes can
+//! carry an old save state forward" should be answerable by opening one file.
+//! A crate that ships one family's boards cannot carry a list naming every
+//! family, though (`docs/split/design.md` §2.1), so the steps are now
+//! registered beside the classes they upgrade: a family's `register` adds its
+//! components' `migrations` to the [`Catalog`](crate::machine::Catalog), and
+//! this table is the composed catalog's. The one-file answer is
+//! `migrate/tests.rs`'s list of classes with steps, which a test keeps
+//! honest.
 //!
 //! # The rule this file exists to enforce
 //!
@@ -82,86 +83,25 @@
 use crate::core::error::Result;
 use crate::core::state::Migrations;
 
-/// Every upgrade step the classes in this build register.
+/// Every upgrade step the classes in this build register: the composed
+/// catalog's ([`catalog::compose`](crate::machine::catalog::compose)).
 ///
 /// [`Machine::load`](crate::machine::Machine::load) calls this, so an ordinary
 /// load already migrates. A caller with steps of its own — a tool converting a
 /// snapshot, a test — should start from this table and add to it rather than
 /// build one from scratch, or it loses the ones shipped here.
 ///
-/// Cheap enough to build per load: a `BTreeMap` of function pointers, on a path
-/// that is about to walk every byte of guest RAM.
+/// Cheap enough to build per load: a `BTreeMap` of function pointers and the
+/// catalog it comes from, on a path that is about to walk every byte of guest
+/// RAM.
 ///
 /// # Errors
 ///
 /// [`crate::Error::State`] if two classes register the same step, which is a
-/// bug in this file rather than in any snapshot.
+/// bug in a family's `register` rather than in any snapshot, or anything else
+/// [`catalog::compose`](crate::machine::catalog::compose) refuses.
 pub fn default_migrations() -> Result<Migrations> {
-    #[allow(unused_mut)]
-    let mut migrations = Migrations::new();
-    #[cfg(feature = "dev-flash-spinor")]
-    crate::dev::flash::spinor::migrations(&mut migrations)?;
-    #[cfg(feature = "dev-stm32-octospi")]
-    crate::dev::stm32::octospi::migrations(&mut migrations)?;
-    #[cfg(feature = "dev-stm32")]
-    crate::dev::stm32::usart::migrations(&mut migrations)?;
-    #[cfg(feature = "dev-stm32-flash")]
-    crate::dev::stm32::flash::migrations(&mut migrations)?;
-    #[cfg(feature = "dev-usb-dwc2")]
-    crate::dev::usb::dwc2::migrations(&mut migrations)?;
-    #[cfg(feature = "dev-stm32-sdio")]
-    crate::dev::stm32::sdio::migrations(&mut migrations)?;
-    #[cfg(feature = "dev-stm32-sdmmc")]
-    crate::dev::stm32::sdmmc::migrations(&mut migrations)?;
-    #[cfg(feature = "dev-stm32-i2c")]
-    crate::dev::stm32::i2c::migrations(&mut migrations)?;
-    #[cfg(feature = "dev-stm32-sysboot")]
-    crate::dev::stm32::sysboot::migrations(&mut migrations)?;
-    #[cfg(feature = "dev-atecc")]
-    crate::dev::atmel::atecc::migrations(&mut migrations)?;
-    #[cfg(feature = "dev-st77xx")]
-    crate::dev::sitronix::st77xx::migrations(&mut migrations)?;
-    #[cfg(feature = "dev-ili9488")]
-    crate::dev::ilitek::ili9488::migrations(&mut migrations)?;
-    #[cfg(feature = "dev-nes")]
-    crate::dev::apu::migrations(&mut migrations)?;
-    #[cfg(feature = "dev-nes")]
-    crate::dev::ppu::migrations(&mut migrations)?;
-    #[cfg(feature = "dev-rcar")]
-    crate::dev::rcar::scif::migrations(&mut migrations)?;
-    #[cfg(feature = "dev-navi")]
-    crate::dev::navi::psc::migrations(&mut migrations)?;
-    #[cfg(feature = "cpu-arm-aprofile")]
-    crate::cpu::arm::aprofile::migrations(&mut migrations)?;
-    #[cfg(feature = "cpu-x86")]
-    crate::cpu::x86::migrations(&mut migrations)?;
-    #[cfg(feature = "cpu-sm83")]
-    crate::cpu::sm83::migrations(&mut migrations)?;
-    #[cfg(feature = "cpu-mos6502")]
-    crate::cpu::mos6502::migrations(&mut migrations)?;
-    #[cfg(feature = "cpu-w65c816")]
-    crate::cpu::w65c816::migrations(&mut migrations)?;
-    #[cfg(feature = "cpu-z80")]
-    crate::cpu::z80::migrations(&mut migrations)?;
-    #[cfg(feature = "dev-snes")]
-    crate::dev::snes::scpu::migrations(&mut migrations)?;
-    #[cfg(feature = "dev-sgx")]
-    crate::dev::sgx::migrations(&mut migrations)?;
-    #[cfg(feature = "dev-amiga")]
-    crate::dev::amiga::akiko::migrations(&mut migrations)?;
-    #[cfg(feature = "dev-st25dv")]
-    crate::dev::st25dv::migrations(&mut migrations)?;
-    #[cfg(feature = "dev-ssd1306")]
-    crate::dev::solomon::ssd1306::migrations(&mut migrations)?;
-    #[cfg(feature = "dev-stm32-rcc")]
-    crate::dev::stm32::rcc::migrations(&mut migrations)?;
-    #[cfg(feature = "dev-stm32-pwr")]
-    crate::dev::stm32::pwr::migrations(&mut migrations)?;
-    #[cfg(feature = "dev-stm32-flash-h7")]
-    crate::dev::stm32::flash_h7::migrations(&mut migrations)?;
-    #[cfg(feature = "dev-samd51")]
-    crate::dev::samd51::sercom::migrations(&mut migrations)?;
-    Ok(migrations)
+    Ok(crate::machine::catalog::compose()?.migrations().clone())
 }
 
 #[cfg(test)]

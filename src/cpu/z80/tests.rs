@@ -1191,7 +1191,7 @@ fn machine_layer() -> (crate::core::Registry, crate::machine::BuildOptions) {
 
     let mut registry = crate::core::Registry::new();
     crate::machine::builtin::register(&mut registry).expect("ram and rom");
-    super::register(&mut registry).expect("nothing else claims cpu.z80");
+    super::register_classes(&mut registry).expect("nothing else claims cpu.z80");
     (registry, options)
 }
 

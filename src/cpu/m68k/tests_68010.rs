@@ -760,7 +760,7 @@ fn a_machine_file_can_ask_for_a_later_processor() {
     crate::machine::builtin::bind(&mut options.bindings).expect("ram and rom");
     let mut registry = crate::core::Registry::new();
     crate::machine::builtin::register(&mut registry).expect("ram and rom");
-    super::register(&mut registry).expect("nothing else claims cpu.m68k");
+    super::register_classes(&mut registry).expect("nothing else claims cpu.m68k");
 
     let board = |model: &str| {
         alloc::format!(

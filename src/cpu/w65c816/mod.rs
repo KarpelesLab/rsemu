@@ -877,12 +877,26 @@ pub static CLASS: DeviceClass = DeviceClass {
     construct: |props| Ok(Box::new(W65c816::from_props(props)?)),
 };
 
+/// Register the 65C816 core with a [`Catalog`](crate::machine::Catalog), under the
+/// family key `cpu-w65c816`: classes, bindings, schemas and snapshot migrations
+/// (`docs/split/design.md` §2.1). A second call is a no-op.
+///
+/// # Errors
+///
+/// If another family already claimed one of the classes or migration steps.
+pub fn register(c: &mut crate::machine::Catalog) -> crate::core::Result<()> {
+    c.family("cpu-w65c816", |c| {
+        c.add_classes(register_classes, bind, [schema()])?;
+        migrations(c.migrations_mut())
+    })
+}
+
 /// Add this core's class to a registry.
 ///
 /// # Errors
 ///
 /// If something already claimed the name.
-pub fn register(reg: &mut Registry) -> Result<()> {
+pub fn register_classes(reg: &mut Registry) -> Result<()> {
     reg.add(&CLASS)
 }
 

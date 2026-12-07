@@ -1480,9 +1480,9 @@ fn realize_does_nothing_outward_and_bind_is_what_needs_a_space() {
 #[test]
 fn the_class_is_registrable_and_constructs_through_the_registry() {
     let mut reg = Registry::new();
-    register(&mut reg).unwrap();
+    register_classes(&mut reg).unwrap();
     assert!(reg.get("cpu.mos6502").is_some());
-    assert!(register(&mut reg).is_err(), "twice is a collision");
+    assert!(register_classes(&mut reg).is_err(), "twice is a collision");
 
     let device = reg.create("cpu.mos6502", &Props::new()).unwrap();
     assert_eq!(device.class().name, "cpu.mos6502");

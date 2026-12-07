@@ -626,8 +626,8 @@ fn construction_from_properties_validates_what_it_is_given() {
     assert!(M68k::from_props(&Props::new().with("decimal", true)).is_err());
 
     let mut registry = Registry::new();
-    super::register(&mut registry).unwrap();
-    assert!(super::register(&mut registry).is_err(), "no double claims");
+    super::register_classes(&mut registry).unwrap();
+    assert!(super::register_classes(&mut registry).is_err(), "no double claims");
     let device = registry.create("cpu.m68k", &Props::new()).unwrap();
     assert_eq!(device.class().name, "cpu.m68k");
 }
@@ -660,7 +660,7 @@ fn machine_layer() -> (crate::core::Registry, crate::machine::BuildOptions) {
 
     let mut registry = crate::core::Registry::new();
     crate::machine::builtin::register(&mut registry).expect("ram and rom");
-    super::register(&mut registry).expect("nothing else claims cpu.m68k");
+    super::register_classes(&mut registry).expect("nothing else claims cpu.m68k");
     (registry, options)
 }
 
