@@ -1,7 +1,7 @@
 # Splitting `rsemu` into per-family crates: design
 
-Status: Phase A under way — A1–A7 have landed; §10, §11 and §12 record what
-executing them changed in this design.
+Status: Phase A under way — A1–A7 and A9–A11 have landed; §10 to §13 record
+what executing them changed in this design.
 Inputs: `deps.txt` (the original scan), plus three scans made for this design,
 all in the same scratchpad: `deps2.py` / `deps2.txt` classify every
 `crate::X::Y` reference as **code / test / doc**; `where.txt` lists the files
@@ -1125,3 +1125,107 @@ references, instead of a separate `fw-pcbios → umbrella` pair. Family modules
 gained no forbidden edge: the cross-family registrations are all in the target
 graph (with §12.3's additions), and `catalog.rs`/`migrate.rs` (the umbrella)
 only name families.
+
+---
+
+## 13. Corrections from executing A9–A11 (2026-12-08)
+
+### 13.1 The gdb register maps (A9)
+
+* In-tree homes: the descriptor types are `src/core/debug.rs`
+  (`core::debug`, so `rsemu_core::debug` after §1.1's flat root), and each
+  map is `cpu::<x>::gdb` beside the `save` it indexes: `cpu::arm::gdb` holds
+  `ARM`, `A64` and `V7M` (each behind its own feature), `cpu::x86::gdb`
+  holds `I386`, `AMD64` and `I8086`. The tests specific to one map moved with
+  it. The shared little-endian helper is `core::debug::field`, and
+  `RegDesc::int` / `Feature::at` became `pub`, because the maps that call
+  them are in other modules.
+* Registration is as §2.3 sketched, spelled `Catalog::add_gdb_arch(&ARCH)`
+  (the same map twice is kept once); the slice is
+  `Hooks::gdb_arches()`. The CPU modules had their own `register` by then
+  (A4), so no separate `GdbArchHook` type was needed: a map is a `static`,
+  and the hook *is* `&'static Arch`.
+* "`for_class` / `for_cpu` / `all()` take the catalog's slice" became two
+  layers. `core::debug::{for_class, for_cpu}` take `arches: &[&'static
+  Arch]`. `host::gdb::arch` keeps `for_class(class)`, `for_cpu(class,
+  bits)` and `all()` with their old signatures over the whole build's list,
+  plus every type and map at its old path — and is therefore mapped to the
+  **umbrella**, like `host/input/compat.rs` (§11.2). A test checks the
+  composed catalog registers exactly that list and that lookups over either
+  agree.
+* `cpu.x86`'s two views were chosen by naming `cpu::x86::CLASS` in
+  `for_cpu`. Core cannot name a CPU, so the rule is now generic: among a
+  class's maps, the first (in registration order) whose program counter is
+  as wide as the CPU's address space, else the first. For the maps in the
+  tree that is exactly the old "AMD64 past 32 bits, I386 otherwise", and a
+  test pins it; `cpu::x86::register` adds `I386` before `AMD64` so that
+  `for_class` keeps answering with the narrow view.
+* The stub could not keep a zero-argument constructor: `MachineTarget::new`
+  is called from 44 places, many of them tests that realize a machine
+  without a catalog, and nothing a `Machine` carries names its gdb maps.
+  `MachineTarget::new(machine, arches)` and `gdb::serve(machine, arches,
+  server, keep_going)` take the slice; callers pass
+  `catalog.hooks().gdb_arches()` or `host::gdb::arch::all()`. (A `Machine`
+  carrying its catalog's maps, as it carries its migrations since A2, would
+  give the old signature back; not done, because every test machine built
+  without a catalog would then lose its debugger.)
+* The moved enums `RegType` and `Access` were not made `#[non_exhaustive]`,
+  for §11.1's reason.
+
+### 13.2 The trace's per-CPU capture (A10)
+
+* The seam is `core::trace::cpu`: `TraceHook { name, install, collect }`
+  (`#[non_exhaustive]`, `TraceHook::new`; `name` is the idempotence key, as
+  for `PadHook`), plus what every collector shared: `capture` (the
+  constructor interception, which used to be written out four times),
+  `captured` (moved; `host::trace::captured` re-exports it), the capture
+  `KIND`, and the row helpers `emit`, `kebab`, `row_name`, `paths_of`,
+  `label`. It sits in core rather than in the hook table's file because a
+  CPU module needs the helpers and cannot depend on host.
+* Each collector is `cpu::<x>::trace::HOOK` behind exactly the features
+  its arm had (`cpu::arm::trace` is A64's). The 68000's asymmetry is kept:
+  the hook exists with `cpu-m68k-lift`, and writes rows only with `jit` too.
+* `collect(machine, hosts, channels)` keeps its signature: the new
+  `host::trace::install_hooks(options, hooks)` files the hooks it installed
+  in the build's host objects (`(CAPTURE, "trace.hooks")`), and `collect`
+  reads them back. `install(options)` is `install_hooks` over `TRACE_HOOKS`,
+  the umbrella's list (`host/trace/compat.rs`), in the order the collector
+  always wrote the families, because a header note's position is visible in
+  the output. The catalog's `Hooks::traces()` is in registration order, so a
+  frontend switching to it (A8's hook loops) may reorder the notes of a
+  board with two traced families; none exists.
+
+### 13.3 The C ABI's catalog (A11)
+
+* §2.3's "replaced by `catalog.builtins(machine)`" needed §7 Q10's provider
+  to have a catalog to ask. It is a **link-time hook** rather than an
+  `export!` macro: `ffi/provider.rs` declares
+  `__rsemu_ffi_catalog() -> Result<&'static Catalog>` and
+  `__rsemu_ffi_build_info() -> String` in an `unsafe extern "Rust"` block,
+  and the library the ABI is linked into defines them `#[unsafe(no_mangle)]`
+  (the `getrandom` custom-backend pattern). That keeps every C entry point in
+  `abi.rs` as plain functions — the header generator parses that file, and
+  `include/rsemu.h` is byte-identical — and needs no macro to cross a crate.
+  The unsafe scope is still `ffi`. rsemu's own definitions are
+  `ffi/compose.rs` (mapped to the umbrella), which composes the catalog once
+  per process. The two hooks are exported symbols of the C library; the
+  header test that keeps every C export in `abi.rs` names them as its one
+  exception.
+* The ABI now binds an unbound slot's first built-in image from the catalog,
+  for every board that registers one, instead of its own list of two. That
+  adds `spi-panel`'s panel demo, which the CLI and the browser already
+  offered.
+* Phase B: `rsemu-ffi` needs `rsemu-core` only; a downstream's `cdylib`
+  crate depends on it and on its families, and defines the two hooks.
+
+### 13.4 The boundary report after A11
+
+`python3 -I scripts/crate-boundaries.py --summary`: **115 code and 88 test
+references over 33 crate pairs** (from 163 code and 83 test over 47 pairs
+after A4–A5). A9 removed every `core → cpu-*` reference (13), A10 every
+`host → cpu-*` one (25), A11 every `ffi → dev-apple` and `ffi → umbrella`
+one (10 code, 2 test). Seven test references were added: the monitor's
+tests now pass `host::gdb::arch::all()` (umbrella) to `MachineTarget::new`;
+they already built their board through the full catalog, so A12 rewrites
+them either way. What remains is A8's `host → dev-*` adapters and A12's test
+edges.
