@@ -773,3 +773,168 @@ fn a_host_chip_installs_firmware_through_the_system_bootloader_and_it_runs() {
     // application owns VTOR (AN4221 §2.5).
     assert_eq!(peek(&m, "copro.mem", 0x0000_0004, Width::U32), 0x1fff_00c1);
 }
+
+// ---------------------------------------------------------------------------
+// The chip template from another crate, and its NRST pad
+// ---------------------------------------------------------------------------
+
+#[test]
+fn the_chip_template_ships_with_the_catalog() {
+    let text = include_str!("../machines/stm32c011-chip.machine");
+    for name in ["stm32c011", "stm32c011-chip", "stm32c011-chip.machine"] {
+        assert_eq!(catalog::template(name), Some(text), "{name}");
+    }
+    assert!(
+        catalog::templates()
+            .iter()
+            .any(|(stem, _)| *stem == "stm32c011-chip")
+    );
+    assert_eq!(catalog::template("stm32c011-board"), None);
+}
+
+/// A board no catalog knows: the C011 as an instance, its NRST on an
+/// open-drain pin of a GPIO port the test drives through `ctl`. Built with
+/// [`rsemu::machine::build`], whose only loader is `ShippedIncludes`.
+const NRST_BOARD: &str = r#"
+include "stm32c011-chip.machine"
+
+machine "nrst-board" {
+  space ctl { width = 32 }
+  object pins "st.gpio" { variant = "wb" }
+  map ctl 0x0 size 0x2c = pins
+
+  instance gpu = stm32c011(firmware = "gpu-firmware", system-reset = false)
+  wire pins.p6 -> gpu.rcc.nrst { pull = "up" }
+}
+"#;
+
+/// `RCC_CSR2`: the reset flags (RM0490). `RMVF` clears them.
+const RCC_CSR2: u16 = 0x60;
+const CSR2_RMVF: u32 = 1 << 23;
+const CSR2_PINRSTF: u64 = 1 << 26;
+const CSR2_PWRRSTF: u64 = 1 << 27;
+/// What the firmware keeps across a reset: `RCC_CSR2` as it found it, and
+/// how many times it has come up.
+const BOOT_CSR: u32 = SRAM + 0x400;
+const BOOTS: u32 = SRAM + 0x404;
+/// `EXTI_IMR1`, which no clock gate hides: "Reset value: 0xFFF8 0000"
+/// (RM0490 §14.5.12). The firmware opens every mask.
+const EXTI_IMR1: u32 = 0x4002_1880;
+const IMR1_RESET: u64 = 0xfff8_0000;
+
+/// Records `RCC_CSR2` and counts the boot, clears the flags, turns GPIOA's
+/// clock on and opens `EXTI_IMR1`, then counts in [`COUNTER`] for ever.
+fn nrst_firmware() -> Vec<u8> {
+    let mut a = Asm::default();
+    a.label("reset");
+    a.li(0, RCC).ldr(1, 0, RCC_CSR2);
+    a.li(4, BOOT_CSR).str(1, 4, 0);
+    a.ldr(2, 4, 4).adds(2, 1).str(2, 4, 4);
+    a.li(2, CSR2_RMVF).orrs(1, 2).str(1, 0, RCC_CSR2);
+    a.movs(1, 1).str(1, 0, RCC_IOPENR as u16);
+    a.li(0, EXTI_IMR1).li(1, 0xffff_ffff).str(1, 0, 0);
+    a.li(4, COUNTER).movs(1, 0).str(1, 4, 0);
+    a.label("count");
+    a.ldr(1, 4, 0).adds(1, 1).str(1, 4, 0);
+    a.b("count");
+    image(&a, &[], &[])
+}
+
+fn ctl_write(m: &Machine, offset: u64, value: u64) {
+    m.space("ctl")
+        .expect("the board's control space")
+        .write(offset, Width::U32, value, MemAttrs::DEFAULT)
+        .unwrap_or_else(|e| panic!("write {offset:#x}: {e:?}"));
+}
+
+/// The board, built on a host-object table of its own: the machine-reset
+/// request lives there, and two boards sharing one would take each other's.
+fn nrst_board() -> Machine {
+    let mut options = catalog::build_options().expect("the catalog agrees with itself");
+    options
+        .realize
+        .media
+        .insert("gpu-firmware", nrst_firmware());
+    let registry = catalog::registry().expect("a registry");
+    rsemu::machine::build("nrst-board.machine", NRST_BOARD, &registry, &options)
+        .unwrap_or_else(|e| panic!("the board does not realize: {e}"))
+}
+
+#[test]
+fn nrst_held_low_holds_the_chip_and_its_release_boots_it_from_reset() {
+    let mut m = nrst_board();
+
+    // Up from power-on, NRST pulled high.
+    run_us(&mut m, 1_000);
+    assert_eq!(peek(&m, "gpu.mem", BOOTS, Width::U32), 1);
+    let power_on = peek(&m, "gpu.mem", BOOT_CSR, Width::U32);
+    assert_eq!(power_on & CSR2_PWRRSTF, CSR2_PWRRSTF, "{power_on:#x}");
+    assert_ne!(peek(&m, "gpu.mem", COUNTER, Width::U32), 0, "it runs");
+    let opened = |m: &Machine| {
+        (
+            peek(m, "gpu.mem", RCC + RCC_IOPENR, Width::U32),
+            peek(m, "gpu.mem", EXTI_IMR1, Width::U32),
+        )
+    };
+    assert_eq!(opened(&m), (1, 0xffff_ffff));
+    assert_eq!(
+        peek(&m, "gpu.mem", RCC + u32::from(RCC_CSR2), Width::U32) & 0xfe00_0000,
+        0,
+        "the firmware cleared the flags"
+    );
+
+    // Pin 6 an open-drain output driving 0: NRST low.
+    ctl_write(&m, 0x14, 0);
+    ctl_write(&m, 0x04, 1 << 6);
+    ctl_write(&m, 0x00, 1 << 12);
+    run_us(&mut m, 200);
+    let held = peek(&m, "gpu.mem", COUNTER, Width::U32);
+    run_us(&mut m, 1_000);
+    assert_eq!(
+        peek(&m, "gpu.mem", COUNTER, Width::U32),
+        held,
+        "held in reset, the core runs nothing"
+    );
+    assert_eq!(
+        peek(&m, "gpu.mem", BOOTS, Width::U32),
+        1,
+        "and has not booted"
+    );
+    assert_eq!(
+        opened(&m),
+        (0, IMR1_RESET),
+        "the peripherals are reset with it"
+    );
+    assert_eq!(
+        peek(&m, "gpu.mem", RCC + u32::from(RCC_CSR2), Width::U32) & CSR2_PINRSTF,
+        CSR2_PINRSTF,
+        "PINRSTF latched"
+    );
+    // Nothing outside the chip was reset: the pin is still driving low.
+    assert_eq!(peek(&m, "ctl", 0x00, Width::U32), 1 << 12);
+
+    // A snapshot taken while the pad is held restores into a fresh board as
+    // held, not as a new falling edge: the two machines stay in step.
+    let mut twin = nrst_board();
+    twin.load(&m.save().expect("save")).expect("load");
+    assert_eq!(twin.state_hash().unwrap(), m.state_hash().unwrap());
+    run_us(&mut m, 300);
+    run_us(&mut twin, 300);
+    assert_eq!(twin.state_hash().unwrap(), m.state_hash().unwrap());
+
+    // Released: the core boots through its reset vector.
+    ctl_write(&m, 0x14, 1 << 6);
+    ctl_write(&twin, 0x14, 1 << 6);
+    run_us(&mut m, 1_000);
+    run_us(&mut twin, 1_000);
+    assert_eq!(twin.state_hash().unwrap(), m.state_hash().unwrap());
+    assert_eq!(peek(&m, "gpu.mem", BOOTS, Width::U32), 2, "booted again");
+    let pin = peek(&m, "gpu.mem", BOOT_CSR, Width::U32);
+    assert_eq!(
+        pin & 0xfe00_0000,
+        CSR2_PINRSTF,
+        "a pin reset alone: {pin:#x}"
+    );
+    assert_ne!(peek(&m, "gpu.mem", COUNTER, Width::U32), 0, "and runs");
+    assert_eq!(opened(&m), (1, 0xffff_ffff));
+}

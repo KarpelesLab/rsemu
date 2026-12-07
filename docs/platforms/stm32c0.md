@@ -13,7 +13,7 @@ description so they cannot drift:
 | File | What it is |
 | --- | --- |
 | `machines/stm32c011.machine` | the catalog board: the chip on its own, every object at the top level (`cpu`, `rcc`, `gpioa`) and every knob a `param` |
-| `machines/stm32c011-chip.machine` | the same chip as `template stm32c011(...)`, for a board that carries it beside another one |
+| `machines/stm32c011-chip.machine` | the same chip as `template stm32c011(...)`, for a board that carries it beside another one; `catalog::templates()` ships it, so `include "stm32c011-chip.machine"` resolves with no filesystem, and `catalog::template("stm32c011")` returns its text |
 
 ## Sources
 
@@ -140,8 +140,16 @@ machine "two-chips" {
   board would be both chips. With `false` the cause resets that chip's core
   through a `wire.or`, its peripherals keep their state, and `RCC_CSR2`
   records the cause either way. That is a known deviation from the part.
-* The `include` needs a loader: `rsemu::machine::build_with_includes` with a
-  `MemoryLoader` holding `stm32c011-chip.machine`, or a filesystem one.
+* **NRST** is `rcc.nrst`, active low: a board that drives the pad writes
+  `wire main.gpioe.p6 -> copro.rcc.nrst { pull = "up" }`. Its falling edge
+  sets `PINRSTF` and resets that chip — core and peripherals, every device
+  under `copro.`, warm, as RM0490 §6.1.2 describes the pin — and nothing
+  outside it, whatever `system-reset` says; while it stays low `rcc.hold`
+  holds the core, which boots from its vectors when the pad rises. Undriven
+  it is pulled up and does nothing, which is the catalog board.
+* The `include` resolves through `catalog::ShippedIncludes`, the loader
+  `rsemu::machine::build` uses, in any build with `machine-stm32c011`; a
+  board with a loader of its own can hand it `catalog::template("stm32c011")`.
 
 `st.rcc`'s clock outputs take a link (`sysclk = sysclk`) as well as a quoted
 name: a quoted name is a plain string and would name the machine-level
@@ -200,7 +208,8 @@ machine "stm32l4s5-gpu" extends "stm32l4s5" {
   between the two owners resumes into the same state.
 
 The C011's reset line (`G_RESET`) is not wired on that board: a reset cause on
-the L4S5 resets the machine, the C011 included.
+the L4S5 resets the machine, the C011 included. A board that wires it takes
+the main chip's pin to `gpu.rcc.nrst` with a pull-up, as above.
 
 ## Known deviations
 

@@ -59,6 +59,30 @@
 //! wire iwdg.reset      -> rcc.iwdgrst
 //! ```
 //!
+//! # The NRST pad
+//!
+//! `pinrst` is a cause: a pulse, the internal sources' view of the pad. The
+//! pad itself, driven from outside the chip, is **`nrst`** — active low, a
+//! level, and the chip's whole reset while it is low (RM0490 §6.1.2, "NRST
+//! pin"). Its falling edge latches `PINRSTF` (the C0's `RCC_CSR2`) and
+//! resets the chip: every device under this controller's instance prefix,
+//! warm, at the next quantum boundary
+//! ([`MachineReset::request_scope`](crate::core::device::MachineReset::request_scope)).
+//! For a chip that is the whole machine that is the whole machine; for one
+//! instance of a template beside another chip, it is that instance and not
+//! the other chip — whatever `system-reset` says, since the pad is not an
+//! internal cause. While the pad stays low the `hold` output is high, for
+//! the core's `hold` input, so the core runs nothing until the pad rises and
+//! then comes out of reset through its vectors.
+//!
+//! Undriven, the pad is pulled up and does nothing; a board that drives it
+//! from an open-drain GPIO writes the pull on its wire:
+//!
+//! ```text
+//! wire rcc.hold        -> cpu.hold
+//! wire main.gpioe.p6   -> gpu.rcc.nrst { pull = "up" }
+//! ```
+//!
 //! # Time, and why there is no sleeping
 //!
 //! A crystal takes milliseconds to start and a PLL takes microseconds to lock.
@@ -611,6 +635,14 @@ pub const BDRST_PIN: &str = "bdrst";
 
 /// The name of the clock-interrupt output — position 5 on an F4's NVIC.
 pub const IRQ_PIN: &str = "irq";
+
+/// The name of the NRST pad input: active low, the whole chip held in reset
+/// while it is low. See [the module documentation](self#the-nrst-pad).
+pub const NRST_PIN: &str = "nrst";
+
+/// The name of the output that is high while NRST holds the chip in reset,
+/// for the core's `hold` input.
+pub const HOLD_PIN: &str = "hold";
 
 /// How wide a gate bank is. Every `xxENR`/`xxRSTR` is one bit per peripheral.
 pub const BANK_WIDTH: u32 = 32;
@@ -2486,6 +2518,8 @@ const KEY_RTCEN: u32 = 0xffff_0000;
 const KEY_BDRST: u32 = 0xffff_0001;
 /// The output key of the `irq` pin.
 const KEY_IRQ: u32 = 0xffff_0002;
+/// The output key of the `hold` pin.
+const KEY_HOLD: u32 = 0xffff_0003;
 
 /// The register block, as something an address space can dispatch to.
 struct Registers {
@@ -2530,6 +2564,16 @@ struct Registers {
     /// The machine's reset request, taken at realize when `system-reset` is
     /// on.
     machine: Mutex<Option<Arc<crate::core::device::MachineReset>>>,
+    /// Whether NRST is low — the chip held in reset. Low when nothing drives
+    /// `nrst`, which is the pad's pull-up.
+    nrst_low: AtomicU32,
+    /// Whether anything drives `nrst`: only then is its level part of the
+    /// snapshot, so a board without the pin keeps its chunk layout.
+    nrst_wired: AtomicU32,
+    /// The machine's reset request and this chip's instance prefix, for the
+    /// reset NRST asks for: this chip's devices and no other's. Taken at
+    /// realize.
+    chip_reset: Mutex<Option<(Arc<crate::core::device::MachineReset>, String)>>,
 }
 
 impl fmt::Debug for Registers {
@@ -3405,6 +3449,7 @@ impl Registers {
                         KEY_RTCEN => rtc_clocked,
                         KEY_BDRST => bdcr & (1 << 16) != 0,
                         KEY_IRQ => self.layout.interrupts.pending(&words),
+                        KEY_HOLD => self.nrst_low.load(Ordering::Relaxed) != 0,
                         key => match self.key_source(key) {
                             Some((reg, bit)) => self.gate_word(&words, key, reg) & (1 << bit) != 0,
                             None => false,
@@ -3806,6 +3851,8 @@ enum InputKind {
     Smpsen,
     /// A reset source, which latches a `CSR` flag on its rising edge.
     Cause(u32),
+    /// The NRST pad, active low.
+    Nrst,
 }
 
 /// One of the RCC's input pins, as something a wire can drive.
@@ -3842,6 +3889,39 @@ impl WireSink for InputPin {
                 // Read back through `SMPSSWS` on the next access; nothing to
                 // republish.
                 self.regs.smpsen.store(u32::from(high), Ordering::Relaxed);
+            }
+            InputKind::Nrst => {
+                let low = !high;
+                let was_low = self.regs.nrst_low.swap(u32::from(low), Ordering::AcqRel) != 0;
+                if low == was_low {
+                    return;
+                }
+                if low {
+                    // The pad going low is a pin reset: `PINRSTF` latches
+                    // (RM0490, `RCC_CSR2`: set on a reset from the NRST
+                    // pin) and the chip resets —
+                    // core and peripherals, the system reset of §6.1.2 —
+                    // and nothing outside it does.
+                    let pin = self
+                        .regs
+                        .variant
+                        .causes()
+                        .iter()
+                        .find(|c| c.pin == "pinrst")
+                        .map_or(0, |c| 1 << c.bit);
+                    {
+                        let mut state = self.regs.state.lock();
+                        let csr = self.regs.layout.csr;
+                        *state.word_mut(csr) |= pin;
+                    }
+                    let chip = self.regs.chip_reset.lock().clone();
+                    if let Some((machine, scope)) = chip {
+                        machine.request_scope(&scope);
+                    }
+                }
+                // `hold` follows the pad either way: the core runs nothing
+                // while it is low, and comes out of reset when it rises.
+                self.regs.refresh_outputs();
             }
             InputKind::Cause(bit) => {
                 if !high || was {
@@ -4028,6 +4108,9 @@ impl Rcc {
             control: Mutex::with_rank(LockRank::LEAF, None),
             system_reset: AtomicU32::new(0),
             machine: Mutex::with_rank(LockRank::LEAF, None),
+            nrst_low: AtomicU32::new(0),
+            nrst_wired: AtomicU32::new(0),
+            chip_reset: Mutex::with_rank(LockRank::LEAF, None),
         });
         regs.recompute();
         let region = Arc::new(Region::io(
@@ -4124,6 +4207,10 @@ impl Device for Rcc {
         if self.regs.system_reset.load(Ordering::Relaxed) != 0 {
             *self.regs.machine.lock() = Some(ctx.machine_reset()?);
         }
+        // NRST resets this chip, whatever `system-reset` says: the chip is
+        // everything under this controller's own instance prefix.
+        let scope = crate::core::device::MachineReset::scope_of(ctx.path());
+        *self.regs.chip_reset.lock() = Some((ctx.machine_reset()?, String::from(scope)));
         Ok(())
     }
 
@@ -4163,7 +4250,15 @@ impl Device for Rcc {
         // The controller's own position in its domain: the scheduler restores
         // the domain, and without this the two would disagree and every
         // pending ready bit would come true at the wrong instant.
-        w.write_u64(state.tick)
+        w.write_u64(state.tick)?;
+        // Whether NRST was already low: the edge that resets the chip is the
+        // pad *going* low, and a restored machine whose pad is held must not
+        // see one. Only where a board wired the pad, which the wiring fixes,
+        // so a chunk without it reads back the same.
+        if self.regs.nrst_wired.load(Ordering::Relaxed) != 0 {
+            w.write_u32(self.regs.nrst_low.load(Ordering::Relaxed))?;
+        }
+        Ok(())
         // The wire handles, the `dbp` level and the published rate table are
         // the machine's wiring and derived state, not the chip's (invariant 3).
     }
@@ -4180,6 +4275,10 @@ impl Device for Rcc {
         state.switch_to = r.read_u32()?;
         state.presc_at = r.read_u64()?;
         state.tick = r.read_u64()?;
+        if self.regs.nrst_wired.load(Ordering::Relaxed) != 0 {
+            let low = r.read_u32()? != 0;
+            self.regs.nrst_low.store(u32::from(low), Ordering::Relaxed);
+        }
         {
             let mut held = self.regs.state.lock();
             *held = state;
@@ -4204,10 +4303,12 @@ impl Device for Rcc {
             RTCEN_PIN => KEY_RTCEN,
             BDRST_PIN => KEY_BDRST,
             IRQ_PIN => KEY_IRQ,
+            HOLD_PIN => KEY_HOLD,
             other => parse_bank_pin(self.regs.layout, other).ok_or_else(|| Error::Config {
                 at: port.to_string(),
                 message: format!(
-                    "an `{}` RCC drives `{RTCEN_PIN}`, `{BDRST_PIN}`, `{IRQ_PIN}` and bits \
+                    "an `{}` RCC drives `{RTCEN_PIN}`, `{BDRST_PIN}`, `{IRQ_PIN}`, \
+                     `{HOLD_PIN}` and bits \
                      0…{} of each of {}",
                     self.regs.variant.as_str(),
                     BANK_WIDTH - 1,
@@ -4230,6 +4331,9 @@ impl Device for Rcc {
             InputKind::Dbp
         } else if port == SMPSEN_PIN && self.regs.variant == Variant::WB {
             InputKind::Smpsen
+        } else if port == NRST_PIN {
+            self.regs.nrst_wired.store(1, Ordering::Relaxed);
+            InputKind::Nrst
         } else {
             InputKind::Cause(
                 self.regs
@@ -4241,7 +4345,7 @@ impl Device for Rcc {
             )
         };
         let line = match kind {
-            InputKind::Dbp | InputKind::Smpsen => 0,
+            InputKind::Dbp | InputKind::Smpsen | InputKind::Nrst => 0,
             InputKind::Cause(bit) => bit,
         };
         let pin = Arc::new(InputPin {
@@ -4502,6 +4606,8 @@ pub fn schema() -> ClassSchema {
         .port(RTCEN_PIN, PortDir::Out)
         .port(BDRST_PIN, PortDir::Out)
         .port(IRQ_PIN, PortDir::Out)
+        .port(HOLD_PIN, PortDir::Out)
+        .port(NRST_PIN, PortDir::In)
         .port(DBP_PIN, PortDir::In)
         // A WB's `pwr.smpsen -> rcc.smpsen`; another variant refuses it.
         .port(SMPSEN_PIN, PortDir::In);

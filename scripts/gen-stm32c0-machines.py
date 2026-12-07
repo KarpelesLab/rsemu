@@ -299,6 +299,11 @@ def body():
   wire eflash.reset    -> sysreset.in3
   wire sysboot.core-reset -> sysreset.in4    # Go: the application's vectors
   wire sysreset.out    -> cpu.reset
+  # NRST, the reset pad (RM0490 §6.1.2): `rcc.nrst`, active low. Pulled
+  # up when nothing drives it. Its falling edge sets PINRSTF and resets the
+  # chip, core and peripherals, and nothing outside it; while it stays low
+  # the core is held, and it boots from reset when the pad rises.
+  wire rcc.hold        -> cpu.hold
   wire dbgmcu.iwdg     -> iwdg.freeze
   wire dbgmcu.wwdg     -> wwdg.freeze
 
@@ -349,6 +354,10 @@ HEADER = """# {name} — an STMicroelectronics STM32C011F6 (TSSOP20).
 #   A board that carries this chip beside another one sets it false, or one
 #   chip's watchdog would reset the other: the cause then resets this core,
 #   and its peripherals keep their state.
+# * **NRST.** `rcc.nrst` is the reset pad, active low: a board that drives
+#   it writes `wire main.gpioe.p6 -> copro.rcc.nrst {{ pull = "up" }}`. Low
+#   resets this chip alone — core and peripherals, PINRSTF set — and holds
+#   it until the pad rises. Undriven it is pulled up and does nothing.
 """
 
 

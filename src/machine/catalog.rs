@@ -72,9 +72,12 @@ pub struct CatalogEntry {
 /// front for a description written beside the tree. It is what lets a board
 /// `extends` another one compiled into the same binary — wasm and the C ABI
 /// included, which have no filesystem — and it is the loader
-/// [`build`](crate::machine::build) uses. Nothing else is reachable through
-/// it: a path that names no shipped machine is an error saying which ones
-/// there are.
+/// [`build`](crate::machine::build) uses. The chip [`templates`] are reachable
+/// the same way: `include "stm32c011-chip.machine"` finds the STM32C011 as a
+/// `template`, behind `machine-stm32c011`, for a board in any crate that
+/// carries the chip beside another one. Nothing else is reachable through
+/// it: a path that names no shipped description is an error saying which
+/// ones there are.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ShippedIncludes;
 
@@ -99,12 +102,16 @@ impl crate::machine::IncludeLoader for ShippedIncludes {
             }),
             None => {
                 let mut names = String::new();
-                for (i, m) in machines().into_iter().enumerate() {
+                let shipped = machines()
+                    .into_iter()
+                    .map(|m| m.name)
+                    .chain(templates().into_iter().map(|(name, _)| name));
+                for (i, name) in shipped.enumerate() {
                     if i != 0 {
                         names.push_str(", ");
                     }
                     names.push('`');
-                    names.push_str(m.name);
+                    names.push_str(name);
                     names.push_str(".machine`");
                 }
                 if names.is_empty() {
@@ -1475,7 +1482,32 @@ pub fn templates() -> Vec<(&'static str, &'static str)> {
         "stm32f042-chip",
         include_str!("../../machines/stm32f042-chip.machine"),
     ));
+    #[cfg(feature = "machine-stm32c011")]
+    out.push((
+        "stm32c011-chip",
+        include_str!("../../machines/stm32c011-chip.machine"),
+    ));
     out
+}
+
+/// The text of one chip template this build ships, by name.
+///
+/// `name` is the template's own name (`"stm32c011"`, what `instance copro =
+/// stm32c011()` calls), its file's stem (`"stm32c011-chip"`) or the file name
+/// an `include` writes (`"stm32c011-chip.machine"`). `None` for a template
+/// this build does not have — its machine feature is off — or never had.
+///
+/// The text is what [`ShippedIncludes`] serves for `include
+/// "stm32c011-chip.machine"`, so a board in another crate can either build
+/// through that loader or hand this text to a loader of its own.
+#[must_use]
+pub fn template(name: &str) -> Option<&'static str> {
+    let file = name.strip_prefix("machines/").unwrap_or(name);
+    let stem = file.strip_suffix(".machine").unwrap_or(file);
+    templates()
+        .into_iter()
+        .find(|(t, _)| *t == stem || t.strip_suffix("-chip") == Some(stem))
+        .map(|(_, text)| text)
 }
 
 /// Every machine this build can realize, in catalog order.
