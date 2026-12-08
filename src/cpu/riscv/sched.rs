@@ -7,9 +7,11 @@
 //!
 //! [`Hart::stretches`]: an interpreted hart that asked for idle skipping
 //! (`idle-skip = true`), for coupling (`interleave = N`), or that is a
-//! Hazard3. Every other hart is scheduled by `Hart::run_budget`'s original
-//! loop — one step a lock, or one chain of blocks under a translating engine
-//! — which is what keeps the boards that compare an interpreter against a
+//! Hazard3. Every other hart is scheduled by `Hart::run_budget`'s own loop —
+//! one chain of blocks a lock under a translating engine, and under the
+//! interpreter one lock and one borrow a budget (`Hart::run_interpreted`)
+//! that publishes and samples exactly where the old step-a-lock loop did —
+//! which is what keeps the boards that compare an interpreter against a
 //! translator instruction for instruction (`riscv-virt`) on the path they
 //! were measured on. That loop asks the scheduler one question a stretch
 //! asks, and only that one: whether an access moved the end of the budget in

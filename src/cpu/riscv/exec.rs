@@ -347,6 +347,20 @@ pub(super) struct Exec<'a> {
     /// from: the privilege mode with `mstatus.MPRV` and `MPP`, as one word,
     /// or `u64::MAX` before the first.
     presented: u64,
+    /// Whether [`Exec::rearm`] makes the next step's first fetch publish the
+    /// hart's position (`Exec::fetch_owed`): set by
+    /// [`Exec::publishing_first_fetch`] for the one borrow `Hart::run_budget`
+    /// steps a whole budget through.
+    publish_first_fetch: bool,
+    /// This step's first fetch has yet to publish the hart's position.
+    ///
+    /// A borrow built for one step starts with no kept fetch page, so its
+    /// first fetch always went the paged way and published
+    /// ([`Exec::read_fetched_paged`]). A borrow kept across a budget keeps the
+    /// page, and this is what still publishes at that same access, so that
+    /// keeping the borrow changes how much host work a step is and nothing a
+    /// device can see.
+    fetch_owed: bool,
 }
 
 /// Physical memory as the page-table walker sees it.
@@ -454,6 +468,8 @@ impl<'a> Exec<'a> {
             fetch_window: (0, 0),
             fetch_key: (0, 0, Priv::Machine),
             presented: u64::MAX,
+            publish_first_fetch: false,
+            fetch_owed: false,
         }
     }
 
@@ -467,6 +483,31 @@ impl<'a> Exec<'a> {
         self.wrote_n = 0;
         self.wrote_instret = false;
         self.unblock = false;
+        self.fetch_owed = self.publish_first_fetch;
+    }
+
+    /// [`Exec::rearm`] for a borrow kept across a scheduler budget whose
+    /// caller counts the budget itself: `used` is what that count says has
+    /// been charged so far, and the stretch's own count ([`Exec::settle`]'s
+    /// `spent`) is re-anchored to it. A step that takes an interrupt charges
+    /// no cycle and still reports one, so the two would otherwise drift by
+    /// one at every trap entry — which a borrow built afresh per step never
+    /// saw, since it anchored the count at every step.
+    #[inline]
+    pub(super) fn rearm_at(&mut self, used: u64) {
+        self.rearm();
+        self.spent = used.wrapping_sub(self.st.cycles);
+    }
+
+    /// Make every step of this borrow publish the hart's position at its first
+    /// fetch, as a borrow built afresh for each step does (`Exec::fetch_owed`).
+    /// For `Hart::run_budget`'s interpreter loop, which keeps one borrow for a
+    /// whole budget but has to look, to every device, exactly like the
+    /// step-at-a-time loop it replaced.
+    pub(super) fn publishing_first_fetch(mut self) -> Exec<'a> {
+        self.publish_first_fetch = true;
+        self.fetch_owed = true;
+        self
     }
 
     /// Give this borrow a scheduled stretch: `offset` turns the cycle count
@@ -1806,7 +1847,13 @@ impl<'a> Exec<'a> {
             None
         };
         match kept {
-            Some(value) => Ok(value),
+            Some(value) => {
+                if self.fetch_owed {
+                    self.fetch_owed = false;
+                    self.publish_position();
+                }
+                Ok(value)
+            }
             None => self.read_fetched_paged(phys, width),
         }
     }
@@ -1831,6 +1878,7 @@ impl<'a> Exec<'a> {
         phys: u64,
         width: Width,
     ) -> crate::core::space::MemResult<u64> {
+        self.fetch_owed = false;
         self.publish_position();
         let attrs = self.attrs.with_purpose(AccessPurpose::FETCH);
         self.fetch_span = self.tlb.span_phys(self.space, phys, attrs);

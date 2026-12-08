@@ -494,9 +494,11 @@ impl Engine {
 ///
 /// A [`TickCursor`] to publish this hart's position into, and the platform
 /// timer it answers `time` from ([`LiveCounter`]) — one struct rather than two
-/// fields because [`Exec`] is built **per guest instruction** under the
-/// interpreter, and every reference it carries is a word copied on every one
-/// of them. Measured on `benches/frame_time --only riscv-virt` under
+/// fields because [`Exec`] was built **per guest instruction** under the
+/// interpreter — it still is for [`Hart::step`] and for a translating
+/// engine's single steps, though a scheduled budget now builds one
+/// (`Hart::run_interpreted`) — and every reference it carries is a word
+/// copied on every one of them. Measured on `benches/frame_time --only riscv-virt` under
 /// callgrind — same workload, same state hash, so the guest work is identical
 /// to the instruction — a second reference beside the cursor cost 3.56 G host
 /// instructions, **+0.72%** of the whole program, all of it in
@@ -1463,25 +1465,29 @@ impl Hart {
         let exit = self.exit.lock().clone();
         let mut allowance = ticks - owed;
         let mut used = 0u64;
-        while used < allowance {
-            let (n, _, room) = self.advance(allowance - used);
-            if n == 0 {
-                break;
-            }
-            // A write that started a timer, a comparator moved into this
-            // round: the device's new event is where this budget now ends,
-            // and from here on it is an end like any other — the first
-            // instruction boundary at or past it stops the loop, under every
-            // engine, and the overrun is carried as debt.
-            allowance = allowance.min(used.saturating_add(room));
-            used += n;
-            // `ROADMAP.md` §4.7's block-boundary check. Nothing raises the flag
-            // during an ordinary run, so this is bit-identical to the loop
-            // without it until somebody stops the world, and returning early is
-            // already a legal report — the `n == 0` arm above takes the same
-            // exit and the debt bookkeeping below already handles it.
-            if exit.as_ref().is_some_and(ExitFlag::raised) {
-                break;
+        if self.interprets() {
+            (used, allowance) = self.run_interpreted(allowance, exit.as_ref());
+        } else {
+            while used < allowance {
+                let (n, _, room) = self.advance(allowance - used);
+                if n == 0 {
+                    break;
+                }
+                // A write that started a timer, a comparator moved into this
+                // round: the device's new event is where this budget now ends,
+                // and from here on it is an end like any other — the first
+                // instruction boundary at or past it stops the loop, under every
+                // engine, and the overrun is carried as debt.
+                allowance = allowance.min(used.saturating_add(room));
+                used += n;
+                // `ROADMAP.md` §4.7's block-boundary check. Nothing raises the flag
+                // during an ordinary run, so this is bit-identical to the loop
+                // without it until somebody stops the world, and returning early is
+                // already a legal report — the `n == 0` arm above takes the same
+                // exit and the debt bookkeeping below already handles it.
+                if exit.as_ref().is_some_and(ExitFlag::raised) {
+                    break;
+                }
             }
         }
         let mut session = self.session.lock();
@@ -1513,6 +1519,145 @@ impl Hart {
             session.state.debt = 0;
             owed + used
         }
+    }
+
+    /// Whether this hart runs on the interpreter (`Engine::Interp`).
+    #[inline]
+    fn interprets(&self) -> bool {
+        matches!(self.engine, Engine::Interp)
+    }
+
+    /// [`run_budget`](Hart::run_budget)'s loop under the interpreter: step
+    /// until `allowance` cycles have been charged, and return the cycles
+    /// charged and the allowance as an access may have lowered it.
+    ///
+    /// # One lock and one borrow per budget, not per instruction
+    ///
+    /// This used to be [`advance`](Hart::advance) in a loop, which is
+    /// [`step_within`](Hart::step_within): the session lock, the reset
+    /// latch's swap, a fresh [`Exec`] — and with it a fresh fetch page, so
+    /// every instruction's first fetch went back to the read cache for a
+    /// span and dropped it again — all paid per guest instruction. Profiled
+    /// with `perf` on the frame-time bench's `riscv-virt` loop, the lock,
+    /// the swap, the span's reference count going up and down, and the span
+    /// lookup were over four fifths of the host's time; the row ran at
+    /// 432 ms a frame against 146 ms with this. Here they are paid once per
+    /// budget, as a stretch pays them (`sched`), and the per-instruction
+    /// checks that remain are loads.
+    ///
+    /// # And nothing a device can see moves
+    ///
+    /// This is *not* a stretch, whose published position is anchored to the
+    /// scheduler and whose fetches publish only from a new page: a hart on
+    /// this path publishes its own cycle count (offset zero), and the first
+    /// fetch of every step still publishes it, as the per-step borrow's
+    /// always did (`Exec::publishing_first_fetch`). Everything else a step
+    /// read at its start is read at the same point here: the reset latch,
+    /// the unblock latch, the platform-timer cache, and the safe point's
+    /// exit flag after it. The stretch's count of cycles is re-anchored at
+    /// every step (`Exec::rearm_at`), so where an access moves the end of
+    /// the budget in is computed exactly as it was. The frame-hash golden,
+    /// `riscv_virt_engines`' cross-engine hashes and the differential tests
+    /// are what hold this to that.
+    fn run_interpreted(&self, mut allowance: u64, exit: Option<&ExitFlag>) -> (u64, u64) {
+        /// Why the inner loop let go of its borrow.
+        enum Paused {
+            /// The budget is spent, the world is stopping, or there is no
+            /// address space: the call is over.
+            Stop,
+            /// The reset input latched a request.
+            Reset,
+            /// The step posted an unblock signal, pulsed with the lock
+            /// released.
+            Pulse,
+        }
+        let cfg = self.effective_config();
+        let exits = self.exit_mask();
+        let mut used = 0u64;
+        let mut session = self.session.lock();
+        while used < allowance {
+            let paused = {
+                let Session {
+                    state,
+                    tlb,
+                    space,
+                    monitor,
+                    time_src,
+                    timing,
+                    spin,
+                    decode,
+                    stops,
+                    ..
+                } = &mut *session;
+                let Some(space) = space.as_deref() else {
+                    break;
+                };
+                let mut exec = Exec::new(
+                    state,
+                    tlb,
+                    space,
+                    &cfg,
+                    &self.lines,
+                    exits,
+                    monitor.as_ref(),
+                )
+                .with_timing(timing)
+                .with_spin(spin)
+                .with_decode(decode)
+                .with_stretch(0, stops.as_ref(), allowance, used)
+                .publishing_first_fetch();
+                let paused = loop {
+                    // A load, not the latch's swap: a reset is taken where
+                    // the borrow is let go of.
+                    if self.lines.reset_requested() {
+                        break Paused::Reset;
+                    }
+                    if let Some(timer) = time_src {
+                        // Relaxed: as `step_within`'s.
+                        exec.st.csrs.mtime = timer.load(Ordering::Relaxed);
+                    }
+                    if cfg.ext.xh3power && self.lines.take_unblock() {
+                        exec.st.unblocked = true;
+                    }
+                    exec.rearm_at(used);
+                    let n = exec.step();
+                    // Discarded, as `run_budget` always discarded it: a
+                    // scheduled hart has no one to report an exit to.
+                    let _ = exec.take_exit();
+                    used += n;
+                    allowance = exec.room();
+                    if exec.unblock {
+                        break Paused::Pulse;
+                    }
+                    if exit.is_some_and(ExitFlag::raised) || used >= allowance {
+                        break Paused::Stop;
+                    }
+                };
+                // The borrow's allowance stands whether or not the last step
+                // lowered it; one that stopped for a reset or a pulse carries
+                // on under a new borrow from where this one left it.
+                allowance = exec.room();
+                paused
+            };
+            match paused {
+                Paused::Stop => break,
+                Paused::Reset => {
+                    if self.lines.take_reset_request() {
+                        session.state = State::new(&cfg);
+                        session.tlb.flush();
+                    }
+                }
+                Paused::Pulse => {
+                    drop(session);
+                    self.outs.pulse_unblock();
+                    if exit.is_some_and(ExitFlag::raised) {
+                        return (used, allowance);
+                    }
+                    session = self.session.lock();
+                }
+            }
+        }
+        (used, allowance)
     }
 
     /// Keep the cursor the machine layer hands every runnable device: **both**
