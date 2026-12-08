@@ -1713,9 +1713,15 @@ impl<'a> Exec<'a> {
         // Without C, an instruction address with bit 1 set is misaligned; the
         // check belongs on the *jump*, so by the time a fetch happens the
         // address is already known good.
-        let (low, word) = match self.fetch_word(pc) {
-            Some(word) => (word as u16, Some(word)),
-            None => (self.fetch_half(pc)? as u16, None),
+        let (low, word) = match self.fetch_kept(pc) {
+            Some(word) if isa::is_32bit(word as u16) => {
+                return Ok((word, u64::from(word), 4, None));
+            }
+            Some(half) => (half as u16, None),
+            None => match self.fetch_word(pc) {
+                Some(word) => (word as u16, Some(word)),
+                None => (self.fetch_half(pc)? as u16, None),
+            },
         };
         if let Some(word) = word
             && isa::is_32bit(low)
@@ -1775,6 +1781,67 @@ impl<'a> Exec<'a> {
         let read = self.read_fetched(phys, Width::U32);
         self.settle();
         read.ok().map(|word| word as u32)
+    }
+
+    /// The instruction at `pc` fetched as the halfword fetches
+    /// [`Exec::fetch_half`] would make — two for a thirty-two-bit one, whose
+    /// word this returns, and one for a sixteen-bit one, whose halfword it
+    /// returns alone — where every one of them is certain to be served from
+    /// the kept fetch page: `None`, with nothing charged or read, wherever
+    /// that is not certain, and the caller fetches the slow way.
+    ///
+    /// Certain means: not a Hazard3 (whose fetch is one access, `fetch_word`),
+    /// no idle-loop iteration being recorded (which asks of each fetch
+    /// whether it is steady), four bytes at `pc` inside the fetch window
+    /// (`Exec::translate_fetch`, which is then the address itself and nothing
+    /// asked) and inside one page, and that page the kept one under the
+    /// space's current generation (`Exec::read_fetched`). Then the two
+    /// fetches are exactly this: a cycle charged, the position published if
+    /// the step still owes it, the end of the budget asked about — once a
+    /// halfword — and the halfwords read out of the store, which a read
+    /// through the span cannot refuse. The halves are read before anything is charged
+    /// only so that `None` can still mean nothing happened; between the two
+    /// reads and the charges nothing runs that could store to them.
+    ///
+    /// The shape every instruction of a loop in RAM has, and what was left
+    /// of a fetch after the borrow stopped being rebuilt per instruction:
+    /// two calls through `fetch_half` and `read_at`, two window tests and two
+    /// page tests for one word.
+    #[inline]
+    fn fetch_kept(&mut self, pc: u64) -> Option<u32> {
+        if self.h3 || self.idle.as_deref().is_some_and(|t| t.recording()) {
+            return None;
+        }
+        let at = pc & PAGE_MASK;
+        let csrs = &self.st.csrs;
+        let (lo, hi) = self.fetch_window;
+        if at > PAGE_MASK - 3
+            || pc < lo
+            || pc.saturating_add(3) >= hi
+            || pc & !PAGE_MASK != self.fetch_page
+            || self.fetch_key != (csrs.pmp_gen, csrs.satp, csrs.priv_mode)
+        {
+            return None;
+        }
+        let span = self.fetch_span.as_ref()?;
+        if span.generation() != self.space.generation() {
+            return None;
+        }
+        let low = span.read_value(at, Width::U16)?;
+        let (high, halves) = if isa::is_32bit(low as u16) {
+            (span.read_value(at + 2, Width::U16)?, 2)
+        } else {
+            (0, 1)
+        };
+        for _ in 0..halves {
+            self.charge();
+            if self.fetch_owed {
+                self.fetch_owed = false;
+                self.publish_position();
+            }
+            self.settle();
+        }
+        Some((low as u32) | ((high as u32) << 16))
     }
 
     /// One instruction halfword at `pc`: [`Exec::read_once`] for a fetch,
