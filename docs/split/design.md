@@ -1,7 +1,7 @@
 # Splitting `rsemu` into per-family crates: design
 
-Status: Phase A under way — A1–A13 have landed; §10 to §15 record what
-executing them changed in this design.
+Status: Phase A done; Phase B's repositories exist (§16). §10 to §16 record
+what executing them changed in this design.
 Inputs: `deps.txt` (the original scan), plus three scans made for this design,
 all in the same scratchpad: `deps2.py` / `deps2.txt` classify every
 `crate::X::Y` reference as **code / test / doc**; `where.txt` lists the files
@@ -1435,3 +1435,136 @@ references over 0 crate pairs** (from 0 code and 88 test after A8, §14.5),
 and `--visibility` finds no reference to an item narrower than `pub`. The
 `#[test]` count is 14108 before and after (A8 added four). A14 can flip the
 check to `--strict`, and run `--visibility --strict` beside it.
+
+---
+
+## 16. Phase B as executed (2026-12-08)
+
+### 16.1 What exists
+
+* **44 crate repositories** under github.com/rsemu, one per row of §1.2 (as
+  corrected by §10–§15), each a standalone crate at **0.1.0** with no
+  workspace: `rsemu-float`, `-core`, `-ir`, `-jit`, `-bus`, `-host`, the
+  twelve `-cpu-*`, `-usermode`, `-accel`, `-fw-pcbios`, `-dev-platform`,
+  `-dev-storage`, `-dev-display`, `-dev-periph`, `-dev-usb`, `-dev-secure`,
+  `-dev-{stm32,rp2,esp32,k210,samd51,nrf52,bcm2835,rcar,pc,amiga,mac,gb,sms,snes,nes,apple}`
+  and `-ffi`. Every one builds and passes fmt, clippy `-D warnings` (all
+  features and no default features), the `no_std` build, and `cargo test`
+  with all features and with the defaults, locally against its siblings.
+* **`rsemu/.github`**: the reusable `crate-ci.yml` (fmt, clippy, tests, MSRV,
+  `no_std`, the three wasm targets, clippy on macOS/Windows/aarch64 runners,
+  the dependency policy, rustdoc), `release-plz.yml`, the `patch` action and
+  `scripts/deps-policy.py`. Each crate's `ci.yml`/`release-plz.yml` is a few
+  lines calling them.
+* **`rsemu/rsemu-dev`**: `crates.toml` (release order), `clone-all.sh`,
+  `gen-patch.py`, and `split/` — the extraction (`extract.py`), the
+  hand-made follow-up commits per crate (`split/fixes/`, reapplied by
+  `redo.sh` after re-extracting from a newer monolith), the local gate
+  (`check.sh`) and the two `non_exhaustive` autofixers.
+* Extracted from rsemu master **6b8a77ac**; `dev-stm32` was re-extracted
+  after #216 landed, the others at a9aecf20, which differs from 6b8a77ac
+  only under `dev/stm32` and `machines/stm32h7*`.
+
+### 16.2 Before publication: the patch mechanism
+
+Until a crate's rsemu dependencies are on crates.io, CI's `patch` action
+runs `gen-patch.py --git --unpublished --manifest Cargo.toml`, which writes a
+`.cargo/config.toml` `[patch.crates-io]` pointing exactly the unpublished
+crates the manifest reaches at their git repositories (master). Once all are
+published the table is empty and the step is a no-op; it can then be dropped
+from the workflows. Locally, `gen-patch.py --path DIR` writes the same table
+over side-by-side checkouts, one level above them.
+
+### 16.3 Release
+
+`release_always = false` in every `release-plz.toml`: pushes open release
+PRs, only merging one publishes. Release-plz would otherwise put every rsemu
+commit that touched a crate's files into its first changelog entry
+(breaking labels from 0.0.x included), so the changelog body writes a fixed
+"split out of rsemu" entry for 0.1.0 and release-plz's usual one after.
+
+**Merge order** (`rsemu-dev/crates.toml`): §1.2's, except that crates.io
+wants dev-dependencies published too, so `rsemu-host` (its monitor and trace
+tests boot Apple 1 and PC/AT boards), `rsemu-dev-nes` (its display tests
+write PNGs with `rsemu-host`) and `rsemu-ffi` (its tests compose the Apple,
+NES and PC families) go last, in that order.
+
+### 16.4 Deviations from the design
+
+* **Crate roots.** As §1.1, plus: a dependency that is a family of several
+  modules (`dev-storage`, `-platform`, `-display`, `-periph`, `-secure`,
+  `-apple`, `-rcar`, `-amiga`) is glob-imported into the `dev` shim; a root
+  name the crate's own root file defines (`jit::host`, `accel::cpu`) is not
+  shadowed, and `crate::cpu::x86` in `rsemu-accel` names `rsemu_cpu_x86`
+  directly. Mechanical rewrites in every file: `crate::{Error,Result}` →
+  `crate::core::…`; a bare `core::` → `::core::` (the root's `core` alias
+  reaches every `use super::*`); `super::` chains that climb out of the
+  crate → `crate::<old path>::`; `pub(in …)`/an escaping `pub(super)` →
+  `pub(crate)`; `rsemu::…` paths in doctests → the crate that has the item.
+* **Whole-crate gates.** A crate whose module was gated in the monolith
+  carries the gate as `#![cfg(…)]`; with a single-feature gate the feature is
+  in `default` (`default = ["std", "cpu-riscv"]`). `rsemu-float` has none
+  (its source must not say the word, a test reads it back).
+* **Features** (§3). Same names. A name owned by another crate is a mirror
+  when the crate depends on its owner, and a plain flag otherwise (for
+  example `dev-riscv` in `rsemu-dev-storage`, which its owner
+  `rsemu-dev-platform` turns on there with a weak `rsemu-dev-storage?/…`).
+  Every feature also forwards to each dependency declaring the same name,
+  and turns on the owners of every feature its monolith closure reaches.
+  Optional sibling dependencies are enabled through a feature named after
+  them (`rsemu-dev-storage = ["dep:rsemu-dev-storage"]`).
+* **`#[non_exhaustive]` across crates** (§4 did not anticipate it): it binds
+  nothing inside one crate, and does once split. ~400 struct literals and
+  struct-update expressions over `AccessConstraints`/`MemAttrs` became
+  `with_*` builder chains (`rsemu-core` gained `with_min`, `with_max`,
+  `with_allow_bulk`, `with_drives_data_bus` and `EntropyReading`'s
+  builders; `rsemu-ir` gained `Stretch::new`), and matches over another
+  crate's enum gained a wildcard arm that panics (every variant that exists
+  is still matched above it). The C ABI's status mapping documents that a
+  new `rsemu-core` error now reaches `RSEMU_PANIC` instead of breaking its
+  build.
+* **Moved or adapted tests**: the scan-code agreement test (core's set-2
+  table against the PC KBC's translation) moved to `rsemu-dev-pc`;
+  `rsemu-ffi`'s tests define the two provider hooks themselves over the
+  Apple, NES and PC families; `rsemu-host`'s gdb test names
+  `core::debug::Arch`; `camera::Scene::set` is `#[doc(hidden)] pub` (the
+  BCM2835's VCHIQ calls it).
+* **Graph.** `dev-usb → dev-storage` (`dev-usb-msd` implies `dev-ata-disk`)
+  was missing from §1.2/§12.3.
+* **Not moved yet**: `tests/` (integration tests), `benches/` and `fuzz/`
+  stay in this repository, where they keep running against the monolith
+  until it depends on the crates (§16.5). The per-crate unit tests and
+  doctests moved with their files. Docs and scripts went per §1.3.
+* **History** follows each file across the renames `git log -M` sees; a
+  file Phase A rebuilt rather than renamed starts at that commit.
+  `filter-repo` dropped `src/dev/sms/sdsc.rs` and
+  `docs/platforms/master-system.md` from the filtered history for reasons not
+  established; the extraction copies any such file from the monolith, so the
+  trees are exact and only those two files' history is missing.
+* **rustdoc** is built in CI without `-D warnings` (`docs-strict` input,
+  off): §4's upward intra-doc links are not rewritten yet.
+* `rsemu-dev-nes`'s LICENSE carries Michael Fogleman's notice (no source
+  file did).
+* CLAUDE.md's "baseline shows only `rsemu`" needs the §3.3 amendment; the
+  split crates' CI checks the amended rule.
+
+### 16.5 Follow-up for this repository (not done)
+
+Once the leaf crates are published (in `crates.toml` order):
+
+1. Per crate, leaf first (§5 step 5): delete its files here, add
+   `rsemu-<x> = { version = "0.1", optional = true, default-features = false }`,
+   forward each of its features (`dev-stm32-i2c = ["rsemu-dev-stm32/dev-stm32-i2c"]`,
+   the gate features also turning on `dep:`), and re-export it at the old
+   path (`pub mod dev { pub use rsemu_dev_stm32 as stm32; … }`) so the
+   remaining in-tree code, `src/bin`, `src/wasm.rs` and `tests/` still
+   resolve. `rsemu-core` goes first: every family's types are rsemu-core's,
+   so the CLI cannot use a family crate while it still has its own core.
+   Then the rest in `crates.toml` order.
+2. `catalog::compose()` calls each family crate's `register`; `ffi/compose.rs`
+   stays the C library's provider over it.
+3. Move `tests/`, `benches/` and `fuzz/` to the crates that own the boards
+   (§1.3), checking test counts per crate; keep the cross-family ones here.
+4. Drop the `patch` step from `rsemu/.github` once nothing is unpublished,
+   and switch each crate to crates.io trusted publishing.
+5. B45 (§8.4): hide or drop the compatibility re-exports.
