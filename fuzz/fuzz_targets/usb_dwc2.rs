@@ -116,6 +116,7 @@ fn build() -> Fixture {
             max_speed: Speed::Full,
             cid: 0x1000,
             ulpi: false,
+            ..Params::default()
         },
         GADGET_PORT,
     );

@@ -234,6 +234,7 @@
 pub mod device;
 pub mod dma;
 pub mod gate;
+mod ulpi;
 
 #[cfg(test)]
 mod tests;
@@ -256,7 +257,7 @@ use crate::core::props::{Props, ValueKind};
 use crate::core::sched::{AccessKind, LazyHandle};
 use crate::core::space::{AccessConstraints, MemAttrs, MemOps, MemResult, Region, RegionRef};
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
-use crate::core::sync::{AtomicU32, AtomicU64, LockRank, Mutex, Ordering};
+use crate::core::sync::{AtomicBool, AtomicU32, AtomicU64, LockRank, Mutex, Ordering};
 use crate::core::value::Width;
 use crate::core::wire::{Level, WireId, WireSource};
 use crate::machine::realize::{BindCtx, Instance};
@@ -282,8 +283,11 @@ const CLASS_NAME: &str = "usb.dwc2";
 /// upgrades to one with none, which loads as zero. Version 7 appended the
 /// device half's delayed effects — a NAK taking effect, an endpoint disable
 /// completing — as their due ticks, or an empty sequence when none is on its
-/// way, which is what a version 6 chunk upgrades to.
-pub const STATE_VERSION: u32 = 7;
+/// way, which is what a version 6 chunk upgrades to. Version 8 appended
+/// `GPVNDCTL` and the external ULPI PHY's register file where one is fitted
+/// ([`Params::ulpi`]), an empty sequence elsewhere — which is what a version
+/// 7 chunk upgrades to, and loads as a PHY out of reset.
+pub const STATE_VERSION: u32 = 8;
 
 pub use device::{Dwc2Gadget, MAX_ENDPOINTS};
 
@@ -779,8 +783,25 @@ pub struct Params {
     /// embedded full-speed PHY alone), so only OTG1 may set it. Every
     /// other variant either has a single PHY or does not sense V<sub>BUS</sub>
     /// at all, and ignores it.
+    ///
+    /// The PHY's own register file is modelled too, reached through
+    /// `GPVNDCTL` the way firmware reaches it (ULPI 1.1 §4.1; the `ulpi`
+    /// module's documentation has the detail). Whether V<sub>BUS</sub> is on
+    /// the cable is [`Dwc2::set_vbus`].
     pub ulpi: bool,
+    /// What the ULPI PHY's Vendor ID registers (`0x00`–`0x01`) read. The
+    /// default, `0x0424`, is Microchip's (formerly SMSC's), whose USB3320
+    /// is the PHY ST's H7 discovery boards fit.
+    pub ulpi_vendor: u16,
+    /// What its Product ID registers (`0x02`–`0x03`) read. The default,
+    /// `0x0007`, is the USB3320's.
+    pub ulpi_product: u16,
 }
+
+/// [`Params::ulpi_vendor`]'s default.
+pub const ULPI_VENDOR_DEFAULT: u16 = 0x0424;
+/// [`Params::ulpi_product`]'s default.
+pub const ULPI_PRODUCT_DEFAULT: u16 = 0x0007;
 
 impl Default for Params {
     fn default() -> Params {
@@ -792,6 +813,8 @@ impl Default for Params {
             max_speed: Speed::Full,
             cid: 0,
             ulpi: false,
+            ulpi_vendor: ULPI_VENDOR_DEFAULT,
+            ulpi_product: ULPI_PRODUCT_DEFAULT,
         }
     }
 }
@@ -910,9 +933,10 @@ pub enum Variant {
     ///   `GUSBCFG.ULPIEVBUSD`/`ULPIEVBUSI`), not by `GCCFG.VBDEN`'s
     ///   comparators. So with `PHYSEL` clear the device half is powered and
     ///   sees a B-session exactly when the board fits a ULPI PHY
-    ///   ([`Params::ulpi`], the `ulpi` property) — with the cable and its
-    ///   V<sub>BUS</sub> assumed, as for the comparators above — and is
-    ///   detached on a core with nothing on its ULPI port. The
+    ///   ([`Params::ulpi`], the `ulpi` property) and V<sub>BUS</sub> is on
+    ///   its cable ([`Dwc2::set_vbus`], present unless an embedder says
+    ///   otherwise) — and is detached on a core with nothing on its ULPI
+    ///   port. The
     ///   `GOTGCTL.BVALOEN` override still wins: it overrides "Bvalid received
     ///   from the PHY", whichever PHY that is. The ULPI PHY's speed is
     ///   capped by `speed` like the embedded one's, so on a full-speed
@@ -928,6 +952,10 @@ pub enum Variant {
     ///   [`device`] describes. That needs a `space =`. The host channels'
     ///   DMA is not modelled on this variant: a host-mode driver that sets
     ///   `DMAEN` still moves its packets through the FIFO windows here.
+    /// * **`GPVNDCTL`** (`0x34`) reaches the fitted ULPI PHY's own
+    ///   registers, ULPI 1.1 §4.1's set, when [`Params::ulpi`] is set — the
+    ///   `ulpi` module has the layout, the handshake and what is inferred.
+    ///   Without a PHY it reads zero, as on every other variant.
     /// * **`GOTGCTL.CURMOD`** (bit 21) reads one in host mode (§57.14.1).
     /// * **`GLPMCFG`** (`0x54`, §57.14.17) stores its control bits and
     ///   **`GDFIFOCFG`** (`0x5C`, §57.14.18) resets to `0x03B8_0400` and
@@ -1352,6 +1380,10 @@ struct State {
     /// per word of [`Params::fifo_words`]. See [`DIRECT_BASE`] for why this
     /// is not the FIFOs' own storage. Kept across a reset, as RAM is.
     ram: Vec<u32>,
+    /// `GPVNDCTL` and the external ULPI PHY's registers ([`ulpi`]). Present
+    /// on every core and acted on only where [`Params::ulpi`] fits a PHY to
+    /// an [`Variant::H7`].
+    ulpi: ulpi::Phy,
 }
 
 impl State {
@@ -1412,6 +1444,7 @@ impl State {
             rx: RxFifo::default(),
             dev: device::DeviceState::reset(),
             ram: alloc::vec![0; params.fifo_words as usize],
+            ulpi: ulpi::Phy::reset(),
         }
     }
 }
@@ -1560,6 +1593,11 @@ pub struct Dwc2 {
     /// Whether it is currently plugged in. Not serialized — it is derived from
     /// `GUSBCFG` and `DCTL` and is restored from them.
     attached: AtomicU32,
+    /// Whether a host on the far side of the cable is powering
+    /// V<sub>BUS</sub>, as the ULPI PHY senses it ([`Dwc2::set_vbus`]).
+    /// The far side's, not the chip's, so not serialized: whoever plugs the
+    /// cable in restores it, as the far host restores its port's enable.
+    vbus: AtomicBool,
     /// The space buffer DMA masters ([`dma`]), when the board gave one.
     /// Wiring, not state.
     dma: dma::DmaPort,
@@ -1614,6 +1652,7 @@ impl Dwc2 {
             gadget: Arc::new(Dwc2Gadget::new(me.clone())),
             gadget_port,
             attached: AtomicU32::new(0),
+            vbus: AtomicBool::new(true),
             dma: dma::DmaPort::new(),
         })
     }
@@ -1724,15 +1763,78 @@ impl Dwc2 {
                 if state.gotgctl & OTGCTL_BVALOEN != 0 {
                     state.gotgctl & OTGCTL_BVALOVAL != 0
                 } else if self.ulpi_selected(state) {
-                    // The ULPI PHY senses V<sub>BUS</sub>, and the cable is
-                    // assumed — if there is a PHY to sense it.
-                    self.params.ulpi
+                    // The ULPI PHY senses V<sub>BUS</sub> — if there is a PHY
+                    // to sense it.
+                    self.params.ulpi && self.vbus()
                 } else {
                     state.gccfg & CCFG_L4_VBDEN != 0
                         || state.gusbcfg & (USBCFG_SRPCAP | USBCFG_HNPCAP) != 0
                 }
             }
         }
+    }
+
+    /// Whether an external ULPI PHY's register file is reachable through
+    /// `GPVNDCTL`: an [`Variant::H7`] core with [`Params::ulpi`] set.
+    fn ulpi_fitted(&self) -> bool {
+        self.variant == Variant::H7 && self.params.ulpi
+    }
+
+    /// What the ULPI PHY senses and reports beyond its own storage.
+    fn ulpi_sense(&self) -> ulpi::Sense {
+        ulpi::Sense {
+            vendor: self.params.ulpi_vendor,
+            product: self.params.ulpi_product,
+            vbus: self.vbus(),
+            pulled_up: self.is_attached(),
+        }
+    }
+
+    /// Whether a host on the far side of the cable is powering
+    /// V<sub>BUS</sub>. True until [`set_vbus`](Dwc2::set_vbus) says
+    /// otherwise.
+    #[must_use]
+    pub fn vbus(&self) -> bool {
+        self.vbus.load(Ordering::Relaxed)
+    }
+
+    /// Plug a host into the far end of the cable, or unplug it: whether
+    /// V<sub>BUS</sub> is present, as the ULPI PHY on an [`Variant::H7`]
+    /// core with [`Params::ulpi`] senses it.
+    ///
+    /// The PHY's USB Interrupt Status follows (`VbusValid` and `SessValid`
+    /// with a host, `SessEnd` without), and its Interrupt Latch takes the
+    /// edges its enables ask for. With `GUSBCFG.PHYSEL` clear the B-session
+    /// is the PHY's, so the device half also comes off the bus with the host,
+    /// or back on, and `GINTSTS.SRQINT` / `GOTGINT.SEDET` report it as they
+    /// report any session change (RM0351 §47.6.2). On every other core this
+    /// is stored and acts on nothing.
+    ///
+    /// An input from outside the machine, like the far host's port enable
+    /// ([`UsbBus::enabled`]): not part of a snapshot, and the caller's to
+    /// put back after one is loaded.
+    pub fn set_vbus(&self, present: bool) {
+        {
+            let mut state = self.state.lock();
+            let session = self.device_session(&state);
+            let was = self.vbus.swap(present, Ordering::Relaxed);
+            if was == present {
+                return;
+            }
+            if self.ulpi_fitted() {
+                state.ulpi.sense(ulpi::status(was), ulpi::status(present));
+            }
+            if self.variant.senses_sessions() {
+                match (session, self.device_session(&state)) {
+                    (false, true) => state.gintsts |= GINT_SRQINT,
+                    (true, false) => state.gotgint |= OTGINT_SEDET,
+                    _ => {}
+                }
+            }
+            self.publish(&state);
+        }
+        self.settle_gadget();
+        self.refresh_irq();
     }
 
     /// The bus it drives.
@@ -2618,6 +2720,7 @@ impl Dwc2 {
                 };
                 free | (TX_QUEUE_DEPTH << 16)
             }
+            ulpi::GPVNDCTL if self.ulpi_fitted() => state.ulpi.gpvndctl,
             GCCFG => state.gccfg,
             CID => state.cid,
             GLPMCFG if self.variant.has_curmod_and_lpm() => state.glpmcfg,
@@ -2829,6 +2932,11 @@ impl Dwc2 {
                 }
             },
             CID => state.cid = value,
+            ulpi::GPVNDCTL if self.ulpi_fitted() => {
+                // The access is made, and completes, here: see [`ulpi`].
+                let sense = self.ulpi_sense();
+                state.ulpi.write_gpvndctl(value, sense);
+            }
             GLPMCFG if self.variant.has_curmod_and_lpm() => {
                 state.glpmcfg = value & LPMCFG_WRITABLE_H7;
             }
@@ -2965,6 +3073,10 @@ impl Dwc2 {
                 fresh.hcfg = state.hcfg & HCFG_FSLSPCS_MASK;
                 device::keep_across_core_reset(&mut fresh.dev, &state.dev);
             }
+            // The ULPI PHY is a separate chip: a core reset puts `GPVNDCTL`
+            // back and leaves the PHY's registers as they were.
+            fresh.ulpi = state.ulpi.clone();
+            fresh.ulpi.gpvndctl = 0;
             *state = fresh;
             self.publish(&state);
         }
@@ -3098,6 +3210,9 @@ impl Dwc2 {
         device::save_dma(&state.dev, self.variant.has_device_dma(), w)?;
         // Version 7: the device half's delayed effects still on their way.
         device::save_pending(&state.dev, w)?;
+        // Version 8: `GPVNDCTL` and the ULPI PHY's registers where one is
+        // fitted, an empty sequence on every other core.
+        ulpi::save(&state.ulpi, self.ulpi_fitted(), w)?;
         Ok(())
     }
 
@@ -3139,6 +3254,7 @@ impl Dwc2 {
             rx: RxFifo::default(),
             dev: device::DeviceState::reset(),
             ram: Vec::new(),
+            ulpi: ulpi::Phy::reset(),
         };
 
         let count = r.read_seq_len(24)?;
@@ -3209,6 +3325,7 @@ impl Dwc2 {
         }
         device::load_dma(&mut restored.dev, self.variant.has_device_dma(), r)?;
         device::load_pending(&mut restored.dev, r)?;
+        restored.ulpi = ulpi::load(self.ulpi_fitted(), r)?;
 
         {
             let mut state = self.state.lock();
@@ -3331,6 +3448,16 @@ impl Dwc2Controller {
             .to_string();
         let cid = r.or_range("cid", cid, 0..=u64::from(u32::MAX))?;
         let ulpi = r.or("ulpi", false)?;
+        let ulpi_vendor = r.or_range(
+            "ulpi-vendor",
+            u64::from(ULPI_VENDOR_DEFAULT),
+            0..=u64::from(u16::MAX),
+        )?;
+        let ulpi_product = r.or_range(
+            "ulpi-product",
+            u64::from(ULPI_PRODUCT_DEFAULT),
+            0..=u64::from(u16::MAX),
+        )?;
         r.finish()?;
 
         let max_speed = match speed.as_str() {
@@ -3361,6 +3488,8 @@ impl Dwc2Controller {
                 max_speed,
                 cid: cid as u32,
                 ulpi,
+                ulpi_vendor: ulpi_vendor as u16,
+                ulpi_product: ulpi_product as u16,
             },
             port as u8,
             variant,
@@ -3672,6 +3801,19 @@ static DWC2_PROPERTIES: &[PropertySpec] = &[
                   (default false; acted on by `h7` with `GUSBCFG.PHYSEL` clear)",
     },
     PropertySpec {
+        name: "ulpi-vendor",
+        kind: ValueKind::Uint,
+        required: false,
+        summary: "what the ULPI PHY's Vendor ID registers read through `GPVNDCTL` \
+                  (default 0x0424, Microchip's; `h7` with `ulpi` only)",
+    },
+    PropertySpec {
+        name: "ulpi-product",
+        kind: ValueKind::Uint,
+        required: false,
+        summary: "what the ULPI PHY's Product ID registers read (default 0x0007, a USB3320's)",
+    },
+    PropertySpec {
         name: "variant",
         kind: ValueKind::Str,
         required: false,
@@ -3711,6 +3853,8 @@ pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
 /// Version 5 to 6 appends no device-DMA addresses, which load as zero.
 /// Version 6 to 7 appends no pending device effects (a NAK taking effect, an
 /// endpoint disable completing), which version 6 never had.
+/// Version 7 to 8 appends no ULPI PHY state, which loads as the PHY out of
+/// reset.
 ///
 /// # Errors
 ///
@@ -3739,6 +3883,12 @@ pub fn migrations(migrations: &mut crate::core::state::Migrations) -> Result<()>
         let body = r.take(r.remaining())?;
         out.extend_from_slice(body);
         out.write_seq_len(0)
+    })?;
+    // Version 8's ULPI PHY: none saved, so it loads out of reset.
+    migrations.register(CLASS_NAME, 7, |r, out| {
+        let body = r.take(r.remaining())?;
+        out.extend_from_slice(body);
+        out.write_seq_len(0)
     })
 }
 
@@ -3756,6 +3906,8 @@ pub fn schema() -> crate::machine::validate::ClassSchema {
         .prop(PropSchema::new("speed", ValueKind::Str).values(&["full", "high"]))
         .prop(PropSchema::new("cid", ValueKind::Uint).range(0, u64::from(u32::MAX)))
         .prop(PropSchema::new("ulpi", ValueKind::Bool))
+        .prop(PropSchema::new("ulpi-vendor", ValueKind::Uint).range(0, u64::from(u16::MAX)))
+        .prop(PropSchema::new("ulpi-product", ValueKind::Uint).range(0, u64::from(u16::MAX)))
         .prop(
             PropSchema::new("variant", ValueKind::Str)
                 .values(&["f4", "l4", "h7", "u5", "bcm2835", "esp32s3"]),

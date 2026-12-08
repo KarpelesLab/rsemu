@@ -72,6 +72,7 @@ fn gadget_with(max_speed: Speed) -> Fixture {
             max_speed,
             cid: 0x1234,
             ulpi: false,
+            ..Params::default()
         },
     );
     let region = controller.region("").expect("the register block");
@@ -1014,6 +1015,7 @@ fn loopback() -> (Fixture, Fixture) {
         max_speed: Speed::Full,
         cid: 0x1234,
         ulpi: false,
+        ..Params::default()
     };
     let build = |bus: &Arc<UsbBus>| {
         let controller = Dwc2Controller::with_bus(Arc::clone(bus), params);
@@ -1200,6 +1202,7 @@ fn l4() -> Fixture {
             max_speed: Speed::Full,
             cid: 0x2000,
             ulpi: false,
+            ..Params::default()
         },
         ROOT_PORT,
         Variant::L4,
@@ -1670,8 +1673,9 @@ fn a_v3_snapshot_upgrades_to_v4_and_keeps_its_variants_rule() {
         // A version 3 build wrote everything but the four-byte status flag
         // and, after it, version 5's direct-access RAM — its length word and
         // the fixture's words — and version 6's empty sequence of device-DMA
-        // addresses, and version 7's empty sequence of pending effects.
-        let ram = 8 + 4 * g.controller.core().params().fifo_words as usize + 8 + 8;
+        // addresses, and version 7's empty sequence of pending effects,
+        // and version 8's empty ULPI PHY state.
+        let ram = 8 + 4 * g.controller.core().params().fifo_words as usize + 8 + 8 + 8;
         w.raw_chunk("dwc2", CLASS_NAME, 3, &body[..body.len() - 4 - ram])
             .unwrap();
         let v3 = w.to_vec().unwrap();
@@ -2343,6 +2347,7 @@ fn dma_gadget(variant: Variant, with_space: bool) -> DmaGadget {
             max_speed: Speed::Full,
             cid: 0,
             ulpi: false,
+            ..Params::default()
         },
         ROOT_PORT,
         variant,
@@ -2833,8 +2838,9 @@ fn a_v5_snapshot_upgrades_to_v6_with_every_device_dma_address_zero() {
     let reader = StateReader::new(&v6).unwrap();
     let (_, _, body) = reader.load_raw("dwc2").unwrap();
     // Version 5 ended before the sequence: its length word and 32 addresses,
-    // and before version 7's empty sequence of pending effects.
-    let dma = 8 + 4 * 2 * MAX_ENDPOINTS + 8;
+    // and before version 7's empty sequence of pending effects and version
+    // 8's empty ULPI PHY state.
+    let dma = 8 + 4 * 2 * MAX_ENDPOINTS + 8 + 8;
     let mut shape = MachineShape::new();
     shape.add_device("dwc2", CLASS_NAME).unwrap();
     let mut w = StateWriter::new(shape);

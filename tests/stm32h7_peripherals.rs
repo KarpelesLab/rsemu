@@ -412,6 +412,48 @@ fn otg1_attaches_on_its_ulpi_phy_and_otg2_has_none() {
     }
 }
 
+/// A ULPI register read through `GPVNDCTL` (`0x34`): `NewRegReq` (bit 25)
+/// with `RegAddr` (21:16), then poll `VStsDone` (bit 27) and take `RegData`.
+fn ulpi_read(m: &Machine, otg: u64, address: u64) -> u64 {
+    wr(m, otg + 0x34, (1 << 25) | (address << 16));
+    let mut value = 0;
+    for _ in 0..100 {
+        value = rd(m, otg + 0x34);
+        if value & (1 << 27) != 0 {
+            return value & 0xff;
+        }
+    }
+    panic!("{otg:#x}: GPVNDCTL never reported VStsDone ({value:#x})");
+}
+
+/// Firmware that waits for its PHY to see a session (issue #223) reads the
+/// ULPI PHY's USB Interrupt Status (`0x13`, ULPI 1.1 §4.1.13) through
+/// `GPVNDCTL` and connects once `SessValid` (bit 2) is set. OTG1's PHY,
+/// with the board's host on the cable, reports it; OTG2 has no ULPI port
+/// and its `GPVNDCTL` stays zero.
+#[test]
+fn otg1_reads_its_ulpi_phys_session_through_gpvndctl() {
+    for board in boards() {
+        let mut m = boot(board);
+        run_us(&mut m, 10);
+        wr(&m, RCC_AHB1ENR, 0x0600_0000 | (1 << 27));
+        wr(&m, OTG1 + 0x0c, 0x4000_1410); // GUSBCFG: FDMOD, PHYSEL clear
+        // The PHY identifies itself: Vendor ID low, then Product ID low.
+        assert_eq!(ulpi_read(&m, OTG1, 0x00), 0x24, "{board}: vendor");
+        assert_eq!(ulpi_read(&m, OTG1, 0x02), 0x07, "{board}: product");
+        let status = ulpi_read(&m, OTG1, 0x13);
+        assert_ne!(status & (1 << 2), 0, "{board}: SessValid ({status:#x})");
+        assert_ne!(status & (1 << 1), 0, "{board}: VbusValid ({status:#x})");
+        assert_eq!(status & (1 << 3), 0, "{board}: no SessEnd ({status:#x})");
+        // A write and a read of the Scratch Register round-trip.
+        wr(&m, OTG1 + 0x34, (1 << 25) | (1 << 22) | (0x16 << 16) | 0x5a);
+        assert_eq!(ulpi_read(&m, OTG1, 0x16), 0x5a, "{board}: scratch");
+
+        wr(&m, OTG2 + 0x34, (1 << 25) | (0x13 << 16));
+        assert_eq!(rd(&m, OTG2 + 0x34), 0, "{board}: OTG2 has no PHY");
+    }
+}
+
 /// `fpd.s`, `arm-none-eabi-as -mcpu=cortex-m7 -mfpu=fpv5-d16` linked at
 /// 0x08000000: the double-precision FPU the H7 data sheets name (DS12110 /
 /// DS12117 §3.3), used the way firmware built `-mfpu=fpv5-d16` uses it.
