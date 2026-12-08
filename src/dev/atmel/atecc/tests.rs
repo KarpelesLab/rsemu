@@ -21,7 +21,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::bus::i2c::wires::{MasterEvent, MasterOp, MasterWires, pin as line};
-use crate::bus::swi::{BAUD, tokens_of};
+use crate::bus::swi::{BAUD, TOKEN_FRAME_PS, tokens_of};
 use crate::core::device::{Deferred, ResetKind};
 use crate::core::hosts::HostObjects;
 use crate::core::props::{Media, Value};
@@ -2116,6 +2116,83 @@ fn a_busy_part_ignores_the_single_wire_rather_than_nacking_it() {
     );
 }
 
+/// Send `flag` the way a UART host does at the token rate: eight tokens, one
+/// per frame, each delivered at the tick its frame begins on (a 1 MHz
+/// domain, so a tick is a microsecond). Returns the tick after the flag.
+fn swi_flag_at(dev: &Atecc, link: &SwiLink, flag: Flag, start: u64) -> u64 {
+    let frame = TOKEN_FRAME_PS / 1_000_000;
+    let mut at = start;
+    for token in tokens_of(flag.0) {
+        dev.advance_to(at);
+        link.send(token);
+        at += frame;
+    }
+    at
+}
+
+#[test]
+fn a_host_polling_with_transmit_flags_through_a_command_is_answered() {
+    // rsemu #214: a host that sends the transmit flag every 0.42 ms after a
+    // command, with no wake between (§8.3.2's retry, done eagerly). §8.2: the
+    // busy part ignores those flags — and the command finishes while one is
+    // on the wire, leaving that flag's last tokens to a part listening again.
+    // Taking them as the start of a byte would misframe every flag after it;
+    // the part has to find the next whole flag and answer it.
+    let (dev, _bus) = provisioned();
+    let link = wire(&dev);
+    swi_wake(&link);
+    swi_wake_token(&link);
+
+    link.flag(Flag::COMMAND);
+    link.write_group(&command(OP_NONCE, 0x00, 0x0000, &[0x5a; 20]));
+    assert!(dev.busy(), "§9.4: Nonce takes time");
+    let issued = dev.ticks();
+    let done = issued + exec_us(OP_NONCE);
+
+    // Poll from 0.2 ms on, which puts the end of execution on the seventh
+    // token of a flag rather than in the gap between two.
+    let (first, period) = (issued + 200, 420);
+    let into = (done - first) % period;
+    let frame = TOKEN_FRAME_PS / 1_000_000;
+    assert!(
+        into > 0 && into < 7 * frame,
+        "the command must end part way through a flag, not {into} µs into a period"
+    );
+
+    let mut answer = None;
+    for poll in 0..101 {
+        swi_flag_at(&dev, &link, Flag::TRANSMIT, first + poll * period);
+        if link.pending() {
+            answer = link.read_group();
+            break;
+        }
+    }
+    let answer = answer.expect("the part answered a transmit flag once Nonce was done");
+    assert!(dev.ticks() >= done);
+    assert_eq!(answer.len(), 1 + 32 + 2, "RandOut, framed");
+    assert_eq!(body(&answer).len(), 32);
+}
+
+#[test]
+fn a_busy_spell_without_host_traffic_leaves_the_framing_alone() {
+    // The resync only follows tokens the busy part ignored: a host that waits
+    // tEXEC out and then sends its flag is framed from that flag's first
+    // token, however soon after the command it comes.
+    let (dev, _bus) = provisioned();
+    let link = wire(&dev);
+    swi_wake(&link);
+    swi_wake_token(&link);
+
+    link.flag(Flag::COMMAND);
+    link.write_group(&command(OP_INFO, 0x00, 0x0000, &[]));
+    let done = dev.ticks() + exec_us(OP_INFO);
+    swi_flag_at(&dev, &link, Flag::TRANSMIT, done);
+    assert_eq!(
+        &body(&link.read_group().expect("the part answered"))[..4],
+        &dev.part().revnum()
+    );
+}
+
 #[test]
 fn the_interface_property_is_what_i2c_enable_reports() {
     // §2.2.4: configuration byte 14 is `I2C_Enable`, and bit 0 is what tells
@@ -2611,17 +2688,23 @@ fn a_v2_snapshot_upgrades_through_every_version_to_the_current_one() {
     let pin = encoded_len(|w| PinTail::default().write(w).unwrap());
     // v8's upper TempKey and Alternate Key Buffer, after that: both empty.
     let kdf = encoded_len(|w| KdfTail::default().write(w).unwrap());
+    // v9's single-wire resynchronisation, last: nothing pending, no token.
+    let resync = encoded_len(|w| ResyncTail::default().write(w).unwrap());
     // v2 wrote everything but the tails; v3 everything but the GPIO one and
-    // v6's to v8's; v5 everything but v6's to v8's; v6 all but v7's and
-    // v8's; v7 all but v8's.
+    // v6's to v9's; v5 everything but v6's to v9's; v6 all but v7's to
+    // v9's; v7 all but v8's and v9's; v8 all but v9's.
     assert_eq!(
-        upgraded(&older(&now, gpio + tail + sda + pin + kdf, 2)),
+        upgraded(&older(&now, gpio + tail + sda + pin + kdf + resync, 2)),
         now
     );
-    assert_eq!(upgraded(&older(&now, gpio + sda + pin + kdf, 3)), now);
-    assert_eq!(upgraded(&older(&now, sda + pin + kdf, 5)), now);
-    assert_eq!(upgraded(&older(&now, pin + kdf, 6)), now);
-    assert_eq!(upgraded(&older(&now, kdf, 7)), now);
+    assert_eq!(
+        upgraded(&older(&now, gpio + sda + pin + kdf + resync, 3)),
+        now
+    );
+    assert_eq!(upgraded(&older(&now, sda + pin + kdf + resync, 5)), now);
+    assert_eq!(upgraded(&older(&now, pin + kdf + resync, 6)), now);
+    assert_eq!(upgraded(&older(&now, kdf + resync, 7)), now);
+    assert_eq!(upgraded(&older(&now, resync, 8)), now);
 }
 
 /// `v_now` as a v4 build wrote it: everything before v5's GPIO tail, then
@@ -2631,9 +2714,10 @@ fn as_v4(v_now: &[u8], auth: u8, level: u8) -> Vec<u8> {
     let sda = encoded_len(|w| w.write_u64(u64::MAX).unwrap());
     let pin = encoded_len(|w| PinTail::default().write(w).unwrap());
     let kdf = encoded_len(|w| KdfTail::default().write(w).unwrap());
+    let resync = encoded_len(|w| ResyncTail::default().write(w).unwrap());
     let reader = StateReader::new(v_now).unwrap();
     let (_, _, body) = reader.load_raw("atecc").unwrap();
-    let mut old = body[..body.len() - gpio - sda - pin - kdf].to_vec();
+    let mut old = body[..body.len() - gpio - sda - pin - kdf - resync].to_vec();
     old.extend_from_slice(&[auth, level]);
     let mut shape = MachineShape::new();
     shape.add_device("atecc", CLASS_NAME).unwrap();
@@ -3026,11 +3110,12 @@ fn a_v3_snapshot_of_a_single_wire_part_reads_its_pin_at_the_next_wake() {
     let (dev, _, _, _, _) = gpio_part(0x07);
     let now = save(&dev);
     let gpio = encoded_len(|w| GpioTail::default().write(w).unwrap());
-    // v3 stopped short of the GPIO tail and of v6's to v8's after it.
+    // v3 stopped short of the GPIO tail and of v6's to v9's after it.
     let sda = encoded_len(|w| w.write_u64(u64::MAX).unwrap());
     let pin = encoded_len(|w| PinTail::default().write(w).unwrap());
     let kdf = encoded_len(|w| KdfTail::default().write(w).unwrap());
-    let v3 = older(&now, gpio + sda + pin + kdf, 3);
+    let resync = encoded_len(|w| ResyncTail::default().write(w).unwrap());
+    let v3 = older(&now, gpio + sda + pin + kdf + resync, 3);
     let mut steps = Migrations::new();
     migrations(&mut steps).unwrap();
     let (other, bus, source, _, _) = gpio_part(0x07);

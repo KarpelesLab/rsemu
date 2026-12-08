@@ -357,7 +357,11 @@
 //! any flags that are sent by the system"), and there are two deadlines rather
 //! than one — tWATCHDOG, and the §8.3.1 I/O timeout that a half-sent group
 //! arms. Both are ticks of this device's clock domain and neither is a wall
-//! clock; the part registers them and the scheduler comes back.
+//! clock; the part registers them and the scheduler comes back. A host that
+//! keeps sending flags through the execution time may still be part way
+//! through one when the command ends, so after a busy spell the part starts
+//! its next byte only on a token that follows an idle line
+//! (`Shared::swi_resync`, rsemu #214).
 //!
 //! The wake pulse is the one piece of timing that does *not* belong to the
 //! scheduler, because it is not a duration this device waits out: it is the
@@ -409,8 +413,9 @@ const CLASS_NAME: &str = "atmel.atecc";
 /// authorised slot and a GPIO level; 5 replaces that with the GPIO pin and
 /// the authorisation registers; 6 the I²C SDA pin's low-since tick; 7 the
 /// single-wire pin engine; 8 the 608's upper `TempKey` and Alternate Key
-/// Buffer, for `KDF` ([`migrations`]).
-const STATE_VERSION: u32 = 8;
+/// Buffer, for `KDF`; 9 where the single wire stands on resynchronising
+/// after a busy spell ([`migrations`]).
+const STATE_VERSION: u32 = 9;
 
 /// The port the SWI GPIO — `SCL` on a single-wire part — drives (see "The
 /// SWI GPIO" in the module docs).
@@ -1163,6 +1168,12 @@ struct State {
     /// The tick tTIMEOUT-SWI puts the part to sleep on, or [`NO_EVENT`]
     /// (§8.3.1).
     swi_timeout_at: u64,
+    /// Whether the host sent tokens while the part was busy, so the stream
+    /// may now be part way through a flag: the next byte starts only after
+    /// the line has been idle ([`Shared::swi_resync`]).
+    swi_resync: bool,
+    /// The tick the host's last data token began on, or [`NO_EVENT`].
+    swi_last_tok: u64,
     /// The tick the I²C part's SDA pin went low on, while it is low, or
     /// [`NO_EVENT`]: how long it stays there decides a wake (§6.1).
     sda_low_since: u64,
@@ -1388,6 +1399,8 @@ impl Atecc {
             swi_out: false,
             swi_out_bit: 0,
             swi_timeout_at: NO_EVENT,
+            swi_resync: false,
+            swi_last_tok: NO_EVENT,
             sda_low_since: NO_EVENT,
             swi_turned: false,
             pin_line_low: false,
@@ -2376,6 +2389,7 @@ impl Shared {
         state.swi_out = false;
         state.swi_out_bit = 0;
         state.swi_timeout_at = NO_EVENT;
+        state.swi_resync = false;
     }
 
     /// Whether a command is executing (§9.4).
@@ -4772,8 +4786,9 @@ impl Shared {
     /// The packet layer of the single wire: the UART link's
     /// [`SwiSlave::token`] and the pin engine ([`Shared::pin_edge`]) both end
     /// here, so the two cannot disagree about what a token means. The caller
-    /// publishes and refreshes the GPIO afterwards.
-    fn swi_token(&self, state: &mut State, token: Token, low_ns: u64, now: u64) {
+    /// publishes and refreshes the GPIO afterwards. `start` is the tick the
+    /// token began on, which the pin engine knows to be before `now`.
+    fn swi_token(&self, state: &mut State, token: Token, low_ns: u64, start: u64, now: u64) {
         self.expire_watchdog(state, now);
         self.expire_swi_timeout(state, now);
 
@@ -4791,9 +4806,19 @@ impl Shared {
         // the device is busy executing a command, it ignores the SDA pin and
         // any flags that are sent by the system." Not sampling the pin means
         // the framing starts again afterwards, rather than resuming mid-byte.
+        let last = core::mem::replace(&mut state.swi_last_tok, start);
         if state.power != Power::Awake || self.is_busy(state, now) {
             self.swi_reset(state);
+            // A host polling with flags through the execution time (§8.3.2)
+            // may still be part way through one when the command finishes.
+            state.swi_resync = state.power == Power::Awake;
             return;
+        }
+        if state.swi_resync {
+            if !self.swi_resync(last, start) {
+                return;
+            }
+            state.swi_resync = false;
         }
 
         let Some(bit) = token.bit() else {
@@ -4819,6 +4844,29 @@ impl Shared {
             }
         }
         self.swi_retime(state, now);
+    }
+
+    /// Whether a token beginning on tick `start`, the previous one having
+    /// begun on `last`, may begin a byte after the part has been busy.
+    ///
+    /// DS40002249B §8.2: a busy part "ignores the SDA pin and any flags that
+    /// are sent by the system", and §8.3.2 has the host keep sending the
+    /// transmit flag until the part answers. A flag is a byte: eight tokens
+    /// sent back to back, one per token frame (§8.1, the 230.4 kBaud UART
+    /// that sends one token per frame), and the host then waits before the
+    /// next flag. So a command that finishes while a flag is on the wire
+    /// leaves the rest of that flag to arrive at a part that is listening
+    /// again — and taking those tokens as the start of a new byte would
+    /// misframe every flag after it, since nothing in a flag says where it
+    /// begins. The data sheet does not say where the silicon picks the
+    /// stream up; this model's reading, from the framing, is that a byte
+    /// begins on a token after the line has been idle for at least a whole
+    /// token frame — start to start, two frames — which a flag's own tokens
+    /// never are and the gap between two flags always is. Production
+    /// firmware that polls this way (a flag every 0.42 ms, rsemu #214)
+    /// works on silicon, which this rule reproduces.
+    fn swi_resync(&self, last: u64, start: u64) -> bool {
+        last == NO_EVENT || start.saturating_sub(last) >= self.pin_ticks(2 * TOKEN_FRAME_PS)
     }
 
     /// The next token the part drives back, at `now`, if it is transmitting.
@@ -4849,7 +4897,7 @@ impl SwiSlave for Shared {
     fn token(&self, token: Token, low_ns: u64) {
         let mut state = self.state.lock();
         let now = self.now(&state);
-        self.swi_token(&mut state, token, low_ns, now);
+        self.swi_token(&mut state, token, low_ns, now, now);
         // The UART link turns the wire round by being asked for tokens, not
         // by a schedule, so the pin engine's cue is not this front end's.
         state.swi_turned = false;
@@ -4963,7 +5011,7 @@ impl Shared {
         state.pin_tok_zero = false;
         state.pin_tok_low_ns = 0;
         state.swi_turned = false;
-        self.swi_token(state, token, low_ns, now);
+        self.swi_token(state, token, low_ns, start, now);
         if core::mem::take(&mut state.swi_turned) && state.swi_out {
             let gap = TOKEN_FRAME_PS.saturating_add(TURNAROUND_NS.saturating_mul(1000));
             let at = start.saturating_add(self.pin_ticks(gap));
@@ -5282,6 +5330,7 @@ impl Device for Atecc {
             state.gpio_power_down();
             // And the single wire is let go of, mid-token or not.
             PinTail::default().apply(&mut state);
+            ResyncTail::default().apply(&mut state);
             state.awake_until = 0;
             state.busy_until = 0;
             // The stream goes back to its seed, so a reset-and-rerun deals the
@@ -5344,15 +5393,17 @@ impl Device for Atecc {
         let sda_low_since = state.sda_low_since;
         let pin = PinTail::of(&state);
         let kdf = KdfTail::of(&state);
+        let resync = ResyncTail::of(&state);
         drop(state);
         self.wires.snapshot().write(w)?;
         // Version 3's tail, after everything version 2 wrote, version 5's
-        // after that, then version 6's, 7's and 8's (`migrations`).
+        // after that, then version 6's, 7's, 8's and 9's (`migrations`).
         tail.write(w)?;
         gpio.write(w)?;
         w.write_u64(sda_low_since)?;
         pin.write(w)?;
-        kdf.write(w)
+        kdf.write(w)?;
+        resync.write(w)
     }
 
     fn load(&self, r: &mut ChunkReader<'_>) -> Result<()> {
@@ -5439,6 +5490,7 @@ impl Device for Atecc {
         let sda_low_since = r.read_u64()?;
         let pin = PinTail::read(r)?;
         let kdf = KdfTail::read(r)?;
+        let resync = ResyncTail::read(r)?;
         {
             let mut state = self.shared.state.lock();
             tail.apply(&mut state);
@@ -5446,6 +5498,7 @@ impl Device for Atecc {
             state.sda_low_since = sda_low_since;
             pin.apply(&mut state);
             kdf.apply(&mut state);
+            resync.apply(&mut state);
             state.swi_turned = false;
             self.shared.publish(&state);
         }
@@ -5834,6 +5887,51 @@ impl KdfTail {
     }
 }
 
+/// What snapshot version 9 appends after everything else: where the single
+/// wire stands on finding the start of a byte after a busy spell
+/// ([`Shared::swi_resync`]).
+#[derive(Debug, Clone, Copy)]
+struct ResyncTail {
+    pending: bool,
+    last_tok: u64,
+}
+
+impl Default for ResyncTail {
+    /// Nothing sent while busy, and no token yet.
+    fn default() -> ResyncTail {
+        ResyncTail {
+            pending: false,
+            last_tok: NO_EVENT,
+        }
+    }
+}
+
+impl ResyncTail {
+    fn of(state: &State) -> ResyncTail {
+        ResyncTail {
+            pending: state.swi_resync,
+            last_tok: state.swi_last_tok,
+        }
+    }
+
+    fn write<S: Sink + ?Sized>(&self, w: &mut S) -> Result<()> {
+        w.write_bool(self.pending)?;
+        w.write_u64(self.last_tok)
+    }
+
+    fn read<'a, S: Source<'a> + ?Sized>(r: &mut S) -> Result<ResyncTail> {
+        Ok(ResyncTail {
+            pending: r.read_bool()?,
+            last_tok: r.read_u64()?,
+        })
+    }
+
+    fn apply(self, state: &mut State) {
+        state.swi_resync = self.pending;
+        state.swi_last_tok = self.last_tok;
+    }
+}
+
 /// What snapshot version 5 appends after version 3's tail: the SWI GPIO and
 /// the authorisation registers.
 #[derive(Debug, Default)]
@@ -5953,10 +6051,23 @@ impl GpioTail {
 /// v8 appends the two 608 registers `KDF` writes (`KdfTail`). A v7 build
 /// had no `KDF`, so neither held anything.
 ///
+/// # v8 -> v9: resynchronising after a busy spell
+///
+/// v9 appends whether the single wire is waiting for an idle line before it
+/// starts a byte, and the tick the host's last token began on (`ResyncTail`).
+/// A v8 build did neither, so the step appends nothing pending and no token.
+///
 /// # Errors
 ///
 /// [`Error::State`] if a step is already registered for this class.
 pub fn migrations(migrations: &mut crate::core::state::Migrations) -> Result<()> {
+    // Version 9 appended the single wire's resynchronisation state; a
+    // version 8 part had none to be in.
+    migrations.register(CLASS_NAME, 8, |r, out| {
+        let body = r.take(r.remaining())?;
+        out.extend_from_slice(body);
+        ResyncTail::default().write(out)
+    })?;
     // Version 8 appended the upper `TempKey` and the Alternate Key Buffer;
     // a version 7 part had no `KDF` to fill them.
     migrations.register(CLASS_NAME, 7, |r, out| {
