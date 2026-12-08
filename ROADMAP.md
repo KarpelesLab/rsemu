@@ -1471,6 +1471,12 @@ Required language features, all driven by "any remotely possible configuration":
   every wire to it and every map onto it) or **`replace object oled "class" {
   … }`** (redefined where it stands, the base's wiring kept). Both act on
   what precedes them and refuse a name nothing there declares.
+- **`threading`** and **`quantum`** — the two scheduler facts a board may
+  state, each a default that the run overrides: `threading parallel` says
+  its processors are genuinely concurrent, and `quantum = 20us` how finely
+  their turns must interleave for its chips to keep up with each other
+  (`RealizeOptions::quantum` outranks the file, which outranks
+  `SchedulerConfig::quantum`).
 - **`template`** — parameterized reusable subsystems, instantiated N times.
   This is how you get four identical CPU complexes, or two PCI segments.
 - **Loops / indexed instantiation** for `for i in 0..4 { object cpu$i … }`.
