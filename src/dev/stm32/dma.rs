@@ -223,7 +223,10 @@
 //! # What is modelled and what is not
 //!
 //! Modelled: both register faces; `EN` arming and the write protection that
-//! comes with it; `PSIZE`/`MSIZE` with RM0351 Table 41's truncate-on-narrowing
+//! comes with it — including the faces' disagreement about who clears `EN`
+//! at the end of a normal transfer (the stream itself, RM0090 §10.5.5; only
+//! software on a channel, RM0351 §11.6.3, whose re-enable then starts from
+//! whatever `CNDTRx` holds); `PSIZE`/`MSIZE` with RM0351 Table 41's truncate-on-narrowing
 //! and zero-extend-on-widening; `PINC`/`MINC` and the stream face's `PINCOS`;
 //! `CIRC` reload; the stream face's `DBM`/`CT` double buffer; `MEM2MEM` and
 //! stream `DIR=10`; **`CHSEL`/`CSELR` gating the request**; **`PFCTRL`, with
@@ -1083,7 +1086,9 @@ impl Shared {
             let was_enabled = u.cr & CR_EN != 0;
             // While a unit runs, only `EN` and the interrupt enables take
             // effect; the rest of the control register is write-protected.
-            u.cr = if u.running {
+            // A channel stays protected for as long as `EN` reads 1, which
+            // outlives the transfer (see [`Shared::protected`]).
+            u.cr = if self.protected(u) {
                 (u.cr & !live) | (value & live & mask)
             } else {
                 value & mask
@@ -1097,17 +1102,18 @@ impl Shared {
             }
             return 1 << unit;
         }
+        let protected = self.protected(&state.unit[unit]);
         let u = &mut state.unit[unit];
         match (self.variant, reg) {
             // `NDTR`, `PAR` and `M0AR` are write-protected while the unit runs
             // (RM0090 §10.5.6, RM0351 §11.6.4). `M1AR` is not: swapping the
             // idle half is the point of double buffering.
-            (_, 0x04) if !u.running => {
+            (_, 0x04) if !protected => {
                 u.ndtr = value & 0xffff;
                 u.cur_ndtr = u.ndtr;
             }
-            (_, 0x08) if !u.running => u.par = value,
-            (_, 0x0c) if !u.running => u.m0ar = value,
+            (_, 0x08) if !protected => u.par = value,
+            (_, 0x0c) if !protected => u.m0ar = value,
             (Variant::Stream, 0x10) => u.m1ar = value,
             (Variant::Stream, 0x14) => u.fcr = value & S_FCR_WRITABLE,
             _ => {}
@@ -1115,7 +1121,29 @@ impl Shared {
         0
     }
 
+    /// Whether `CR`'s configuration bits, `NDTR`, `PAR` and `M0AR` ignore a
+    /// write.
+    ///
+    /// A stream's `EN` falls with the end of its transfer, so "running" and
+    /// "enabled" are the same question there. A channel's does not
+    /// (RM0351 §11.6.3: `EN` is set and cleared by software): a channel whose
+    /// normal-mode transfer has finished still reads `EN = 1`, and `CNDTRx`
+    /// is read-only, and `CPARx`/`CMARx` must not be written, for as long as
+    /// it does (§11.6.4–§11.6.6).
+    fn protected(&self, u: &Unit) -> bool {
+        u.running || (self.variant == Variant::Channel && u.cr & CR_EN != 0)
+    }
+
     /// `EN` has gone 0→1: latch the pointers, or refuse the configuration.
+    ///
+    /// The count is where the faces part. A stream restarts from the `NDTR`
+    /// it was programmed with. A channel starts from what `CNDTRx` holds
+    /// *now* (RM0351 §11.4.4: to start a new transfer software disables the
+    /// channel, writes `CNDTRx` and enables it again) — so a channel whose
+    /// normal-mode transfer ran to zero and is re-enabled without a new
+    /// count serves nothing. Reloading there once sent an L4's SPI an extra
+    /// byte when a late HAL handler rewrote `CCR` around a 0→1 of `EN` that
+    /// the model had made up (#218).
     fn arm(&self, unit: usize, state: &mut State) {
         let cfg = self.config(state, unit);
         let u = &mut state.unit[unit];
@@ -1128,7 +1156,9 @@ impl Shared {
             u.flags |= F_TE;
             return;
         };
-        u.cur_ndtr = u.ndtr;
+        if self.variant == Variant::Stream {
+            u.cur_ndtr = u.ndtr;
+        }
         u.cur_par = u.par;
         u.cur_mar = if cfg.dbm && cfg.ct { u.m1ar } else { u.m0ar };
         u.half_done = false;
@@ -1273,7 +1303,15 @@ impl Shared {
                     u.cur_mar = u.m0ar;
                     u.half_done = false;
                 } else {
-                    u.cr &= !CR_EN;
+                    // Normal mode: the unit serves no more requests. A stream
+                    // also drops `EN` (RM0090 §10.5.5: `EN` "may be
+                    // cleared by hardware on a DMA end of transfer"); a channel does not —
+                    // RM0351 §11.6.3 has `EN` set and cleared by software
+                    // only, and §11.4.4 has the channel simply stop with
+                    // `CNDTRx` at zero (#218).
+                    if self.variant == Variant::Stream {
+                        u.cr &= !CR_EN;
+                    }
                     u.running = false;
                 }
             }
@@ -1431,7 +1469,7 @@ impl Shared {
         {
             let state = self.state.lock();
             for (unit, slot) in enabled.iter_mut().enumerate().take(self.units) {
-                if state.unit[unit].cr & CR_EN != 0 {
+                if state.unit[unit].running {
                     *slot = self.config(&state, unit).map(|cfg| (cfg.sel, cfg.mem2mem));
                 }
             }

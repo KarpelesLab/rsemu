@@ -148,8 +148,12 @@ fn mem2mem_copies_with_size_conversion_and_sets_tcif() {
         );
     }
     assert_eq!(rig.dma.remaining(0), 0);
-    assert!(!rig.dma.is_running(0), "a non-circular channel disables");
-    assert_eq!(rig.peek(c_cr(1)) & CR_EN, 0, "EN is cleared in hardware");
+    assert!(!rig.dma.is_running(0), "a non-circular channel stops");
+    assert_eq!(
+        rig.peek(c_cr(1)) & CR_EN,
+        CR_EN,
+        "RM0351 §11.6.3: only software clears a channel's EN"
+    );
     // GIF1, TCIF1 and HTIF1 — a four-item transfer passed its midpoint too.
     assert_eq!(
         rig.isr() & 0xf,
@@ -197,6 +201,164 @@ fn the_channel_face_decodes_seven_channels_and_cselr() {
     // Bits 31..15 of `CCRx` are reserved and read as zero.
     rig.poke(c_cr(3), !CR_EN);
     assert_eq!(rig.peek(c_cr(3)), C_CR_MASK & !CR_EN);
+}
+
+// ---------------------------------------------------------------------------
+// the end of a channel's normal-mode transfer (#218)
+// ---------------------------------------------------------------------------
+
+/// `CCRx` as an L4 HAL arms a channel for SPI TX: `MINC`, `DIR` (memory to
+/// peripheral), `TEIE`, `HTIE`, `TCIE`, `EN`.
+const SPI_TX_CCR: u32 = 0x9f;
+
+/// Program channel 5 (unit 4) for a memory-to-peripheral byte transfer of
+/// `n` items out of `mem` into the byte at `periph`, with the request held.
+fn arm_m2p_channel(rig: &Rig, periph: u64, mem: u64, n: u32) {
+    for i in 0..u64::from(n) {
+        rig.put(mem + i, Width::U8, 0x0b + i);
+    }
+    rig.poke(c_par(5), periph as u32);
+    rig.poke(c_mar(5), mem as u32);
+    rig.poke(c_ndtr(5), n);
+    rig.poke(c_cr(5), SPI_TX_CCR & !CR_EN);
+    rig.poke(c_cr(5), SPI_TX_CCR);
+    // TXE: the line stays up for as long as the data register is empty.
+    rig.dma.set_request(4, Level::High);
+}
+
+#[test]
+fn a_finished_channel_keeps_en_and_a_late_rmw_sends_nothing_more() {
+    let rig = Rig::channel();
+    let periph = RAM_BASE + 0x20;
+    let mem = RAM_BASE + 0x100;
+    arm_m2p_channel(&rig, periph, mem, 5);
+
+    assert_eq!(rig.dma.pump(64), 5, "five beats and then nothing");
+    assert_eq!(rig.byte(periph), 0x0f, "the last byte is the last written");
+    assert_eq!(rig.peek(c_ndtr(5)), 0);
+    assert!(!rig.dma.is_running(4));
+    assert_eq!(rig.peek(c_cr(5)), SPI_TX_CCR, "EN still reads 1");
+
+    // The HAL's half-transfer handler, delayed: it read 0x9f before the last
+    // beat and writes back 0x9f & !HTIE, EN still set. No edge, no transfer.
+    rig.put(periph, Width::U8, 0);
+    rig.poke(c_cr(5), SPI_TX_CCR & !C_CR_HTIE);
+    assert_eq!(rig.peek(c_cr(5)), SPI_TX_CCR & !C_CR_HTIE);
+    assert_eq!(rig.dma.pump(64), 0, "the held request buys no extra beat");
+    assert_eq!(rig.byte(periph), 0, "not one more byte on the wire");
+    assert_eq!(rig.peek(c_ndtr(5)), 0);
+
+    // While EN reads 1, CNDTR is read-only and the configuration is fixed.
+    rig.poke(c_ndtr(5), 3);
+    assert_eq!(rig.peek(c_ndtr(5)), 0, "RM0351 §11.6.4: read-only");
+    rig.poke(c_cr(5), (SPI_TX_CCR & !C_CR_MINC) | C_CR_CIRC);
+    assert_eq!(rig.peek(c_cr(5)), SPI_TX_CCR, "only EN and the IEs move");
+}
+
+#[test]
+fn reenabling_a_finished_channel_without_a_new_count_serves_nothing() {
+    let rig = Rig::channel();
+    let periph = RAM_BASE + 0x20;
+    let mem = RAM_BASE + 0x100;
+    arm_m2p_channel(&rig, periph, mem, 5);
+    assert_eq!(rig.dma.pump(64), 5);
+
+    // EN 1 -> 0 -> 1 with CNDTR still zero: a real 0->1 edge, nothing to do.
+    rig.poke(c_cr(5), SPI_TX_CCR & !CR_EN);
+    rig.poke(c_cr(5), SPI_TX_CCR);
+    assert_eq!(rig.dma.pump(64), 0, "CNDTR is zero, so no beat");
+    assert_eq!(rig.peek(c_ndtr(5)), 0, "and nothing reloaded it");
+    assert!(!rig.dma.is_running(4));
+}
+
+#[test]
+fn disable_reload_enable_starts_a_new_channel_transfer() {
+    let rig = Rig::channel();
+    let periph = RAM_BASE + 0x20;
+    let mem = RAM_BASE + 0x100;
+    arm_m2p_channel(&rig, periph, mem, 5);
+    assert_eq!(rig.dma.pump(64), 5);
+    rig.poke(0x04, 0xf << (4 * 4));
+
+    rig.poke(c_cr(5), SPI_TX_CCR & !CR_EN);
+    rig.poke(c_ndtr(5), 2);
+    rig.poke(c_mar(5), (mem + 2) as u32);
+    rig.poke(c_cr(5), SPI_TX_CCR);
+    assert_eq!(rig.dma.pump(64), 2, "the new count, served in full");
+    assert_eq!(rig.byte(periph), 0x0e, "from the new CMAR");
+    assert_eq!(rig.peek(c_ndtr(5)), 0);
+    assert_ne!(rig.isr() & (1 << (4 * 4 + C_TCIF)), 0, "TCIF5 again");
+    assert_eq!(rig.peek(c_cr(5)) & CR_EN, CR_EN);
+}
+
+#[test]
+fn a_circular_channel_still_reloads_and_keeps_en() {
+    let rig = Rig::channel();
+    let periph = RAM_BASE + 0x20;
+    let mem = RAM_BASE + 0x100;
+    arm_m2p_channel(&rig, periph, mem, 3);
+    rig.poke(c_cr(5), SPI_TX_CCR & !CR_EN);
+    rig.poke(c_ndtr(5), 3);
+    rig.poke(c_cr(5), SPI_TX_CCR | C_CR_CIRC);
+    assert_eq!(rig.dma.pump(7), 7, "it never stops");
+    assert_eq!(
+        rig.peek(c_ndtr(5)),
+        2,
+        "two laps of three, then one beat into the third"
+    );
+    assert!(rig.dma.is_running(4));
+}
+
+#[test]
+fn a_finished_channel_survives_save_and_load() {
+    let periph = RAM_BASE + 0x20;
+    let mem = RAM_BASE + 0x100;
+    let saved = Rig::channel();
+    arm_m2p_channel(&saved, periph, mem, 5);
+    assert_eq!(saved.dma.pump(64), 5);
+
+    let mut shape = MachineShape::new();
+    shape.add_device("dma", CLASS_NAME).unwrap();
+    let mut w = StateWriter::new(shape);
+    {
+        let mut chunk = w.chunk("dma", CLASS_NAME, STATE_VERSION).unwrap();
+        Device::save(&saved.dma, &mut chunk).unwrap();
+    }
+    let bytes = w.to_vec().unwrap();
+
+    let restored = Rig::channel();
+    let reader = StateReader::new(&bytes).unwrap();
+    let chunk = reader
+        .load("dma", CLASS_NAME, STATE_VERSION, &Migrations::new())
+        .unwrap();
+    Device::load(&restored.dma, &mut chunk.reader()).unwrap();
+
+    let image = |rig: &Rig| -> Vec<u32> {
+        (0..Variant::Channel.window() / 4)
+            .map(|i| rig.peek(i * 4))
+            .collect()
+    };
+    assert_eq!(image(&saved), image(&restored));
+    assert_eq!(restored.peek(c_cr(5)), SPI_TX_CCR, "EN travelled set");
+    assert!(!restored.dma.is_running(4), "and the channel is still idle");
+    // The late RMW is as harmless after a restore as before it.
+    restored.poke(c_cr(5), SPI_TX_CCR & !C_CR_HTIE);
+    assert_eq!(restored.dma.pump(64), 0);
+}
+
+#[test]
+fn a_finished_stream_still_clears_en() {
+    // RM0090 §10.5.5: the stream face is unchanged by #218.
+    let rig = Rig::stream();
+    let periph = RAM_BASE + 0x20;
+    let mem = RAM_BASE + 0x100;
+    arm_p2m(&rig, periph, mem, 2, 0);
+    rig.dma.set_request(0, Level::High);
+    assert_eq!(rig.dma.pump(16), 2);
+    assert_eq!(rig.peek(s_cr(0)) & CR_EN, 0);
+    // Re-enabling a stream restarts it from the programmed NDTR.
+    rig.poke(s_cr(0), rig.peek(s_cr(0)) | CR_EN);
+    assert_eq!(rig.dma.pump(16), 2);
 }
 
 // ---------------------------------------------------------------------------
