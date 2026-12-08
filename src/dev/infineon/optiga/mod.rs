@@ -17,6 +17,11 @@
 //!   file (§2.1, Tables 2-1 – 2-4), the data link layer with its frame
 //!   numbering, ACK/NAK and CRC (§3), the network and transport layers (§4,
 //!   §5), and the presentation layer and its handshake (§6). Cited by section.
+//! * Infineon's **OPTIGA™ Trust M Datasheet** (SLS32AIA) rev 3.70: the pin
+//!   list (Table 6: RST is pin 9, active low, with a weak internal pull-up)
+//!   and the startup of the I²C interface after power-on and after a reset
+//!   pulse (§5.1.4, Tables 13 and 14: `tSTARTUP` at least 15 ms). Cited as
+//!   "datasheet".
 //! * Infineon's object dump of a V3 part (`trust_m3_json.txt`, in the MIT
 //!   `Infineon/optiga-trust-m-overview` repository): the exact metadata a
 //!   factory-fresh part reports, which the SRM's tables describe but do not
@@ -54,6 +59,8 @@
 //!   (volatile or persistent), `MAX_SCL_FREQU` following `I2C_MODE`, the
 //!   guard-time and timeout registers, `SOFT_RESET`, and `0xFF` for anything
 //!   past the end of a register or not there at all.
+//! * **The reset pin and the supply** (datasheet §5.1.4): `rst` and `vcc`,
+//!   below.
 //! * **The data link layer** (§3) with `WIN_SIZE` = 1: frame numbers modulo
 //!   four, a NAK for a bad checksum, a bad length or an overflow, an ACK
 //!   repeated for a frame number that is not the next one, retransmission of
@@ -97,13 +104,44 @@
 //!   secret variant is answered, as on every Trust M.
 //! * **The Security Monitor.** The Security Event Counter (`0xE0C5`) reads
 //!   zero and never throttles anything.
-//! * **Time.** A command is answered the moment its last frame is written:
-//!   `I2C_STATE.BUSY` never shows and `RESP_RDY` is immediate. A host polls
-//!   `I2C_STATE` for exactly this reason, so it sees a fast part rather than a
-//!   different one; the sleep-mode delay and the guard time are registers a
-//!   host can read, not delays this model imposes.
+//! * **Time**, apart from the startup below. A command is answered the moment
+//!   its last frame is written: `I2C_STATE.BUSY` never shows and `RESP_RDY`
+//!   is immediate. A host polls `I2C_STATE` for exactly this reason, so it
+//!   sees a fast part rather than a different one; the sleep-mode delay and
+//!   the guard time are registers a host can read, not delays this model
+//!   imposes.
 //! * **The persistent `BASE_ADDR` and `I2C_MODE`** survive a reset but not the
 //!   machine: there is no NVM image of the register file.
+//!
+//! # Reset and supply
+//!
+//! Two input pins, both optional; unwired, each reads high (the pull-up on
+//! `rst`, a powered part on `vcc`) and the part behaves as it always has.
+//!
+//! * **`rst`**, active low (datasheet Table 6, pin 9). While it is low the
+//!   part is held in reset: it acknowledges nothing on I²C, and the falling
+//!   edge has already put everything volatile back to power-on — the
+//!   application closed, the Shielded Connection gone, both frame counters at
+//!   their reset state (so the next frame either side sends is number 0),
+//!   `DATA_REG_LEN` at its default, a volatile `BASE_ADDR` or `I2C_MODE`
+//!   undone. The store, and the persistent register settings, survive. This
+//!   is the same warm reset a `SOFT_RESET` write makes.
+//! * **`vcc`**, the supply. Low is a part with no power: held exactly as by
+//!   `rst`, and the rising edge is a power-on. The store is non-volatile and
+//!   the model has nothing volatile that a power cycle loses and a warm reset
+//!   keeps, so the two pins differ only in name.
+//!
+//! **Startup.** The datasheet lets the first transmission start at the
+//! earliest `tSTARTUP` (at least 15 ms) after power-up or after the rising
+//! edge of RST (§5.1.4.1, §5.1.4.2). `startup-ticks` is that time in ticks of
+//! the part's clock domain — `15000` on a 1 MHz `clock` — and while it runs
+//! the part answers its address with a NACK. Giving it makes the part a
+//! lazily advanced device, which needs a `clock`; it times the startup after
+//! each release of `rst` or `vcc`, after a machine reset, and at power-on
+//! (tick 0). Without it (the default) the part answers from the instant it
+//! is released, as it always answered from the start, and needs no clock.
+//! A `SOFT_RESET` write imposes no startup either way: the datasheet times
+//! only the pin and the supply.
 //!
 //! # Keys, randomness and provisioning
 //!
@@ -160,6 +198,7 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 pub use app::{
     APPLICATION_ID, MAX_COM_BUFFER, Version, algo, cmd, dtype, err, lcs, oid, public_key_der,
@@ -170,14 +209,16 @@ pub use link::{DATA_REG_LEN_MAX, PCTR_PRESENCE, fcs, frame, open, p_hash, seal};
 use crate::bus::i2c::wires::{SlaveWires, SlaveWiresState, pin as line};
 use crate::bus::i2c::{Ack, Address, Direction, I2cBus, I2cSlave, buses};
 use crate::core::device::{
-    Device, DeviceClass, Export, ExportId, PropertySpec, RealizeCtx, ResetKind,
+    Device, DeviceClass, Export, ExportId, PropertySpec, RealizeCtx, ResetKind, SinkPin,
 };
 use crate::core::entropy::EntropyMeter;
 use crate::core::error::{Error, Result};
 use crate::core::props::{Props, Value, ValueKind};
 use crate::core::rand::{Stream, derive_seed};
+use crate::core::sched::LazyHandle;
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
 use crate::core::sync::{LockRank, Mutex};
+use crate::core::wire::{FanIn, Level, Resolve, WireId, WireSink, WireSource};
 use crate::machine::realize::Instance;
 
 use app::{App, Ctx};
@@ -187,7 +228,16 @@ use link::{Link, Prl, Unwrapped};
 const CLASS_NAME: &str = "infineon.optiga";
 
 /// Bump when the snapshot layout changes.
-const STATE_VERSION: u32 = 1;
+const STATE_VERSION: u32 = 2;
+
+/// The name of the active-low reset input (datasheet Table 6, pin 9).
+pub const RST_PIN: &str = "rst";
+
+/// The name of the supply input: low is a part without power.
+pub const VCC_PIN: &str = "vcc";
+
+/// "Nothing scheduled", in the published next-event tick.
+const NO_EVENT: u64 = u64::MAX;
 
 /// The seven-bit address out of reset (SRM Table 13, `BASE_ADDR`).
 pub const DEFAULT_ADDRESS: u8 = 0x30;
@@ -305,6 +355,16 @@ struct Shared {
     provision: Provision,
     /// What the part's commands have drawn (see "The entropy meter").
     meter: Arc<EntropyMeter>,
+    /// `tSTARTUP` in ticks of the part's clock domain; 0 for none, which is
+    /// also what makes the part not lazy (see "Reset and supply").
+    startup: u64,
+    /// Domain ticks simulated, published for the scheduler.
+    ticks: AtomicU64,
+    /// The tick the startup in progress ends on, or [`NO_EVENT`].
+    next_event: AtomicU64,
+    /// The handle that knows where the domain stands; `None` until attached,
+    /// and always for a part with no startup time.
+    lazy: Mutex<Option<LazyHandle>>,
 }
 
 impl fmt::Debug for Shared {
@@ -316,7 +376,8 @@ impl fmt::Debug for Shared {
                 .field("address", &alloc::format!("{:#04x}", state.address))
                 .field("phase", &state.phase)
                 .field("open", &state.app.open)
-                .field("shielded", &state.prl.session.is_some()),
+                .field("shielded", &state.prl.session.is_some())
+                .field("held", &state.held()),
             None => s.field("state", &"<in use>"),
         };
         s.finish()
@@ -348,6 +409,21 @@ struct State {
     /// The CA public key the device certificate was signed with. Derived from
     /// the machine description; not in the snapshot.
     ca_public: [u8; 65],
+    /// `rst` is low: held in reset.
+    rst_low: bool,
+    /// `vcc` is low: no power.
+    vcc_low: bool,
+    /// The first tick the part answers on after its last startup.
+    ready_at: u64,
+    /// Domain ticks simulated.
+    ticks: u64,
+}
+
+impl State {
+    /// Held in reset by either pin.
+    fn held(&self) -> bool {
+        self.rst_low || self.vcc_low
+    }
 }
 
 fn bad(message: String) -> Error {
@@ -430,6 +506,10 @@ impl Optiga {
     ///   factory's privileges: this is how a board ships objects locked down.
     /// * `keys` — a map of key OID to `"generate"` or a 32-byte hex P-256
     ///   private key.
+    /// * `startup-ticks` — `tSTARTUP`, in ticks of the part's clock domain
+    ///   (datasheet §5.1.4: at least 15 ms, so `15000` on a 1 MHz `clock`).
+    ///   Non-zero makes the part lazily advanced, which needs a `clock`.
+    ///   Default 0: the part answers from the instant it is released.
     ///
     /// # Errors
     ///
@@ -472,6 +552,7 @@ impl Optiga {
                 keys.push((oid_key(name)?, spec));
             }
         }
+        let startup: u64 = r.or("startup-ticks", 0u64)?;
         r.finish()?;
 
         let version = Version::from_name(version_name).ok_or_else(|| {
@@ -528,6 +609,11 @@ impl Optiga {
             app: App::new(version),
             stream: Stream::new(seed),
             ca_public: [0; 65],
+            rst_low: false,
+            vcc_low: false,
+            // Power-on is a startup too (datasheet §5.1.4.1).
+            ready_at: startup,
+            ticks: 0,
         };
         let shared = Arc::new(Shared {
             state: Mutex::with_rank(LockRank::DEVICE, state),
@@ -535,7 +621,12 @@ impl Optiga {
             board_seed: seed,
             provision,
             meter: Arc::new(EntropyMeter::new()),
+            startup,
+            ticks: AtomicU64::new(0),
+            next_event: AtomicU64::new(NO_EVENT),
+            lazy: Mutex::with_rank(LockRank::WIRE, None),
         });
+        shared.publish(&shared.state.lock());
         // Manufacture once now, so a bad provisioning property is a
         // construction error rather than a realize-time surprise, and so a
         // part nobody realizes (a test) is usable.
@@ -654,6 +745,28 @@ impl Optiga {
     #[must_use]
     pub fn shielded(&self) -> bool {
         self.shared.state.lock().prl.session.is_some()
+    }
+
+    /// Whether `rst` or `vcc` holds the part in reset.
+    #[must_use]
+    pub fn held_in_reset(&self) -> bool {
+        self.shared.state.lock().held()
+    }
+
+    /// Domain ticks simulated.
+    #[must_use]
+    pub fn ticks(&self) -> u64 {
+        self.shared.ticks.load(Ordering::Relaxed)
+    }
+
+    /// Run the part until `target` domain ticks have passed in total.
+    pub fn advance_to(&self, target: u64) {
+        let mut state = self.shared.state.lock();
+        if target <= state.ticks {
+            return;
+        }
+        state.ticks = target;
+        self.shared.publish(&state);
     }
 }
 
@@ -780,8 +893,9 @@ impl Shared {
         Ok(())
     }
 
-    /// A warm reset: the `SOFT_RESET` register, the reset pin, or a power
-    /// cycle — the store survives, nothing volatile does (SRM "Warm Reset").
+    /// A warm reset: the `SOFT_RESET` register, the `rst` pin, or a power
+    /// cycle on `vcc` — the store survives, nothing volatile does (SRM "Warm
+    /// Reset").
     fn warm_reset(state: &mut State) {
         state.link = Link::new();
         state.prl.reset();
@@ -794,6 +908,70 @@ impl Shared {
         state.rbuf.clear();
         state.rpos = 0;
         state.reg = reg::DATA;
+    }
+
+    /// Publish what the scheduler may ask for without taking a lock.
+    fn publish(&self, state: &State) {
+        self.ticks.store(state.ticks, Ordering::Relaxed);
+        self.next_event.store(
+            if !state.held() && state.ready_at > state.ticks {
+                state.ready_at
+            } else {
+                NO_EVENT
+            },
+            Ordering::Relaxed,
+        );
+    }
+
+    /// Where the domain stands for an input arriving now — a pin edge, an
+    /// address on the bus — or the part's own tick without a scheduler.
+    /// `LazyHandle::input_tick`, not `sync`, for the re-entrancy reason
+    /// `atmel.at24c` gives.
+    fn now(&self, state: &State) -> u64 {
+        let handle = self.lazy.lock().clone();
+        match handle {
+            Some(handle) => handle.input_tick().max(state.ticks),
+            None => state.ticks,
+        }
+    }
+
+    /// Whether the part ignores its address: held in reset, or still
+    /// starting up (datasheet §5.1.4).
+    fn deaf(&self, state: &State) -> bool {
+        state.held() || (state.ready_at > state.ticks && self.now(state) < state.ready_at)
+    }
+
+    /// `rst` (`supply == false`) or `vcc` went to `high`. Answers whether the
+    /// part has just entered reset, so the caller can let go of the bus.
+    fn pin_changed(&self, supply: bool, high: bool) -> bool {
+        let (entered, released) = {
+            let mut state = self.state.lock();
+            let was = state.held();
+            if supply {
+                state.vcc_low = !high;
+            } else {
+                state.rst_low = !high;
+            }
+            let held = state.held();
+            if held && !was {
+                Self::warm_reset(&mut state);
+            } else if was && !held {
+                // "The first transmission may start at the earliest tSTARTUP
+                // after the rising edge of RST" (§5.1.4.2), or after
+                // power-up (§5.1.4.1).
+                let now = self.now(&state);
+                state.ready_at = now.saturating_add(self.startup);
+            }
+            self.publish(&state);
+            (held && !was, was && !held)
+        };
+        if released {
+            // A startup that began without an access to this part.
+            if let Some(handle) = self.lazy.lock().clone() {
+                handle.event_moved();
+            }
+        }
+        entered
     }
 
     /// The bytes a read of `r` hands out (Table 2-1).
@@ -929,7 +1107,7 @@ impl I2cSlave for Shared {
         let Address::Seven(a) = address else {
             return Ack::Nack;
         };
-        if a != state.address {
+        if a != state.address || self.deaf(&state) {
             return Ack::Nack;
         }
         // A repeated START ends the write before it (REP_START is not
@@ -1042,6 +1220,12 @@ impl Device for Optiga {
             // a power cycle of the whole board, after which the register
             // file's NVM is the part's and this model keeps it too.
             state.stream.rewind();
+            // A machine reset is a power-on for a part that has power.
+            if !state.held() {
+                let now = self.shared.now(&state);
+                state.ready_at = now.saturating_add(self.shared.startup);
+            }
+            self.shared.publish(&state);
         }
         self.wires.reset();
     }
@@ -1062,8 +1246,14 @@ impl Device for Optiga {
         state.prl.save(w)?;
         state.app.save(w)?;
         state.stream.save(w)?;
+        // v2: the reset pins and the startup, last so `migrations` appends.
+        let pins = (state.rst_low, state.vcc_low, state.ready_at, state.ticks);
         drop(state);
-        self.wires.snapshot().write(w)
+        self.wires.snapshot().write(w)?;
+        w.write_bool(pins.0)?;
+        w.write_bool(pins.1)?;
+        w.write_u64(pins.2)?;
+        w.write_u64(pins.3)
     }
 
     fn load(&self, r: &mut ChunkReader<'_>) -> Result<()> {
@@ -1080,11 +1270,25 @@ impl Device for Optiga {
         let rpos = r.read_u64()?;
         let link = Link::load(r)?;
         let prl = Prl::load(r)?;
+        let mut app_stream = {
+            let state = self.shared.state.lock();
+            (state.app.clone(), state.stream)
+        };
+        app_stream.0.load(r)?;
+        app_stream.1.load(r)?;
+        let bits = SlaveWiresState::read(r)?;
+        let rst_low = r.read_bool()?;
+        let vcc_low = r.read_bool()?;
+        let ready_at = r.read_u64()?;
+        let ticks = r.read_u64()?;
         {
             let mut state = self.shared.state.lock();
-            let mut app = state.app.clone();
-            app.load(r)?;
-            state.stream.load(r)?;
+            let (app, stream) = app_stream;
+            state.stream = stream;
+            state.rst_low = rst_low;
+            state.vcc_low = vcc_low;
+            state.ready_at = ready_at;
+            state.ticks = ticks;
             state.address = address;
             state.default_address = default_address;
             state.i2c_mode = i2c_mode;
@@ -1098,31 +1302,36 @@ impl Device for Optiga {
             state.link = link;
             state.prl = prl;
             state.app = app;
+            self.shared.publish(&state);
         }
-        let bits = SlaveWiresState::read(r)?;
         self.wires.restore(bits);
         Ok(())
     }
 
-    fn sink(
-        &self,
-        port: &str,
-        sources: &[crate::core::wire::WireId],
-    ) -> Option<crate::core::device::SinkPin> {
+    fn sink(&self, port: &str, sources: &[WireId]) -> Option<SinkPin> {
         match port {
-            line::SCL_NAME => Some(crate::core::device::SinkPin {
+            line::SCL_NAME => Some(SinkPin {
                 sink: self.wires.sink(line::SCL, sources),
                 line: line::SCL,
             }),
-            line::SDA_NAME => Some(crate::core::device::SinkPin {
+            line::SDA_NAME => Some(SinkPin {
                 sink: self.wires.sink(line::SDA, sources),
                 line: line::SDA,
+            }),
+            RST_PIN | VCC_PIN => Some(SinkPin {
+                sink: Arc::new(ResetPin {
+                    shared: Arc::clone(&self.shared),
+                    wires: Arc::clone(&self.wires),
+                    supply: port == VCC_PIN,
+                    inputs: FanIn::new(sources),
+                }),
+                line: 0,
             }),
             _ => None,
         }
     }
 
-    fn connect(&self, port: &str, source: crate::core::wire::WireSource) -> Result<()> {
+    fn connect(&self, port: &str, source: WireSource) -> Result<()> {
         match port {
             line::SCL_NAME => self.wires.connect(line::SCL, source),
             line::SDA_NAME => self.wires.connect(line::SDA, source),
@@ -1147,9 +1356,65 @@ impl Device for Optiga {
     fn export(&self, which: ExportId) -> Option<Export> {
         self.shared.meter.answer(which)
     }
+
+    /// Only with a startup time: then a release from reset is followed by
+    /// `tSTARTUP` the host's polls have to see.
+    fn is_lazy(&self) -> bool {
+        self.shared.startup != 0
+    }
+
+    fn current_tick(&self) -> u64 {
+        self.shared.ticks.load(Ordering::Relaxed)
+    }
+
+    fn advance_to(&self, tick: u64) {
+        Optiga::advance_to(self, tick);
+    }
+
+    fn next_event_tick(&self) -> Option<u64> {
+        match self.shared.next_event.load(Ordering::Relaxed) {
+            NO_EVENT => None,
+            tick => Some(tick),
+        }
+    }
+
+    fn attach_lazy(&self, handle: LazyHandle) {
+        *self.shared.lazy.lock() = Some(handle);
+    }
 }
 
 impl Instance for Optiga {}
+
+/// The `rst` or `vcc` input. Both read high with nothing driving them — the
+/// pull-up on RST (datasheet Table 6), a part with power — so the sources
+/// resolve wired-AND, whose idle level is high.
+struct ResetPin {
+    shared: Arc<Shared>,
+    wires: Arc<SlaveWires>,
+    /// `vcc` rather than `rst`.
+    supply: bool,
+    inputs: FanIn,
+}
+
+impl fmt::Debug for ResetPin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OptigaResetPin")
+            .field("pin", &if self.supply { VCC_PIN } else { RST_PIN })
+            .finish_non_exhaustive()
+    }
+}
+
+impl WireSink for ResetPin {
+    fn set_level(&self, src: WireId, _line: u32, level: Level) {
+        self.inputs.set(src, level);
+        let high = self.inputs.resolve(Resolve::And).is_high();
+        if self.shared.pin_changed(self.supply, high) {
+            // A part in reset drives nothing: let go of SDA, outside the
+            // state lock (the release reaches the bus's other sinks).
+            self.wires.reset();
+        }
+    }
+}
 
 /// The `infineon.optiga` device class.
 pub static OPTIGA_CLASS: DeviceClass = DeviceClass {
@@ -1219,6 +1484,13 @@ pub static OPTIGA_CLASS: DeviceClass = DeviceClass {
             required: false,
             summary: "key OID -> \"generate\" or a hex P-256 private key",
         },
+        PropertySpec {
+            name: "startup-ticks",
+            kind: ValueKind::Uint,
+            required: false,
+            summary: "tSTARTUP after power-on or a release of rst/vcc, in clock-domain ticks \
+                      (15 ms; default 0, which needs no clock)",
+        },
     ],
     construct: |props| Ok(Box::new(Optiga::new(props)?)),
 };
@@ -1241,6 +1513,27 @@ pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
     bindings.bind(CLASS_NAME, |props| Ok(Arc::new(Optiga::new(props)?)))
 }
 
+/// Register the snapshot steps that carry an older `infineon.optiga` chunk
+/// forward.
+///
+/// v1 -> v2 appends the reset pins and the startup: neither pin low, the
+/// part ready since tick 0, which is what a v1 build's part — with no pins
+/// and no startup — always was.
+///
+/// # Errors
+///
+/// [`Error::State`] if a step is already registered for this class.
+pub fn migrations(migrations: &mut crate::core::state::Migrations) -> Result<()> {
+    migrations.register(CLASS_NAME, 1, |r, out| {
+        let body = r.take(r.remaining())?;
+        out.extend_from_slice(body);
+        out.write_bool(false)?;
+        out.write_bool(false)?;
+        out.write_u64(0)?;
+        out.write_u64(0)
+    })
+}
+
 /// What the validator should know about `infineon.optiga`.
 #[must_use]
 pub fn schema() -> crate::machine::validate::ClassSchema {
@@ -1256,6 +1549,9 @@ pub fn schema() -> crate::machine::validate::ClassSchema {
         .prop(PropSchema::new("objects", ValueKind::Map))
         .prop(PropSchema::new("metadata", ValueKind::Map))
         .prop(PropSchema::new("keys", ValueKind::Map))
+        .prop(PropSchema::new("startup-ticks", ValueKind::Uint))
         .port(line::SCL_NAME, PortDir::InOut)
         .port(line::SDA_NAME, PortDir::InOut)
+        .port(RST_PIN, PortDir::In)
+        .port(VCC_PIN, PortDir::In)
 }

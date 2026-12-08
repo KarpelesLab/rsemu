@@ -1626,3 +1626,230 @@ fn a_debugger_peek_moves_nothing() {
     assert_eq!(bus.read(Ack::Nack), 0x15);
     bus.stop();
 }
+
+// ---------------------------------------------------------------------------
+// The reset pin and the supply (datasheet §5.1.4)
+// ---------------------------------------------------------------------------
+
+/// The driver every pin test uses.
+const PIN_SOURCE: WireId = WireId(1);
+
+fn pin(dev: &Optiga, name: &str) -> Arc<dyn WireSink> {
+    dev.sink(name, &[PIN_SOURCE]).expect("the pin exists").sink
+}
+
+fn drive(p: &Arc<dyn WireSink>, high: bool) {
+    p.set_level(PIN_SOURCE, 0, if high { Level::High } else { Level::Low });
+}
+
+/// Whether the part acknowledges its address.
+fn acks(bus: &I2cBus) -> bool {
+    let ack = bus.start(Address::Seven(DEFAULT_ADDRESS), Direction::Write);
+    bus.stop();
+    ack == Ack::Ack
+}
+
+/// What a host that has just reset the part does (issue #221): a fresh
+/// master, `DATA_REG_LEN`, then `OpenApplication` as frame 0.
+fn fresh_open(bus: &I2cBus) -> Host<'_> {
+    let mut h = Host::new(bus);
+    h.reg_write(reg::DATA_REG_LEN, &[0x01, 0x15]);
+    let mut packet = vec![0x00, 0xf0, 0x00];
+    packet.extend_from_slice(&(APPLICATION_ID.len() as u16).to_be_bytes());
+    packet.extend_from_slice(&APPLICATION_ID);
+    h.send_packet(&packet);
+    h
+}
+
+#[test]
+fn a_fresh_frame_zero_without_a_reset_is_a_repeat() {
+    let (_dev, bus) = plain();
+    Host::new(&bus).open_application();
+    let h = fresh_open(&bus);
+    // §3: not the next frame number, so the last ACK again and no answer.
+    let f = h.read_frame();
+    assert_eq!(f[0] & 0x80, 0x80, "a control frame, not the response");
+    assert_eq!(f.len(), 5);
+}
+
+#[test]
+fn a_reset_pulse_starts_a_fresh_link_with_the_application_closed() {
+    let (dev, bus) = plain();
+    let mut h = Host::new(&bus);
+    h.open_application();
+    h.reg_write(reg::DATA_REG_LEN, &[0x00, 0x40]);
+    let rst = pin(&dev, RST_PIN);
+    drive(&rst, false);
+    assert!(dev.held_in_reset());
+    drive(&rst, true);
+    assert!(!dev.held_in_reset());
+
+    // Power-on state: DATA_REG_LEN back to its default, nothing waiting, the
+    // application closed.
+    let h = Host::new(&bus);
+    assert_eq!(h.reg_read(reg::DATA_REG_LEN, 2), [0x01, 0x15]);
+    assert_eq!(h.state(), (STATE_SOFT_RESET, 0));
+    let mut h = Host::new(&bus);
+    assert_eq!(h.apdu(0x81, 0x00, &[0xe0, 0xc2]).0, 0xff, "closed");
+
+    // And the sequence of the issue, after another pulse, is answered.
+    drive(&rst, false);
+    drive(&rst, true);
+    let mut h = fresh_open(&bus);
+    let packet = h.take_data();
+    assert_eq!(&packet[1..], &[0x00, 0x00, 0x00, 0x00], "OpenApplication");
+}
+
+#[test]
+fn the_supply_is_a_power_cycle() {
+    let (dev, bus) = plain();
+    let mut h = Host::new(&bus);
+    h.open_application();
+    assert_eq!(h.apdu(0x82, 0x00, &[0xf1, 0xd9, 0x00, 0x00, 0x77]).0, 0);
+    let vcc = pin(&dev, VCC_PIN);
+    drive(&vcc, false);
+    assert!(!acks(&bus), "no power, no ACK");
+    drive(&vcc, true);
+    let mut h = fresh_open(&bus);
+    assert_eq!(h.take_data()[1], 0x00);
+    assert_eq!(h.apdu(0x81, 0x00, &[0xf1, 0xd9]).1, [0x77], "NVM kept");
+}
+
+#[test]
+fn a_part_held_in_reset_acknowledges_nothing() {
+    let (dev, bus) = plain();
+    assert!(acks(&bus));
+    let rst = pin(&dev, RST_PIN);
+    drive(&rst, false);
+    assert!(!acks(&bus));
+    assert_eq!(
+        bus.start(Address::Seven(DEFAULT_ADDRESS), Direction::Read),
+        Ack::Nack
+    );
+    bus.stop();
+    // Both pins hold it; it comes back only when both let go.
+    let vcc = pin(&dev, VCC_PIN);
+    drive(&vcc, false);
+    drive(&rst, true);
+    assert!(!acks(&bus));
+    drive(&vcc, true);
+    assert!(acks(&bus), "no startup time asked for: answers at once");
+}
+
+#[test]
+fn startup_ticks_hold_off_the_first_transmission() {
+    let (dev, bus) = build(
+        Props::new()
+            .with("seed", Value::Uint(7))
+            .with("startup-ticks", Value::Uint(15_000)),
+    );
+    assert!(dev.is_lazy());
+    // Power-on (§5.1.4.1).
+    assert_eq!(dev.next_event_tick(), Some(15_000));
+    assert!(!acks(&bus));
+    dev.advance_to(14_999);
+    assert!(!acks(&bus));
+    dev.advance_to(15_000);
+    assert_eq!(dev.next_event_tick(), None);
+    assert!(acks(&bus));
+
+    // A pulse at 20 000 (§5.1.4.2): tSTARTUP from the rising edge.
+    dev.advance_to(20_000);
+    let rst = pin(&dev, RST_PIN);
+    drive(&rst, false);
+    dev.advance_to(30_000);
+    assert_eq!(dev.next_event_tick(), None, "nothing runs while held");
+    drive(&rst, true);
+    assert_eq!(dev.next_event_tick(), Some(45_000));
+    dev.advance_to(44_999);
+    assert!(!acks(&bus));
+    dev.advance_to(45_000);
+    Host::new(&bus).open_application();
+
+    // A SOFT_RESET write imposes none.
+    Host::new(&bus).reg_write(reg::SOFT_RESET, &[0x00, 0x00]);
+    assert!(acks(&bus));
+}
+
+#[test]
+fn reset_pins_round_trip_through_a_snapshot() {
+    let props = || {
+        Props::new()
+            .with("seed", Value::Uint(7))
+            .with("startup-ticks", Value::Uint(100))
+    };
+    let (dev, bus) = build(props());
+    dev.advance_to(100);
+    Host::new(&bus).open_application();
+    let vcc = pin(&dev, VCC_PIN);
+    drive(&vcc, false);
+    dev.advance_to(250);
+
+    // Held in reset.
+    let bytes = save(&dev);
+    let (other, bus2) = build(props());
+    restore(&other, &bytes);
+    assert_eq!(save(&other), bytes, "an identical chunk");
+    assert!(other.held_in_reset());
+    assert_eq!(other.ticks(), 250);
+    assert!(!acks(&bus2));
+
+    // Mid-startup.
+    drive(&vcc, true);
+    let bytes = save(&dev);
+    let (other, bus2) = build(props());
+    restore(&other, &bytes);
+    assert_eq!(save(&other), bytes, "an identical chunk");
+    assert!(!other.held_in_reset());
+    assert_eq!(other.next_event_tick(), Some(350));
+    assert!(!acks(&bus2));
+    other.advance_to(350);
+    let mut h = fresh_open(&bus2);
+    assert_eq!(h.take_data()[1], 0x00, "a fresh link after the snapshot");
+}
+
+#[test]
+fn a_v1_chunk_migrates_to_a_part_out_of_reset() {
+    let (dev, bus) = plain();
+    Host::new(&bus).open_application();
+    let v2 = save(&dev);
+    let payload = {
+        let reader = StateReader::new(&v2).unwrap();
+        let chunk = reader
+            .load(
+                "optiga",
+                OPTIGA_CLASS.name,
+                OPTIGA_CLASS.version,
+                &Migrations::new(),
+            )
+            .unwrap();
+        // v1 is v2 without its last two bools and two u64s.
+        let data = chunk.data();
+        data[..data.len() - 18].to_vec()
+    };
+    let mut shape = MachineShape::new();
+    shape.add_device("optiga", OPTIGA_CLASS.name).unwrap();
+    let mut w = StateWriter::new(shape);
+    w.chunk("optiga", OPTIGA_CLASS.name, 1)
+        .unwrap()
+        .write_all(&payload)
+        .unwrap();
+    let v1 = w.to_vec().unwrap();
+
+    let mut migrations = Migrations::new();
+    super::migrations(&mut migrations).unwrap();
+    let (other, bus2) = plain();
+    let reader = StateReader::new(&v1).unwrap();
+    let chunk = reader
+        .load(
+            "optiga",
+            OPTIGA_CLASS.name,
+            OPTIGA_CLASS.version,
+            &migrations,
+        )
+        .unwrap();
+    other.load(&mut chunk.reader()).unwrap();
+    assert_eq!(save(&other), v2, "the same part as v2 saved it");
+    assert!(!other.held_in_reset());
+    assert!(acks(&bus2));
+}

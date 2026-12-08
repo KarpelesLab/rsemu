@@ -73,6 +73,8 @@ pub fn register(c: &mut crate::machine::Catalog) -> crate::core::Result<()> {
         crate::dev::atmel::atecc::migrations(c.migrations_mut())?;
         #[cfg(feature = "dev-st25dv")]
         crate::dev::st25dv::migrations(c.migrations_mut())?;
+        #[cfg(feature = "dev-optiga")]
+        crate::dev::infineon::optiga::migrations(c.migrations_mut())?;
         machines::register(c)?;
         Ok(())
     })
