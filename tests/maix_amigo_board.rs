@@ -155,7 +155,9 @@ fn spi0_in_octal_frames_draws_into_the_ili9486_with_d_cx_on_gpiohs() {
 
     // MaixPy's sequence, cut to what makes a picture, then Krux's portrait
     // orientation: `lcd.mirror(True)` + `lcd.rotation(1)` + `bgr_to_rgb` is
-    // MADCTL 48h (`MX`, `BGR`), and `INVON` for the Amigo's IPS glass.
+    // MADCTL 48h (`MX`, `BGR`), and `INVON` for the Amigo's IPS glass. Krux
+    // also mirrors its coordinates ("Mirror X Coordinates", on by default):
+    // a 16-pixel-wide element meant for x = 0 is addressed at 320 - 0 - 16.
     command(&mut m, 0x01, &[]); // SWRESET
     command(&mut m, 0xf8, &[0x21, 0x04]); // a manufacturer command: stored
     command(&mut m, 0x11, &[]); // SLPOUT
@@ -163,30 +165,57 @@ fn spi0_in_octal_frames_draws_into_the_ili9486_with_d_cx_on_gpiohs() {
     command(&mut m, 0x36, &[0x48]); // MADCTL
     command(&mut m, 0x21, &[]); // INVON
     command(&mut m, 0x29, &[]); // DISPON
-    command(&mut m, 0x2a, &[0, 0, 0, 15]); // CASET 0..15
+    command(&mut m, 0x2a, &[1, 0x30, 1, 0x3f]); // CASET 304..319
     command(&mut m, 0x2b, &[0, 0, 0, 7]); // PASET 0..7
     command(&mut m, 0x2c, &[]); // RAMWR
     // `tft_write_half`: 16-bit frames, the first the 16-bit "address" phase.
     // Red, F800h, most significant byte first on the bus.
     transfer(&mut m, false, 16, &[0xf800; 16 * 8]);
-    // And one more row, green, continuing where the window wrapped to: a
-    // `RAMWRC` into rows 0 again would land on the red, so open row 8.
+    // And one more row, continuing where the window wrapped to: a `RAMWRC`
+    // into rows 0 again would land on the red, so open row 8. Blue first,
+    // then green, so which end is which shows.
     command(&mut m, 0x2b, &[0, 8, 0, 8]);
     command(&mut m, 0x2c, &[]);
-    transfer(&mut m, false, 16, &[0x07e0; 16]);
+    let mut row = vec![0x07e0; 16];
+    row[0] = 0x001f;
+    transfer(&mut m, false, 16, &row);
 
     let mut surface = Surface::new(PixelFormat::RGB888, 320, 480);
     picture.capture(&mut surface);
-    // Upright: `MX` against the mirrored module, `BGR` against its filter,
-    // `INVON` against its normally-black glass. Five bits of red widen to
-    // six with a zero below (3Eh), and six to eight by replication.
+    // Where Krux meant it, and upright: `MX` reverses the pixels within the
+    // window it leaves in place, against the mirrored module; `BGR` against
+    // its filter, `INVON` against its normally-black glass. Five bits of red
+    // widen to six with a zero below (3Eh), and six to eight by replication.
     let red = [0xfb, 0, 0];
     assert_eq!(surface.get(0, 0), Some(red));
     assert_eq!(surface.get(15, 7), Some(red));
     assert_eq!(surface.get(16, 0), Some([0, 0, 0]));
-    assert_eq!(surface.get(0, 8), Some([0, 0xff, 0]));
+    assert_eq!(surface.get(304, 0), Some([0, 0, 0]));
+    assert_eq!(
+        surface.get(0, 8),
+        Some([0, 0, 0xfb]),
+        "the first pixel sent, on the left"
+    );
+    assert_eq!(surface.get(1, 8), Some([0, 0xff, 0]));
     assert_eq!(surface.get(15, 8), Some([0, 0xff, 0]));
     assert_eq!(surface.get(0, 9), Some([0, 0, 0]));
+}
+
+#[test]
+fn a_touch_on_the_glass_reads_back_where_krux_laid_the_element_out() {
+    // Krux compares the point it reads with its layout as laid out — before
+    // "Mirror X Coordinates" — and the panel puts that layout back where it
+    // was laid out, so a finger at glass x reads x.
+    let (mut m, options) = board();
+    let touch = rsemu::dev::ft6x06::touch::get(&options.realize.hosts, "touch")
+        .unwrap()
+        .expect("the touch panel");
+    touch.press(12, 400);
+    run(&mut m, 1000);
+    assert_eq!(touch.contact(0), Some((12, 400)));
+    touch.press(300, 30);
+    run(&mut m, 1000);
+    assert_eq!(touch.contact(0), Some((300, 30)));
 }
 
 #[test]

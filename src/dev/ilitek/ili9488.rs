@@ -190,7 +190,9 @@
 //! `MADCTL` turns the *window*, not the picture (§5.2.30): `MV` exchanges the
 //! two axes, then `MX` and `MY` reverse them, and each pixel is mapped into one
 //! physical array as it is written. `BGR` (bit 3) is applied on the way out
-//! instead, so `RAMRD` hands back what `RAMWR` put in.
+//! instead, so `RAMRD` hands back what `RAMWR` put in. What `MX` and `MY`
+//! reverse an axis *across* — all of frame memory, or the window — is the
+//! `address-order` property, below.
 //!
 //! `COLMOD` `66h` takes `R[7:2] G[7:2] B[7:2]` in three bytes, the low two
 //! bits of each ignored (§5.2.34). A `COLMOD` whose low three bits are `5` is
@@ -294,6 +296,38 @@
 //! host's view; the Sipeed Maix Amigo's glass is one (`machines/maix-amigo.machine`
 //! has the evidence). Unlike the colour [`Filter`], `MADCTL` has nothing to
 //! cancel it against: a driver that wants an upright picture sets `MX`.
+//!
+//! # `MX` and `MY` within the window (`address-order`)
+//!
+//! The ILI9486 data sheet puts the address-order bits *in front of* the
+//! window: §9.3 ("MCU to memory write/read direction") draws `CASET` and
+//! `PASET` going through a "Virtual Physical Pointer Translator", and its table
+//! directs the column pointer, with `MX` set, "to (319-Physical Column
+//! Pointer)" (`MY`: "479-Physical Page Pointer"; with `MV` the two swap). A
+//! window at columns `x..x+w-1` therefore lands at `319-x-w+1..319-x`, its
+//! pixels right to left: the whole picture mirrors, position and content
+//! alike. §8.2.28 says no more than "these 3 bits control MPU to memory
+//! write/read direction". That is `address-order = "frame"`, the default, and
+//! what every board here but one gets.
+//!
+//! `address-order = "window"` is the other reading of "direction": the counter
+//! starts at the window's far edge and runs back, and the window itself stays
+//! where `CASET`/`PASET` put it — pointer `p` in `[start, end]` lands on
+//! `start + end - p`. A full-screen window looks the same either way; only a
+//! partial one tells them apart. It exists for the Sipeed Maix Amigo, whose
+//! panels do not all behave alike: Krux's Amigo build sets `MX` *and* draws
+//! every element at `width - x - w` ("Mirror X Coordinates", on by default),
+//! and its troubleshooting guide has owners whose buttons come out "in the
+//! wrong order" turn that off. Under the data sheet's reading, with the
+//! Amigo's mirrored module, that default would put every element at the
+//! mirrored place — and no fitting of the module makes it right, because
+//! the data sheet's `MX` mirrors position and pixel order together. Reversing
+//! the pixels within an unmoved window, on a mirrored module, is the one
+//! model that shows Krux's defaults as Krux's authors and its users see them:
+//! text upright, `Esc` left of `Go`. The owners for whom it is wrong have the
+//! other kind of panel, the data sheet's. `MY` is taken to behave as `MX`
+//! does: Krux mirrors its landscape drawing with `MY` (under `MV`) and the
+//! same `width - x - w`.
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
@@ -595,6 +629,47 @@ impl Filter {
     pub const NAMES: &'static [&'static str] = &["rgb", "bgr"];
 }
 
+/// What `MADCTL`'s address-order bits, `MX` and `MY`, reflect a pointer
+/// across. See the module docs, *`MX` and `MY` within the window*.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum AddressOrder {
+    /// The data sheet's (ILI9486 §9.3, its table and the "Virtual Physical
+    /// Pointer Translator" figure): a mirrored pointer `p` is directed to
+    /// `319 - p` or `479 - p`, so the window moves to the far side of frame
+    /// memory and its pixels run backwards.
+    #[default]
+    Frame,
+    /// The counter runs from the window's far edge back to its near one, and
+    /// the window stays where `CASET`/`PASET` put it: pointer `p` in
+    /// `[start, end]` is directed to `start + end - p`.
+    Window,
+}
+
+impl AddressOrder {
+    /// The spelling a machine description writes.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<AddressOrder> {
+        match name {
+            "frame" => Some(AddressOrder::Frame),
+            "window" => Some(AddressOrder::Window),
+            _ => None,
+        }
+    }
+
+    /// The spelling a machine description writes.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            AddressOrder::Frame => "frame",
+            AddressOrder::Window => "window",
+        }
+    }
+
+    /// Every spelling, for the validator.
+    pub const NAMES: &'static [&'static str] = &["frame", "window"];
+}
+
 // ---------------------------------------------------------------------------
 // Registers
 // ---------------------------------------------------------------------------
@@ -744,7 +819,13 @@ impl Answer {
     ///
     /// Takes the pointer rather than the state so that [`SpiSlave::peek`] can
     /// run it on copies: nothing here touches frame memory or a register.
-    fn shift(&mut self, ram: &[u8], regs: &Registers, pointer: &mut (u16, u16)) -> Option<bool> {
+    fn shift(
+        &mut self,
+        ram: &[u8],
+        regs: &Registers,
+        order: AddressOrder,
+        pointer: &mut (u16, u16),
+    ) -> Option<bool> {
         if self.len == 0 {
             if !self.streaming {
                 return None;
@@ -752,7 +833,7 @@ impl Answer {
             // Three bytes a pixel, each channel's six bits in `[7:2]`, whatever
             // `COLMOD` says about writes. A pointer outside frame memory reads
             // as nothing lit.
-            let pixel = memory_index(regs.madctl, *pointer)
+            let pixel = memory_index(regs, order, *pointer)
                 .map_or([0u8; 3], |at| [ram[at], ram[at + 1], ram[at + 2]]);
             self.bits = (u32::from(pixel[0]) << 18)
                 | (u32::from(pixel[1]) << 10)
@@ -810,10 +891,11 @@ struct State {
     /// The parameters of the commands this model drops, by command: the
     /// first [`STORED_MAX`] bytes of the last time each was sent.
     stored: BTreeMap<u8, Vec<u8>>,
-    /// Which part, and which interface: construction properties, so neither
-    /// is saved.
+    /// Which part, which interface, and what `MX`/`MY` reflect across:
+    /// construction properties, so none is saved.
     variant: Variant,
     interface: Interface,
+    order: AddressOrder,
 }
 
 impl fmt::Debug for Shared {
@@ -844,13 +926,15 @@ impl Ili9488 {
     /// * `glass` — `normally-white` (the default) or `normally-black`, the
     ///   latter on an ILI9486 only.
     /// * `mirror` — the module shows frame memory's columns right to left.
+    /// * `address-order` — `frame` (the default) or `window`: what `MADCTL`'s
+    ///   `MX` and `MY` reflect a pointer across ([`AddressOrder`]).
     /// * `bus`, `cs` — the named SPI bus and chip select, for a board whose
     ///   controller carries whole words rather than driving the pins.
     ///
     /// # Errors
     ///
     /// [`Error::Property`] for an unknown property; [`Error::Config`] for an
-    /// unknown variant, interface, filter order or glass, a normally-black
+    /// unknown variant, interface, filter order, glass or address order, a normally-black
     /// ILI9488, or a chip select out of range.
     pub fn new(props: &Props) -> Result<Ili9488> {
         let mut r = props.reader();
@@ -859,6 +943,7 @@ impl Ili9488 {
         let filter_name = r.or("filter", String::from("rgb"))?;
         let glass_name = r.or("glass", String::from(Glass::NormallyWhite.name()))?;
         let mirror = r.or("mirror", false)?;
+        let order_name = r.or("address-order", String::from(AddressOrder::Frame.name()))?;
         let bus_name = r.optional_str("bus")?.map(String::from);
         let cs: u64 = r.or("cs", 0)?;
         r.finish()?;
@@ -889,6 +974,12 @@ impl Ili9488 {
             bad(alloc::format!(
                 "`glass` is `{glass_name}`; a module's glass is one of {:?}",
                 Glass::NAMES
+            ))
+        })?;
+        let order = AddressOrder::from_name(&order_name).ok_or_else(|| {
+            bad(alloc::format!(
+                "`address-order` is `{order_name}`; `MX` and `MY` reflect across one of {:?}",
+                AddressOrder::NAMES
             ))
         })?;
         if glass == Glass::NormallyBlack && variant == Variant::Ili9488 {
@@ -937,6 +1028,7 @@ impl Ili9488 {
                     stored: BTreeMap::new(),
                     variant,
                     interface,
+                    order,
                 },
             ),
             filter,
@@ -983,6 +1075,12 @@ impl Ili9488 {
     #[must_use]
     pub fn glass(&self) -> Glass {
         self.shared.glass
+    }
+
+    /// What `MADCTL`'s `MX` and `MY` reflect a pointer across.
+    #[must_use]
+    pub fn address_order(&self) -> AddressOrder {
+        self.shared.state.lock().order
     }
 
     /// The modelled registers, as they stand.
@@ -1046,29 +1144,40 @@ impl Ili9488 {
 // The bit machine and the command interpreter
 // ---------------------------------------------------------------------------
 
-/// Where window coordinate `at` lands in frame memory, per `MADCTL` (§5.2.30),
-/// as a byte index.
-fn memory_index(madctl: u8, at: (u16, u16)) -> Option<usize> {
+/// Where window coordinate `at` lands in frame memory, per `MADCTL` (§5.2.30;
+/// ILI9486 §9.3) and the part's [`AddressOrder`], as a byte index.
+fn memory_index(regs: &Registers, order: AddressOrder, at: (u16, u16)) -> Option<usize> {
+    let madctl = regs.madctl;
     // `MV` exchanges the axes *before* the mirrors, which is what makes a
-    // landscape driver's `CASET 0..479` address physical pages.
-    let (a, b) = if madctl & MADCTL_MV != 0 {
-        (u32::from(at.1), u32::from(at.0))
+    // landscape driver's `CASET 0..479` address physical pages. Each physical
+    // axis keeps the window its pointer came from, for `AddressOrder::Window`.
+    let ((a, a_window), (b, b_window)) = if madctl & MADCTL_MV != 0 {
+        ((at.1, regs.page), (at.0, regs.column))
     } else {
-        (u32::from(at.0), u32::from(at.1))
+        ((at.0, regs.column), (at.1, regs.page))
     };
-    if a >= WIDTH || b >= HEIGHT {
-        return None;
-    }
+    let reflect = |p: u16, window: (u16, u16), size: u32| -> Option<u32> {
+        let p = u32::from(p);
+        match order {
+            AddressOrder::Frame => (p < size).then(|| size - 1 - p),
+            // A pointer is always inside its window, so this cannot go
+            // negative; `checked_sub` keeps a malformed window from wrapping.
+            AddressOrder::Window => (u32::from(window.0) + u32::from(window.1)).checked_sub(p),
+        }
+    };
     let px = if madctl & MADCTL_MX != 0 {
-        WIDTH - 1 - a
+        reflect(a, a_window, WIDTH)?
     } else {
-        a
+        u32::from(a)
     };
     let py = if madctl & MADCTL_MY != 0 {
-        HEIGHT - 1 - b
+        reflect(b, b_window, HEIGHT)?
     } else {
-        b
+        u32::from(b)
     };
+    if px >= WIDTH || py >= HEIGHT {
+        return None;
+    }
     Some(((py as usize) * (WIDTH as usize) + px as usize) * 3)
 }
 
@@ -1101,7 +1210,9 @@ impl State {
             return;
         }
         let mut pointer = self.pointer;
-        let bit = self.answer.shift(&self.ram, &self.regs, &mut pointer);
+        let bit = self
+            .answer
+            .shift(&self.ram, &self.regs, self.order, &mut pointer);
         self.pointer = pointer;
         self.sda = bit.map_or(Level::High, Level::from_bool);
     }
@@ -1392,7 +1503,7 @@ impl State {
 
     /// One whole pixel, six bits a channel, at the pointer; then on.
     fn store_pixel(&mut self, pixel: [u8; 3]) {
-        if let Some(at) = memory_index(self.regs.madctl, self.pointer) {
+        if let Some(at) = memory_index(&self.regs, self.order, self.pointer) {
             self.ram[at..at + 3].copy_from_slice(&pixel);
             self.touch();
         }
@@ -1575,7 +1686,7 @@ impl SpiSlave for Shared {
         let mut word = 0u32;
         for _ in 0..WORD_BITS {
             let bit = answer
-                .shift(&state.ram, &state.regs, &mut pointer)
+                .shift(&state.ram, &state.regs, state.order, &mut pointer)
                 .unwrap_or(true);
             word = (word << 1) | u32::from(bit);
         }
@@ -1864,6 +1975,14 @@ pub static ILI9488_CLASS: DeviceClass = DeviceClass {
             summary: "the module shows frame memory's columns right to left",
         },
         PropertySpec {
+            name: "address-order",
+            kind: ValueKind::Str,
+            required: false,
+            summary: "frame (default, the data sheet's: MX/MY reflect a pointer across frame \
+                      memory) or window (they reverse the counter within the window, which \
+                      stays where CASET/PASET put it)",
+        },
+        PropertySpec {
             name: "bus",
             kind: ValueKind::Str,
             required: false,
@@ -1921,6 +2040,7 @@ pub fn schema() -> crate::machine::validate::ClassSchema {
         .prop(PropSchema::new("filter", ValueKind::Str).values(Filter::NAMES))
         .prop(PropSchema::new("glass", ValueKind::Str).values(Glass::NAMES))
         .prop(PropSchema::new("mirror", ValueKind::Bool))
+        .prop(PropSchema::new("address-order", ValueKind::Str).values(AddressOrder::NAMES))
         .prop(PropSchema::new("bus", ValueKind::Str))
         .prop(PropSchema::new("cs", ValueKind::Uint).range(0, MAX_CHIP_SELECTS as u64 - 1))
         .port(spi_pin::SCK_NAME, PortDir::In)

@@ -56,7 +56,7 @@ machine "maix-amigo" extends "k210-soc" {
   #
   # MaixPy's Amigo config names the controller `lcd_type: 1`, its
   # `LCD_TYPE_ILI9486`, 320 x 480 of glass driven landscape (`dir: 40`, which
-  # is MADCTL 28h: `MV` and `BGR`). Three facts about the module, from the
+  # is MADCTL 28h: `MV` and `BGR`). Four facts about the module, from the
   # firmware that runs on real ones, are properties here:
   #
   # * `filter = "bgr"`: every configuration MaixPy and Krux ship for the
@@ -70,13 +70,26 @@ machine "maix-amigo" extends "k210-soc" {
   #   `[?]`. `-p lcd-glass=normally-white` is the other.
   # * `mirror = true`: Krux draws the Amigo in portrait with `lcd.mirror(True)`
   #   — MADCTL `MX` (48h with `BGR`) — and its text is upright on the glass,
-  #   so the module shows frame memory's columns right to left. (MaixPy's
-  #   unmirrored landscape `dir` therefore shows a mirrored picture here.)
+  #   so the module shows frame memory's columns right to left. MaixPy's
+  #   landscape `dir` 28h agrees: `MV` alone transposes, which only a
+  #   mirrored module turns into a rotation rather than a mirror image.
+  # * `address-order = "window"`: Krux also draws every element at
+  #   `width - x - w` ("Mirror X Coordinates", on by default), so on the
+  #   panels its defaults are right for, `MX` reverses the pixels within the
+  #   window and leaves the window where it was addressed — not the data
+  #   sheet's §9.3, where the window moves to `319 - x` too and no fitting of
+  #   the module would show those defaults with text upright and `Esc` left
+  #   of `Go`. Krux's troubleshooting guide has owners whose buttons come out
+  #   in the wrong order turn the setting off: those have the data sheet's
+  #   kind, `-p lcd-address-order=frame` (src/dev/ilitek/ili9488.rs has the
+  #   reasoning).
   param lcd-glass = "normally-black"
+  param lcd-address-order = "window"
 
   object lcd "ilitek.ili9488" {
     variant = "ili9486", interface = "i8080-8"
     filter = "bgr", glass = lcd-glass, mirror = true
+    address-order = lcd-address-order
     bus = "spi0", cs = 3
   }
   wire fpioa.io38 -> lcd.dc
@@ -97,12 +110,13 @@ machine "maix-amigo" extends "k210-soc" {
   #
   # A FocalTech FT6x36 at 0x38 on the same bus (Krux's `ft6x36.py`), over the
   # 320 x 480 glass. Its `INT` reaches IO33, open drain, pulled up as Krux
-  # configures the pad. Krux's `flipped_x` setting (on by default) mirrors
-  # its layout so that it lines up with the touch panel's X, which says the
-  # panel reports X from the other edge from the picture's: `mirror-x` `[?]`.
+  # configures the pad. Krux compares the point it reads with its layout as
+  # laid out, before "Mirror X Coordinates" moves anything, and that setting
+  # puts the layout back where it was laid out on the glass (above); so the
+  # panel reports X from the glass's left edge, as the picture runs `[?]`.
   object clk_touch "clock" { clock = xtal / 26 }
   object touch "focaltech.ft6x06" {
-    bus = "i2c0", clock = clk_touch, width = 320, height = 480, mirror-x = true
+    bus = "i2c0", clock = clk_touch, width = 320, height = 480
   }
   wire touch.int -> fpioa.io33 { pull = "up" }
 

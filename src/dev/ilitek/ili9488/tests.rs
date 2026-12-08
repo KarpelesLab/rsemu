@@ -824,6 +824,7 @@ fn a_description_that_cannot_be_a_module_is_refused() {
     assert!(bad(&[("filter", Value::from("grb"))]).contains("filter"));
     assert!(bad(&[("cs", Value::from(8u64))]).contains("chip select"));
     assert!(bad(&[("width", Value::from(240u64))]).contains("width"));
+    assert!(bad(&[("address-order", Value::from("page"))]).contains("address-order"));
 }
 
 #[test]
@@ -1278,6 +1279,102 @@ fn a_mirrored_module_shows_the_columns_right_to_left() {
     send8(&dev, &dc, RAMWR, &[0xfc, 0, 0]);
     assert_eq!(dev.memory_pixel(WIDTH - 1, 7), Some([0x3f, 0, 0]));
     assert_eq!(seen(&dev, 0, 7), [0xff, 0, 0]);
+}
+
+/// Three pixels — red, green, blue — into window columns `x..x+2` of page
+/// 9 under `madctl`: an asymmetric row whose position and order both show.
+fn rgb_row(dev: &Ili9488, madctl: u8, x: u16) {
+    send(dev, MADCTL, &[madctl]);
+    window(dev, (x, x + 2), (9, 9));
+    send(dev, RAMWR, &[0xfc, 0, 0, 0, 0xfc, 0, 0, 0, 0xfc]);
+}
+
+const R: Option<[u8; 3]> = Some([0x3f, 0, 0]);
+const G: Option<[u8; 3]> = Some([0, 0x3f, 0]);
+const B: Option<[u8; 3]> = Some([0, 0, 0x3f]);
+
+#[test]
+fn by_the_data_sheet_mx_moves_the_window_and_reverses_its_pixels() {
+    // ILI9486 §9.3: with `MX`, column pointer p goes to 319 - p.
+    let dev = tft();
+    assert_eq!(dev.address_order(), AddressOrder::Frame);
+    rgb_row(&dev, MADCTL_MX, 10);
+    let row: Vec<_> = (307..=309).map(|x| dev.memory_pixel(x, 9)).collect();
+    assert_eq!(row, [B, G, R]);
+    assert_eq!(
+        dev.memory_pixel(10, 9),
+        Some([0; 3]),
+        "nothing where it was addressed"
+    );
+}
+
+#[test]
+fn a_window_address_order_reverses_the_pixels_and_keeps_the_window() {
+    let dev = build(&[("address-order", Value::from("window"))]);
+    dev.shared.select(true);
+    assert_eq!(dev.address_order(), AddressOrder::Window);
+    rgb_row(&dev, MADCTL_MX, 10);
+    let row: Vec<_> = (10..=12).map(|x| dev.memory_pixel(x, 9)).collect();
+    assert_eq!(row, [B, G, R]);
+    assert_eq!(dev.memory_pixel(309, 9), Some([0; 3]));
+    // Without `MX` the two orders agree.
+    rgb_row(&dev, 0, 20);
+    let row: Vec<_> = (20..=22).map(|x| dev.memory_pixel(x, 9)).collect();
+    assert_eq!(row, [R, G, B]);
+    // `MY` reverses the pages within the window, and under `MV` each
+    // reflects the window of the pointer that addresses its axis.
+    send(&dev, MADCTL, &[MADCTL_MY]);
+    window(&dev, (3, 3), (40, 42));
+    send(&dev, RAMWR, &[0xfc, 0, 0, 0, 0xfc, 0, 0, 0, 0xfc]);
+    let col: Vec<_> = (40..=42).map(|y| dev.memory_pixel(3, y)).collect();
+    assert_eq!(col, [B, G, R]);
+    send(&dev, MADCTL, &[MADCTL_MV | MADCTL_MX]);
+    // Landscape: window columns 100..102 are frame-memory pages, window page
+    // 50 a frame-memory column, and `MX` reflects that column across the
+    // one-page window — onto itself.
+    window(&dev, (100, 102), (50, 50));
+    send(&dev, RAMWR, &[0xfc, 0, 0, 0, 0xfc, 0, 0, 0, 0xfc]);
+    let col: Vec<_> = (100..=102).map(|y| dev.memory_pixel(50, y)).collect();
+    assert_eq!(col, [R, G, B]);
+    // A full-screen window is the same picture under either order.
+    let full = |order: &str| {
+        let dev = build(&[("address-order", Value::from(order))]);
+        dev.shared.select(true);
+        wake(&dev);
+        send(&dev, MADCTL, &[MADCTL_MX | MADCTL_MY]);
+        window(&dev, (0, 319), (0, 479));
+        send(&dev, RAMWR, &[0xfc, 0, 0, 0, 0xfc, 0, 0, 0, 0xfc]);
+        frame_hash(&dev)
+    };
+    assert_eq!(full("frame"), full("window"));
+}
+
+#[test]
+fn on_the_amigo_krux_mirrored_drawing_lands_upright_where_it_was_meant() {
+    // Krux's "Mirror X Coordinates": a three-pixel element meant for x = 10
+    // is addressed at 320 - 10 - 3 with `MX` set, on a mirrored module.
+    let glass_row = |order: &str| -> Vec<[u8; 3]> {
+        let (dev, dc) = amigo(&[
+            ("mirror", Value::from(true)),
+            ("address-order", Value::from(order)),
+        ]);
+        send8(&dev, &dc, SLPOUT, &[]);
+        send8(&dev, &dc, DISPON, &[]);
+        send8(&dev, &dc, MADCTL, &[MADCTL_MX]);
+        window8(&dev, &dc, (307, 309), (9, 9));
+        send8(&dev, &dc, RAMWR, &[0xfc, 0, 0, 0, 0xfc, 0, 0, 0, 0xfc]);
+        (0..WIDTH).map(|x| seen(&dev, x, 9)).collect()
+    };
+    let (r, g, b) = ([0xff, 0, 0], [0, 0xff, 0], [0, 0, 0xff]);
+    // The board's panel: where it was meant, red first.
+    let row = glass_row("window");
+    assert_eq!(row[10..13], [r, g, b]);
+    assert_eq!(row[307], [0; 3]);
+    // The data sheet's: upright, but at the mirrored place — the picture
+    // Krux's guide tells those owners to fix by turning the setting off.
+    let row = glass_row("frame");
+    assert_eq!(row[307..310], [r, g, b]);
+    assert_eq!(row[10], [0; 3]);
 }
 
 #[test]
