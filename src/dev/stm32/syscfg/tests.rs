@@ -179,7 +179,8 @@ fn boot_rig() -> (Arc<Syscfg>, Arc<AddressSpace>) {
             FLASH, NO_SOURCE, NO_SOURCE, SRAM, NO_SOURCE, NO_SOURCE, NO_SOURCE, NO_SOURCE,
         ],
     ));
-    let space = Arc::new(AddressSpace::new("mem", 32));
+    // Shared as a machine shares it, so the alias's passage is used.
+    let space = AddressSpace::new("mem", 32).into_shared();
     {
         let mut topo = space.topology();
         topo.map(
@@ -254,6 +255,71 @@ fn memrmp_switches_the_boot_alias_to_sram() {
         .expect("sram");
     Device::reset(s.as_ref(), ResetKind::Cold);
     assert_eq!(s.boot_target(), Some(0x0800_0000));
+}
+
+#[test]
+fn the_boot_alias_is_plain_memory_to_a_cache_and_a_remap_moves_the_generation() {
+    use crate::core::space::{AccessCache, Perms};
+
+    let (s, space) = boot_rig();
+    bind_boot(&s, &space);
+    let attrs = MemAttrs::DEFAULT;
+    space
+        .write(0x0800_0010, Width::U32, 0xf1a5_4001, attrs)
+        .expect("flash");
+    space
+        .write(0x2000_0010, Width::U32, 0x5a5a_0001, attrs)
+        .expect("sram");
+
+    // The window publishes itself clear, so a fetch cache finds the flash
+    // behind it — what lets a translated core run blocks at zero.
+    let span = space
+        .direct_span(0, 0x1000, Perms::EXEC)
+        .expect("the alias resolves to the memory behind it");
+    assert_eq!(span.read_value(0x10, Width::U32), Some(0xf1a5_4001));
+    let mut others = Vec::new();
+    space
+        .aliasing()
+        .expect("a map")
+        .each_other(0x10, 0x14, |a, b| others.push((a, b)));
+    assert_eq!(
+        others,
+        [(0x0800_0010, 0x0800_0014)],
+        "this rig's flash is RAM"
+    );
+
+    // A remap is a new generation, and the same cache then reads SRAM.
+    let mut cache = AccessCache::new();
+    assert_eq!(cache.load(&space, 0x10, Width::U32, attrs), Ok(0xf1a5_4001));
+    let g = space.generation();
+    space
+        .write(0x4001_3800, Width::U32, 3, attrs)
+        .expect("MEMRMP");
+    assert_ne!(space.generation(), g, "a remap is a generation");
+    assert_eq!(cache.load(&space, 0x10, Width::U32, attrs), Ok(0x5a5a_0001));
+    // Rewriting MEMRMP with the value it holds moves nothing.
+    let g = space.generation();
+    space
+        .write(0x4001_3800, Width::U32, 3, attrs)
+        .expect("MEMRMP");
+    assert_eq!(space.generation(), g);
+
+    // And SRAM now has two names, each the other's.
+    let aliasing = space.aliasing().expect("a map");
+    others.clear();
+    aliasing.each_other(0x10, 0x14, |a, b| others.push((a, b)));
+    assert_eq!(others, [(0x2000_0010, 0x2000_0014)]);
+    others.clear();
+    aliasing.each_other(0x2000_0010, 0x2000_0014, |a, b| others.push((a, b)));
+    assert_eq!(others, [(0x10, 0x14)]);
+
+    // An encoding with no memory publishes nothing: the window is the
+    // decoder's again, and faults.
+    space
+        .write(0x4001_3800, Width::U32, 1, attrs)
+        .expect("MEMRMP");
+    assert!(space.direct_span(0, 4, Perms::READ).is_none());
+    assert!(cache.load(&space, 0x10, Width::U32, attrs).is_err());
 }
 
 #[test]

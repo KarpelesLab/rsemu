@@ -178,6 +178,15 @@
 //! Nothing on an STM32 retopologises anything, and the alternative was to hold
 //! a foreign space's read guard inside an MMIO handler.
 //!
+//! A decoder is a call per access, which code running at zero — a boot
+//! loader that copies itself into SRAM and remaps, issue #220 — would pay on
+//! every fetch, and which no translated block can be built on. So the window
+//! also publishes itself as a passage (`core::space`'s `passage`): all of it
+//! clear, shifted to the selected source, whenever an encoding with memory is
+//! selected. A core's caches then reach the memory behind it directly, and a
+//! `MEMRMP` write that moves the window withdraws and republishes, which is a
+//! new topology generation for every space the window is mapped in.
+//!
 //! An encoding whose entry is `0` has no memory behind it — the F407 has
 //! neither a system bootloader image nor an FSMC here — and reads back as a
 //! bus fault, which is what an unmapped alias does. A board that gives no
@@ -244,7 +253,8 @@ use crate::core::error::BusError;
 use crate::core::error::{Error, Result};
 use crate::core::props::{Props, ValueKind};
 use crate::core::space::{
-    AccessConstraints, AddressSpace, Mapping, MemAttrs, MemOps, MemResult, Region, RegionRef,
+    AccessConstraints, AddressSpace, Clear, Mapping, MemAttrs, MemOps, MemResult, Perms, Region,
+    RegionRef, Transparency,
 };
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
 use crate::core::sync::{AtomicBool, AtomicU64, LockRank, Mutex, Ordering};
@@ -588,15 +598,28 @@ struct BootAlias {
     /// Where `MEM_MODE` currently points. An atomic and not the register lock:
     /// this is read on every fetch the core makes through the alias.
     base: AtomicU64,
+    /// How many bytes the window is.
+    len: u64,
+    /// What the window publishes to the caches of the spaces it is mapped
+    /// in (`core::space`'s `passage`): all of it clear, shifted to `base`,
+    /// while an encoding with memory is selected. A decoder forwards with
+    /// nothing to judge and no state of its own, so skipping it is
+    /// unobservable — and then a core's fetches through the alias are plain
+    /// memory, which a translated core can run blocks from and its fetch
+    /// cache can serve, rather than a call into this object per halfword.
+    through: Arc<Transparency>,
 }
 
 impl BootAlias {
-    /// A decoder for `sources`, with every encoding empty until `select`.
-    fn new(sources: [u64; MEM_MODES]) -> BootAlias {
+    /// A `len`-byte decoder for `sources`, with every encoding empty until
+    /// `select`.
+    fn new(sources: [u64; MEM_MODES], len: u64) -> BootAlias {
         BootAlias {
             sources,
             space: Mutex::with_rank(LockRank::LEAF, None),
             base: AtomicU64::new(NO_SOURCE),
+            len,
+            through: Arc::new(Transparency::new()),
         }
     }
 
@@ -606,13 +629,30 @@ impl BootAlias {
     }
 
     /// Point the window at what `MEM_MODE` selects.
+    ///
+    /// What is published moves first (`passage`, "The contract"): withdrawn
+    /// before the window moves, so no cache is ever built on the old base
+    /// once the new one forwards, and published again for the new one.
+    /// Each publication that changes anything moves the topology generation
+    /// of the spaces the window is mapped in — so a translated core's
+    /// blocks lifted through the old window are dropped — and one that
+    /// changes nothing (a `MEMRMP` write of the value it holds) costs
+    /// nothing.
     fn select(&self, mode: u32) {
         let base = self
             .sources
             .get(mode as usize)
             .copied()
             .unwrap_or(NO_SOURCE);
-        self.base.store(base, Ordering::Relaxed);
+        if self.base.load(Ordering::Relaxed) != base {
+            self.through.publish(Vec::new());
+            self.base.store(base, Ordering::Relaxed);
+        }
+        if base == NO_SOURCE {
+            return;
+        }
+        self.through
+            .publish_shifted(base, alloc::vec![Clear::new(0, self.len, Perms::RWX)]);
     }
 
     /// The space and base an access should be forwarded to.
@@ -647,6 +687,10 @@ impl MemOps for BootAlias {
         // Whatever is on the far side decides; a decoder that imposed a width
         // of its own would refuse accesses the aliased memory accepts.
         AccessConstraints::ANY
+    }
+
+    fn transparency(&self) -> Option<Arc<Transparency>> {
+        Some(Arc::clone(&self.through))
     }
 }
 
@@ -1212,7 +1256,7 @@ impl Syscfg {
         (package, ur): (u32, [u32; 18]),
     ) -> Syscfg {
         let ports = ports.clamp(1, MAX_PORTS);
-        let boot = Arc::new(BootAlias::new(sources));
+        let boot = Arc::new(BootAlias::new(sources, boot_size));
         let regs = Arc::new(Registers {
             state: Mutex::with_rank(LockRank::DEVICE, State::default()),
             variant,
@@ -1337,7 +1381,11 @@ impl Syscfg {
                 topo.map_with(mapping)?;
             }
         }
-        *self.regs.boot.space.lock() = Some(Arc::new(sources));
+        let sources = sources.into_shared();
+        *self.regs.boot.space.lock() = Some(Arc::clone(&sources));
+        // What the window publishes is about this space from now on; the
+        // attach invalidates whatever was built before it.
+        self.regs.boot.through.attach(&sources);
         Ok(())
     }
 
