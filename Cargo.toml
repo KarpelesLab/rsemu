@@ -1863,7 +1863,8 @@ dev-watchdog-pin = []
 # processor's access to an APB peripheral costs. A `map` statement puts a
 # peripheral behind it (`{ bridge = "apb1" }`), and each access is charged to
 # its master: a read for its whole SETUP/ACCESS transfer in the bridge's
-# clock, a write posted. Lazily advanced on the APB clock, so the cost follows
+# clock, a write posted (or, with `posted-writes = false` for a core with no
+# write buffer such as the Cortex-M0+, its whole transfer too). Lazily advanced on the APB clock, so the cost follows
 # the prescaler. `no_std + alloc`, no dependencies.
 dev-apb-bridge = []
 
@@ -3768,6 +3769,8 @@ machine-stm32l476 = [
 machine-stm32c011 = [
     "cpu-arm-v7m",
     "cpu-arm-v6m",
+    # The AHB-to-APB bridge the APB peripherals sit behind (issue #217).
+    "dev-apb-bridge",
     "dev-stm32",
     "dev-stm32-rcc",
     "dev-stm32-pwr",

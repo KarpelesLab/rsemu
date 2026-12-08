@@ -47,3 +47,44 @@ fn a_snapshot_round_trips_to_an_identical_chunk() {
     assert_eq!(snapshot(&other), first, "identical bytes");
     assert_eq!(other.current_tick(), 1234);
 }
+
+#[test]
+fn posted_writes_defaults_to_true_and_can_be_turned_off() {
+    let b = ApbBridge::new(&Props::new()).expect("no properties");
+    assert!(b.shared.posted_writes);
+    let b =
+        ApbBridge::new(&Props::new().with("posted-writes", Value::Bool(false))).expect("a bool");
+    assert!(!b.shared.posted_writes);
+    assert_eq!(b.shared.cycles, 2);
+    assert!(ApbBridge::new(&Props::new().with("posted-writes", Value::Uint(0))).is_err());
+}
+
+/// What a master waits for, in `PCLK` edges past where it stands.
+fn wait(now: u64, busy: u64, write: bool, posted: bool) -> u64 {
+    let (_, until) = transfer(now, busy, 2, write, posted);
+    until.saturating_sub(now)
+}
+
+#[test]
+fn a_read_costs_setup_and_access_from_the_next_edge() {
+    // Idle bridge at tick 10: SETUP on 11, ACCESS to 13.
+    assert_eq!(transfer(10, 0, 2, false, true), (13, 13));
+    assert_eq!(wait(10, 0, false, true), 3);
+    // Behind a transfer in flight to 20: it starts there.
+    assert_eq!(transfer(10, 20, 2, false, true), (22, 22));
+}
+
+#[test]
+fn a_posted_write_costs_nothing_on_an_idle_bridge_and_a_waiting_one_the_transfer() {
+    // Posted: the bridge is busy to 13, the master carries on at once.
+    assert_eq!(transfer(10, 0, 2, true, true), (13, 0));
+    assert_eq!(wait(10, 0, true, true), 0);
+    // A posted write behind one in flight waits only for that one.
+    assert_eq!(wait(10, 20, true, true), 10);
+    // Waiting (a Cortex-M0+): a write costs what a read does, its whole
+    // transfer, at least SETUP + ACCESS.
+    assert_eq!(transfer(10, 0, 2, true, false), (13, 13));
+    assert_eq!(wait(10, 0, true, false), wait(10, 0, false, false));
+    assert!(wait(10, 0, true, false) >= 2);
+    assert_eq!(wait(10, 20, true, false), 12);
+}

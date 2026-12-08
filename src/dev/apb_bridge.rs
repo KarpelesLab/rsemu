@@ -33,6 +33,14 @@
 //! * **Anything after** a transfer still in flight waits for it: a read
 //!   that follows a posted write begins its own transfer only once the
 //!   write's has finished.
+//! * **Unless the core has no write buffer.** The Cortex-M0+ has none: a
+//!   store holds the core until the bus completes its data phase (its one
+//!   AHB-Lite master interface, Cortex-M0+ TRM, ARM DDI 0484), so behind a
+//!   bridge it waits for its whole transfer, exactly as a read does.
+//!   `posted-writes = false` models that; it defaults to `true`, the M3/M4
+//!   behaviour above. Firmware on an M0+ relies on it: a store
+//!   that drops a SPI chip select after polling the FIFO empty lands a
+//!   transfer later than the poll, not at the poll's instant.
 //!
 //! Charged through the scheduler's per-access stall
 //! ([`LazyHandle::stall_requester`]), after the peripheral has answered, so
@@ -56,8 +64,9 @@
 //! # Sources
 //!
 //! ARM **IHI 0024** (AMBA APB Protocol Specification) §3; ARM **DDI 0439**
-//! (Cortex-M4 Technical Reference Manual) on the write buffer; ST **RM0090**
-//! §2.1.11 (the AHB/APB bridges) and §7.2 (the prescalers). No emulator
+//! (Cortex-M4 Technical Reference Manual) on the write buffer; ARM **DDI
+//! 0484** (Cortex-M0+ Technical Reference Manual) on the bus interface; ST
+//! **RM0090** §2.1.11 (the AHB/APB bridges) and §7.2 (the prescalers). No emulator
 //! source of any licence was consulted (`ROADMAP.md` §1).
 
 use alloc::boxed::Box;
@@ -83,11 +92,28 @@ const STATE_VERSION: u32 = 1;
 /// `SETUP` and `ACCESS`: the shortest APB transfer.
 const DEFAULT_CYCLES: u64 = 2;
 
+/// Where a transfer the bridge accepts at `now` ends, and what its master
+/// waits until: `(busy_until, wait_until)`.
+///
+/// `busy` is the edge the transfer already in flight ends on. A transfer's
+/// `SETUP` is on the first edge after `now`, or once that one has ended; a
+/// read, and a write the bridge does not post, holds its master until its
+/// own transfer ends, and a posted write only until the one in flight has.
+fn transfer(now: u64, busy: u64, cycles: u64, write: bool, posted: bool) -> (u64, u64) {
+    let start = now.saturating_add(1).max(busy);
+    let end = start.saturating_add(cycles);
+    let wait = if write && posted { busy } else { end };
+    (end, wait)
+}
+
 /// What the bridge and its timing share.
 #[derive(Debug)]
 struct Shared {
     /// How many `PCLK` cycles one transfer takes.
     cycles: u64,
+    /// Whether a write is posted (the master carries on) or waits for its
+    /// transfer, as on a core with no write buffer.
+    posted_writes: bool,
     /// The tick, in `PCLK`, the bridge has been brought to.
     tick: AtomicU64,
     /// The edge the transfer in flight ends on; at or below `tick` when
@@ -123,18 +149,8 @@ impl BridgeTiming for Shared {
         };
         let now = self.now(&handle, attrs);
         let busy = self.busy_until.load(Ordering::Relaxed);
-        // `SETUP` on the first edge after the access arrives, or once the
-        // transfer in flight has ended.
-        let start = now.saturating_add(1).max(busy);
-        let end = start.saturating_add(self.cycles);
+        let (end, until) = transfer(now, busy, self.cycles, write, self.posted_writes);
         self.busy_until.store(end, Ordering::Relaxed);
-        let until = if write {
-            // Posted: the master waits only for a transfer already in
-            // flight, as a store into a full write buffer does.
-            busy
-        } else {
-            end
-        };
         if until > now {
             let _ = handle.stall_requester(attrs.requester.0, until);
         }
@@ -151,7 +167,10 @@ impl ApbBridge {
     /// Validate `props` and build the bridge.
     ///
     /// Properties: `cycles`, how many `PCLK` cycles one transfer takes — two,
-    /// `SETUP` and `ACCESS`, unless the peripherals behind it add wait states.
+    /// `SETUP` and `ACCESS`, unless the peripherals behind it add wait states;
+    /// `posted-writes`, whether a write lets its master carry on (`true`, the
+    /// default: a Cortex-M3/M4's write buffer) or holds it for the transfer
+    /// (`false`: a core with no write buffer, such as the Cortex-M0+).
     ///
     /// # Errors
     ///
@@ -160,16 +179,34 @@ impl ApbBridge {
     pub fn new(props: &Props) -> Result<ApbBridge> {
         let mut r = props.reader();
         let cycles = r.or_range("cycles", DEFAULT_CYCLES, 1..=1024)?;
+        let posted = r.or("posted-writes", true)?;
         r.finish()?;
-        Ok(ApbBridge::with_cycles(cycles))
+        let mut bridge = ApbBridge::with_cycles(cycles);
+        if !posted {
+            bridge = bridge.with_waiting_writes();
+        }
+        Ok(bridge)
     }
 
-    /// A bridge whose transfers take `cycles` cycles of its clock.
+    /// A bridge whose transfers take `cycles` cycles of its clock, with its
+    /// writes posted.
     #[must_use]
     pub fn with_cycles(cycles: u64) -> ApbBridge {
+        ApbBridge::build(cycles, true)
+    }
+
+    /// This bridge, with each write holding its master until the write's
+    /// transfer ends (`posted-writes = false`).
+    #[must_use]
+    pub fn with_waiting_writes(self) -> ApbBridge {
+        ApbBridge::build(self.shared.cycles, false)
+    }
+
+    fn build(cycles: u64, posted_writes: bool) -> ApbBridge {
         ApbBridge {
             shared: Arc::new(Shared {
                 cycles,
+                posted_writes,
                 tick: AtomicU64::new(0),
                 busy_until: AtomicU64::new(0),
                 lazy: Mutex::with_rank(LockRank::LEAF, None),
@@ -184,12 +221,22 @@ pub static CLASS: DeviceClass = DeviceClass {
     version: STATE_VERSION,
     summary: "an AHB-to-APB bridge: a mapping behind it costs its master the APB transfer \
               (`map … { bridge = \"name\" }`)",
-    properties: &[PropertySpec {
-        name: "cycles",
-        kind: ValueKind::Uint,
-        required: false,
-        summary: "cycles of the bridge's clock one transfer takes (default 2: SETUP and ACCESS)",
-    }],
+    properties: &[
+        PropertySpec {
+            name: "cycles",
+            kind: ValueKind::Uint,
+            required: false,
+            summary: "cycles of the bridge's clock one transfer takes (default 2: SETUP and \
+                      ACCESS)",
+        },
+        PropertySpec {
+            name: "posted-writes",
+            kind: ValueKind::Bool,
+            required: false,
+            summary: "whether a write lets its master carry on (default true, a Cortex-M3/M4 \
+                      write buffer) or waits for its transfer (false, a Cortex-M0+)",
+        },
+    ],
     construct: |props| Ok(Box::new(ApbBridge::new(props)?)),
 };
 
@@ -275,7 +322,9 @@ pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
 #[must_use]
 pub fn schema() -> crate::machine::validate::ClassSchema {
     use crate::machine::validate::{ClassSchema, PropSchema};
-    ClassSchema::new(CLASS_NAME).prop(PropSchema::new("cycles", ValueKind::Uint))
+    ClassSchema::new(CLASS_NAME)
+        .prop(PropSchema::new("cycles", ValueKind::Uint))
+        .prop(PropSchema::new("posted-writes", ValueKind::Bool))
 }
 
 #[cfg(test)]

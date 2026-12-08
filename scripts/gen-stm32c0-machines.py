@@ -189,6 +189,15 @@ def body():
   object i2c1 "st.i2c-v2" { clock = pclk, link = "transactional", bus = i2c1-bus }
   object spi1 "stm32.spi" { clock = pclk, variant = "f7", link = spi1-link, bus = spi1-bus }
 
+  # The AHB-to-APB bridge (RM0490 §2.1, Figure 1), on PCLK: everything at
+  # APBPERIPH_BASE (0x4000_0000-0x4001_FFFF) sits behind it, so an access
+  # costs the core SETUP + ACCESS, two PCLK cycles from the first PCLK edge
+  # after it (ARM IHI 0024 §3). The Cortex-M0+ has no write buffer, so a
+  # store waits for its transfer as a load does (`posted-writes = false`,
+  # src/dev/apb_bridge.rs): firmware that polls SPI1's FIFO empty and then
+  # raises a chip select relies on the store landing a transfer later.
+  object apb "amba.apb-bridge" { clock = pclk, posted-writes = false }
+
   # ---------------------------------------------------------------------
   # The map
   # ---------------------------------------------------------------------
@@ -198,20 +207,20 @@ def body():
   map mem 0x1fff0000 size 6K    = sysboot
   map mem 0x1fff7500 size 0xa2  = devinfo
 
-  map mem 0x40000400 size 0x6c  = tim3
-  map mem 0x40002000 size 0x6c  = tim14
-  map mem 0x40002c00 size 0x0c  = wwdg
-  map mem 0x40003000 size 0x14  = iwdg
-  map mem 0x40004400 size 0x30  = usart2
-  map mem 0x40005400 size 0x2c  = i2c1
-  map mem 0x40007000 size 0x80  = pwr
-  map mem 0x40010000 size 0x100 = syscfg
-  map mem 0x40012c00 size 0x6c  = tim1
-  map mem 0x40013000 size 0x24  = spi1
-  map mem 0x40013800 size 0x30  = usart1
-  map mem 0x40014400 size 0x6c  = tim16
-  map mem 0x40014800 size 0x6c  = tim17
-  map mem 0x40015800 size 0x10  = dbgmcu
+  map mem 0x40000400 size 0x6c  = tim3 { bridge = "apb" }
+  map mem 0x40002000 size 0x6c  = tim14 { bridge = "apb" }
+  map mem 0x40002c00 size 0x0c  = wwdg { bridge = "apb" }
+  map mem 0x40003000 size 0x14  = iwdg { bridge = "apb" }
+  map mem 0x40004400 size 0x30  = usart2 { bridge = "apb" }
+  map mem 0x40005400 size 0x2c  = i2c1 { bridge = "apb" }
+  map mem 0x40007000 size 0x80  = pwr { bridge = "apb" }
+  map mem 0x40010000 size 0x100 = syscfg { bridge = "apb" }
+  map mem 0x40012c00 size 0x6c  = tim1 { bridge = "apb" }
+  map mem 0x40013000 size 0x24  = spi1 { bridge = "apb" }
+  map mem 0x40013800 size 0x30  = usart1 { bridge = "apb" }
+  map mem 0x40014400 size 0x6c  = tim16 { bridge = "apb" }
+  map mem 0x40014800 size 0x6c  = tim17 { bridge = "apb" }
+  map mem 0x40015800 size 0x10  = dbgmcu { bridge = "apb" }
   map mem 0x40021000 size 0x64  = rcc
   map mem 0x40021800 size 0x88  = exti
   map mem 0x40022000 size 0x84  = eflash

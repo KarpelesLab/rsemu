@@ -73,6 +73,18 @@ one — `hse = 0`, so `HSEON` never brings `HSERDY`). Out of reset `HSIDIV` is
 `timclk` as firmware moves `HSIDIV`, `HPRE` and the one APB prescaler
 `PPRE`; the timers count `PCLK` doubled when `PPRE` divides.
 
+Everything at `APBPERIPH_BASE` (`0x4000_0000`–`0x4001_FFFF`: the timers,
+the watchdogs, the USARTs, I2C1, PWR, SYSCFG, SPI1 and DBGMCU) sits behind
+the AHB-to-APB bridge (RM0490 §2.1, Figure 1), an `amba.apb-bridge` on
+`pclk` (`{ bridge = "apb" }`). An access holds the core for the APB
+transfer, two `PCLK` cycles from the first `PCLK` edge after it (ARM IHI
+0024 §3). The Cortex-M0+ has no write buffer, so a store waits for its
+transfer as a load does (`posted-writes = false`) — where an M3/M4 board's
+bridge posts it. Firmware that waits for SPI1's `FTLVL == 00` and then
+raises a chip select relies on that time for the last byte to finish
+shifting out (rsemu#217). RCC, EXTI, the flash interface and CRC are on the
+AHB and the GPIO ports on the IOPORT bus; they are not bridged.
+
 ## The system bootloader
 
 ST's system memory at `0x1FFF_0000` holds ST's bootloader, which is ST's

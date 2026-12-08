@@ -1323,3 +1323,114 @@ fn a_bit_banged_read_of_the_c011s_polled_slave_at_a_fine_quantum() {
     let (_m, got) = read_gpu_slave(Some(GlobalTime::from_nanos(20_000)));
     assert_eq!(got.as_deref(), Ok(&GPU_REPLY[..]));
 }
+
+// ---------------------------------------------------------------------------
+// A chip select raised on `FTLVL == 00` (#217)
+// ---------------------------------------------------------------------------
+
+/// A C011 firmware that frames every command and every run of parameters
+/// in a chip select of its own, and closes each the way the Coldcard Q's
+/// GPU firmware does: wait for `SPI_SR.FTLVL == 00`, then raise CS. It never
+/// waits for `BSY` and never drains the receive side.
+///
+/// The script is `1 c` a command, `2 n d…` `n` data bytes, `0` the end;
+/// at the end it counts at [`c0::COUNTER`].
+fn cs_on_ftlvl_firmware(script: &[u8]) -> Vec<u8> {
+    const PINS: u32 = 3 << 8 | 3 << 10 | 3 << 12 | 3 << 14;
+    const OWNED: u32 = 1 << 8 | 2 << 10 | 1 << 12 | 2 << 14;
+    const SCRIPT: u32 = c0::FLASH + 0x400;
+    const CS: u32 = 4;
+    const DC: u32 = 6;
+    let mut a = Asm::default();
+    a.li(0, c0::RCC).put(0, c0::RCC_IOPENR, 1);
+    a.put(0, c0::RCC_APBENR2, 1 << 12);
+    a.li(6, c0::GPIOA).put(6, BSRR, 1 << CS).put(6, AFRL, 0);
+    a.modify(6, MODER, PINS, OWNED);
+    a.li(4, c0::SPI1)
+        .put(4, SPI_CR2, CR2_8BIT)
+        .put(4, SPI_CR1, CR1_ON);
+    a.li(5, SCRIPT);
+    a.label("next").ldrb(0, 5, 0).adds(5, 1);
+    a.cmp_i(0, 1).bcc(EQ, "cmd");
+    a.cmp_i(0, 2).bcc(EQ, "data");
+    a.li(3, c0::COUNTER).ldr(1, 3, 0).adds(1, 1).str(1, 3, 0);
+    a.label("end").b("end");
+    a.pool(false);
+    a.label("cmd")
+        .put(6, BSRR, 1 << (DC + 16))
+        .put(6, BSRR, 1 << (CS + 16));
+    a.ldrb(0, 5, 0).adds(5, 1).strb(0, 4, SPI_DR).b("close");
+    a.label("data")
+        .put(6, BSRR, 1 << DC)
+        .put(6, BSRR, 1 << (CS + 16));
+    a.ldrb(7, 5, 0).adds(5, 1);
+    a.label("byte").spin(4, SPI_SR, 1 << 1, false);
+    a.ldrb(0, 5, 0).adds(5, 1).strb(0, 4, SPI_DR);
+    a.subs(7, 1).bcc(NE, "byte");
+    // FTLVL == 00, then CS up: the last byte is in the shifter, and the
+    // time it has left is what the poll and the store cost.
+    a.label("close").spin(4, SPI_SR, 3 << 11, true);
+    a.put(6, BSRR, 1 << CS).b("next");
+    a.pool(false);
+    let code = a.finish(c0::CODE);
+    let mut img = image(c0::STACK, c0::FLASH, c0::CODE, &code);
+    let at = (SCRIPT - c0::FLASH) as usize;
+    assert!(img.len() <= at, "the code runs into the script");
+    img.resize(at, 0xff);
+    img.extend_from_slice(script);
+    img
+}
+
+/// A script for [`cs_on_ftlvl_firmware`]: wake, 5-6-5, and fill
+/// `x0..=x1` by `y0..=y1` with `colour`.
+fn cs_script(x0: u8, y0: u8, x1: u8, y1: u8, colour: u16) -> Vec<u8> {
+    let mut s = vec![1, 0x11, 1, 0x3a, 2, 1, 0x05];
+    s.extend_from_slice(&[1, 0x2a, 2, 4, 0, x0, 0, x1]); // CASET
+    s.extend_from_slice(&[1, 0x2b, 2, 4, 0, y0, 0, y1]); // RASET
+    s.extend_from_slice(&[1, 0x2c]); // RAMWR
+    let n = usize::from(x1 - x0 + 1) * usize::from(y1 - y0 + 1);
+    let [hi, lo] = colour.to_be_bytes();
+    s.extend_from_slice(&[2, u8::try_from(2 * n).expect("one run")]);
+    for _ in 0..n {
+        s.extend_from_slice(&[hi, lo]);
+    }
+    s.push(0);
+    s
+}
+
+/// An L4S5 that leaves the panel alone.
+fn idle_main() -> Vec<u8> {
+    let mut a = Asm::default();
+    a.label("idle").b("idle");
+    image(l4::STACK, l4::FLASH, l4::CODE, &a.finish(l4::CODE))
+}
+
+/// The C011's SPI1 sits behind its AHB-to-APB bridge and its core has no
+/// write buffer, so the poll of `FTLVL` and the store to `DR` before it each
+/// cost a transfer, and a CS raised as soon as `FTLVL` reads `00` lands after
+/// the last byte has shifted out: every command and parameter reaches the
+/// panel whole (ST7789V §8.4.2), and the rectangle lands in its window.
+#[test]
+fn a_chip_select_raised_on_an_empty_tx_fifo_leaves_the_last_byte_whole() {
+    let (x0, y0, x1, y1) = (8, 8, 11, 11);
+    let fw = cs_on_ftlvl_firmware(&cs_script(x0, y0, x1, y1, RED));
+    let (mut m, lcd) = board_with(idle_main(), fw, None);
+    let mut elapsed = 0;
+    while peek(&m, "gpu.mem", c0::COUNTER, Width::U32) == 0 && elapsed < 20_000 {
+        run_us(&mut m, 250);
+        elapsed += 250;
+    }
+    assert_eq!(
+        peek(&m, "gpu.mem", c0::COUNTER, Width::U32),
+        1,
+        "the C011 ran its script"
+    );
+    for y in u32::from(y0)..=u32::from(y1) {
+        for x in u32::from(x0)..=u32::from(x1) {
+            assert_eq!(rgb565(&lcd, x, y), RED, "({x}, {y}) inside the window");
+        }
+    }
+    for (x, y) in [(7, 8), (12, 8), (8, 7), (8, 12), (0, 0)] {
+        assert_eq!(rgb565(&lcd, x, y), 0, "({x}, {y}) outside it");
+    }
+}

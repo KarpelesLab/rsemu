@@ -1068,3 +1068,80 @@ fn a_system_reset_on_one_board_leaves_a_board_built_from_the_same_options_alone(
     assert_eq!(quiet.requested_resets(), 1, "the request was its own");
     assert_eq!(peek(&quiet, "mem", BOOTS, Width::U32), 2, "and it rebooted");
 }
+
+// ---------------------------------------------------------------------------
+// The AHB-to-APB bridge (#217)
+// ---------------------------------------------------------------------------
+
+const SPI1: u32 = 0x4001_3000;
+const RCC_APBENR2: u32 = 0x40;
+/// SysTick: `SYST_CSR`, with `SYST_RVR` at +4 and `SYST_CVR` at +8
+/// (ARMv6-M ARM, B3.3).
+const SYST: u32 = 0xe000_e010;
+
+/// A hundred each of: loads of `SPI1_SR`, loads from SRAM, stores to
+/// `SPI1_CRCPR`, stores to SRAM, timed with SysTick on the core clock. The
+/// five `SYST_CVR` readings go to [`MARK`] and [`DONE`] after them.
+fn apb_cost_firmware() -> Vec<u8> {
+    let mut a = Asm::default();
+    a.label("reset");
+    a.li(0, RCC).li(1, 1 << 12).str(1, 0, RCC_APBENR2 as u16);
+    a.li(6, SYST).li(1, 0x00ff_ffff).str(1, 6, 4);
+    a.movs(1, 0).str(1, 6, 8).movs(1, 5).str(1, 6, 0);
+    a.li(5, SPI1).li(7, MARK);
+    a.ldr(3, 6, 8).str(3, 7, 0);
+    a.movs(4, 100)
+        .label("apb_rd")
+        .ldr(0, 5, 0x08)
+        .subs(4, 1)
+        .bcc(NE, "apb_rd");
+    a.ldr(3, 6, 8).str(3, 7, 4);
+    a.movs(4, 100)
+        .label("ram_rd")
+        .ldr(0, 7, 0x40)
+        .subs(4, 1)
+        .bcc(NE, "ram_rd");
+    a.ldr(3, 6, 8).str(3, 7, 8);
+    a.movs(4, 100)
+        .label("apb_wr")
+        .str(4, 5, 0x10)
+        .subs(4, 1)
+        .bcc(NE, "apb_wr");
+    a.ldr(3, 6, 8).str(3, 7, 12);
+    a.movs(4, 100)
+        .label("ram_wr")
+        .str(4, 7, 0x44)
+        .subs(4, 1)
+        .bcc(NE, "ram_wr");
+    a.ldr(3, 6, 8).str(3, 7, 16);
+    a.movs(1, DONE as u16).str(1, 7, 20);
+    a.label("end").b("end");
+    image(&a, &[], &[])
+}
+
+/// The C011's APB peripherals sit behind its AHB-to-APB bridge (RM0490
+/// §2.1, Figure 1): an access costs the core SETUP + ACCESS, two PCLK
+/// cycles at the least (ARM IHI 0024 §3), and on the Cortex-M0+, which has
+/// no write buffer, a store pays it as a load does.
+#[test]
+fn an_apb_access_costs_the_m0plus_at_least_two_pclk_cycles_read_or_write() {
+    let mut m = boot(apb_cost_firmware());
+    run_us(&mut m, 2_000);
+    let at = |i: u32| peek(&m, "mem", MARK + 4 * i, Width::U32);
+    assert_eq!(at(5), DONE, "the firmware ran to its end");
+    // SysTick counts down.
+    let span = |i: u32| at(i).wrapping_sub(at(i + 1)) & 0x00ff_ffff;
+    let (apb_rd, ram_rd, apb_wr, ram_wr) = (span(0), span(1), span(2), span(3));
+    // Out of reset PCLK = HCLK = 12 MHz, so a transfer is two core cycles
+    // from the first PCLK edge after the access: two to three more than an
+    // SRAM access, a hundred times over.
+    assert!(
+        (ram_rd + 200..=ram_rd + 300).contains(&apb_rd),
+        "a hundred SPI1_SR loads took {apb_rd} cycles, SRAM loads {ram_rd}"
+    );
+    assert!(
+        (ram_wr + 200..=ram_wr + 300).contains(&apb_wr),
+        "a hundred SPI1_CRCPR stores took {apb_wr} cycles, SRAM stores {ram_wr}: \
+         a store on the M0+ waits for its transfer"
+    );
+}
