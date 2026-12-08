@@ -184,6 +184,17 @@ Three things it had to settle:
   down at the end of a byte while the bus says so, and the bridge — lazily
   advanced on the clock the board gives it — looks again every `poll` ticks and
   lets go when the answer changes. Between stretches it has no events.
+- **A stretch is answered in the round it began** (#215). The chip behind the
+  bridge is another processor on another crystal, and what ends its stretch
+  is its firmware, on its own turn. The bridge asks for its crystal's
+  runnables to go last in every deterministic round (`LazyHandle::trail`), and
+  ends the host's turn at the instruction where the bus starts stretching
+  (`LazyHandle::yield_executing`), so the target executes up to that instant
+  and serves the byte before the host polls SCL again. Before that, a stretch
+  lasted until the target's next turn — up to the 1 ms default quantum — and a
+  driver with a few hundred microseconds of patience lost the transaction. A
+  board can still ask for a finer interleaving everywhere with a `quantum =
+  20us` statement in its machine file.
 - **Time passes between a byte and its acknowledge.** A transactional read takes
   both at one instant; a bit-banged one takes nine clocks. `st.sysboot` used to
   decide again at the acknowledge whether the byte it had put out was the

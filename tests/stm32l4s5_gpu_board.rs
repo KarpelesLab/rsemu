@@ -138,6 +138,8 @@ struct Asm {
 
 const EQ: u16 = 0x0;
 const NE: u16 = 0x1;
+const CC: u16 = 0x3;
+const MI: u16 = 0x4;
 const PL: u16 = 0x5;
 
 impl Asm {
@@ -740,6 +742,13 @@ fn main_firmware(gpu: &[u8]) -> Vec<u8> {
         .put(0, SPI_CR1, CR1_ON);
     a.li(0, PANEL_FIRST).bl("panel_run");
     a.li(0, l4::MARK).movs(1, M_DREW as u16).str(1, 0, 0);
+    // Wait for the test to say go (`MARK + 8` non-zero), so the frame it
+    // hashes at this mark is this draw alone whichever chip's turn the
+    // scheduler runs first.
+    a.label("go_wait")
+        .ldr(1, 0, 8)
+        .cmp_i(1, 0)
+        .bcc(EQ, "go_wait");
     // Hand over: every panel pad to input, then G_CTRL low (gpu.md: "SCK,
     // MOSI, CS and D/C must all be high-impedance before G_CTRL=0").
     a.li(0, l4::GPIOA).modify(0, MODER, PINS, 0);
@@ -747,6 +756,11 @@ fn main_firmware(gpu: &[u8]) -> Vec<u8> {
     a.spin(0, IDR, 1 << 2, false);
     a.spin(0, IDR, 1 << 2, true);
     a.li(3, l4::MARK).movs(1, M_GPU_DREW as u16).str(1, 3, 0);
+    // And again before taking it back (`MARK + 8` at 2 or more).
+    a.label("go_back")
+        .ldr(1, 3, 8)
+        .cmp_i(1, 2)
+        .bcc(CC, "go_back");
     // Take it back: G_CTRL high, wait out G_BUSY, CS high before it drives.
     a.put(0, BSRR, 1 << 5).spin(0, IDR, 1 << 2, true);
     a.bl("take_bus");
@@ -785,6 +799,12 @@ fn main_firmware(gpu: &[u8]) -> Vec<u8> {
 /// Build the board with `main` in the L4S5 and a blank C011, keeping a
 /// handle on the panel.
 fn board(main: Vec<u8>) -> (Machine, Arc<St77xx>) {
+    board_with(main, Vec::new(), None)
+}
+
+/// [`board`] with `gpu` in the C011's flash (empty: a blank part) and, if
+/// given, the run's own scheduler quantum.
+fn board_with(main: Vec<u8>, gpu: Vec<u8>, quantum: Option<GlobalTime>) -> (Machine, Arc<St77xx>) {
     let l4s5 = catalog::machine("stm32l4s5").expect("this build ships the L4S5");
     let chip = include_str!("../machines/stm32c011-chip.machine");
     let text = include_str!("../machines/tests/stm32l4s5-gpu.machine");
@@ -793,8 +813,12 @@ fn board(main: Vec<u8>) -> (Machine, Arc<St77xx>) {
         .with("stm32c011-chip.machine", chip);
     let mut options = catalog::build_options().expect("the catalog agrees with itself");
     options.realize.media.insert("firmware", main);
-    // A blank part, as the factory ships it: it boots the bootloader.
-    options.realize.media.insert("gpu-firmware", Vec::new());
+    // Empty is a blank part, as the factory ships it: it boots the
+    // bootloader.
+    options.realize.media.insert("gpu-firmware", gpu);
+    if let Some(quantum) = quantum {
+        options.realize.scheduler.quantum = quantum;
+    }
     let captured: Arc<Mutex<Option<Arc<St77xx>>>> = Arc::new(Mutex::new(None));
     let keep = Arc::clone(&captured);
     options.bindings.replace(
@@ -840,6 +864,12 @@ fn poke(m: &Machine, space: &str, addr: u32, value: u32) {
 fn run_us(m: &mut Machine, us: u64) {
     m.run_for(GlobalTime::from_nanos(us * 1_000))
         .expect("it runs");
+}
+
+/// Let the main firmware go on past step `step`: 1 hands the panel over
+/// (it waits at [`M_DREW`]), 2 takes it back (at [`M_GPU_DREW`]).
+fn go(m: &Machine, step: u32) {
+    poke(m, "mem", l4::MARK + 8, step);
 }
 
 fn mark(m: &Machine) -> u64 {
@@ -933,6 +963,7 @@ fn the_main_chip_installs_the_gpu_and_both_draw_on_the_shared_panel() {
     assert_eq!(rgb565(&lcd, 15, 15), RED);
     assert_eq!(rgb565(&lcd, 16, 16), 0, "nothing of the GPU's yet");
     let first = frame_hash(&lcd);
+    go(&m, 1);
 
     // -- the GPU draws while it holds the bus ----------------------------
     run_to(&mut m, M_GPU_DREW, 200_000);
@@ -940,7 +971,13 @@ fn the_main_chip_installs_the_gpu_and_both_draw_on_the_shared_panel() {
     assert_eq!(rgb565(&lcd, 16, 16), GREEN);
     assert_eq!(rgb565(&lcd, 31, 31), GREEN);
     assert_eq!(rgb565(&lcd, 0, 0), RED, "and left the main chip's alone");
+    assert_eq!(
+        rgb565(&lcd, 32, 0),
+        0,
+        "and the main chip waits to take it back"
+    );
     let second = frame_hash(&lcd);
+    go(&m, 2);
 
     // -- the main chip takes it back -------------------------------------
     run_to(&mut m, M_DREW_AGAIN, 200_000);
@@ -962,10 +999,14 @@ fn the_main_chip_installs_the_gpu_and_both_draw_on_the_shared_panel() {
     }
 }
 
-/// The frame memory's FNV-1a after each of the three draws.
+/// The frame memory's FNV-1a after each of the three draws. The main
+/// firmware waits for the test at each mark (`go`), so each is that draw
+/// alone, however the scheduler orders the two chips' turns. Without the
+/// wait the second could hold whatever of the main chip's blue square it
+/// had drawn by the time the test looked, and changed when the order did.
 const FRAME_HASHES: [u64; 3] = [
     0x1ea0_df64_3efa_3b25,
-    0x25eb_82cd_8c8f_d725,
+    0xac35_2e4c_511a_8625,
     0x0d4a_f611_3cf6_4e25,
 ];
 
@@ -987,6 +1028,8 @@ fn a_snapshot_of_the_two_chip_board_resumes_into_the_same_state() {
     );
 
     // Both run on through the GPU's turn and the main chip's second draw.
+    go(&m, 2);
+    go(&other, 2);
     run_us(&mut m, 60_000);
     run_us(&mut other, 60_000);
     assert_eq!(mark(&m), M_DREW_AGAIN, "the original finished");
@@ -1028,4 +1071,255 @@ fn two_pads_fighting_on_a_panel_line_is_counted_not_fatal() {
         0
     );
     run_us(&mut m, 100);
+}
+
+// ---------------------------------------------------------------------------
+// The C011's own I2C slave, polled, under the default quantum (rsemu#215)
+// ---------------------------------------------------------------------------
+
+/// The C011's I2C1 (RM0490 §2.2, §23.7).
+mod c0i2c {
+    pub(super) const BASE: u32 = 0x4000_5400;
+    pub(super) const RCC_APBENR1: u16 = 0x3c;
+    pub(super) const I2C1EN: u32 = 1 << 21;
+    pub(super) const CR1: u16 = 0x00;
+    pub(super) const OAR1: u16 = 0x08;
+    pub(super) const ISR: u16 = 0x18;
+    pub(super) const ICR: u16 = 0x1c;
+    pub(super) const RXDR: u16 = 0x24;
+    pub(super) const TXDR: u16 = 0x28;
+    pub(super) const TXIS: u16 = 1 << 1;
+    pub(super) const RXNE: u16 = 1 << 2;
+    pub(super) const ADDR: u16 = 1 << 3;
+    pub(super) const NACKF: u16 = 1 << 4;
+    pub(super) const STOPF: u16 = 1 << 5;
+}
+
+/// The C011 firmware's slave address, and what it answers command `0x76`
+/// with.
+const GPU_ADDR: u16 = 0x65;
+const GPU_CMD: u16 = 0x76;
+const GPU_REPLY: &[u8; 6] = b"1.3.3\0";
+/// Where the C011 keeps its reply, in flash.
+const GPU_REPLY_AT: u32 = c0::FLASH + 0x1c0;
+/// The C011 counts STOPs here and keeps the last byte written to it at +4.
+const GPU_STOPS: u32 = c0::COUNTER;
+
+/// The C011 as a polled I2C slave at [`GPU_ADDR`]: no interrupts, a main
+/// loop that looks at `I2C_ISR` and serves `ADDR`, `RXNE`, `TXIS`, `STOPF`
+/// and `NACKF` in turn, then spends a while on other work. The block
+/// stretches SCL until software has served what it asked for (RM0490,
+/// I2C slave clock stretching), so every byte of a transaction waits for
+/// this loop.
+fn gpu_slave_firmware() -> Vec<u8> {
+    let mut a = Asm::default();
+    a.li(0, c0::RCC)
+        .modify(0, c0i2c::RCC_APBENR1, 0, c0i2c::I2C1EN);
+    a.li(0, c0i2c::BASE);
+    a.put(0, c0i2c::OAR1, 1 << 15 | u32::from(GPU_ADDR) << 1);
+    a.put(0, c0i2c::CR1, 1);
+    a.li(3, GPU_STOPS).movs(1, 0).str(1, 3, 0);
+    a.li(6, GPU_REPLY_AT);
+    a.label("g_loop").ldr(1, 0, c0i2c::ISR);
+    a.movs(2, c0i2c::ADDR).tst(1, 2).bcc(NE, "g_addr");
+    a.movs(2, c0i2c::RXNE).tst(1, 2).bcc(NE, "g_rxne");
+    a.movs(2, c0i2c::TXIS).tst(1, 2).bcc(NE, "g_txis");
+    a.movs(2, c0i2c::STOPF).tst(1, 2).bcc(NE, "g_stopf");
+    a.movs(2, c0i2c::NACKF).tst(1, 2).bcc(NE, "g_nackf");
+    // Other work: about ten microseconds at 12 MHz.
+    a.movs(5, 40);
+    a.label("g_work").subs(5, 1).bcc(NE, "g_work");
+    a.b("g_loop");
+    // A new transaction: rewind the reply.
+    a.label("g_addr").li(6, GPU_REPLY_AT);
+    a.movs(2, c0i2c::ADDR).str(2, 0, c0i2c::ICR).b("g_loop");
+    a.label("g_rxne")
+        .ldr(2, 0, c0i2c::RXDR)
+        .str(2, 3, 4)
+        .b("g_loop");
+    a.label("g_txis").ldrb(2, 6, 0).adds(6, 1);
+    a.str(2, 0, c0i2c::TXDR).b("g_loop");
+    a.label("g_stopf")
+        .movs(2, c0i2c::STOPF)
+        .str(2, 0, c0i2c::ICR);
+    a.ldr(2, 3, 0).adds(2, 1).str(2, 3, 0).b("g_loop");
+    a.label("g_nackf")
+        .movs(2, c0i2c::NACKF)
+        .str(2, 0, c0i2c::ICR);
+    a.b("g_loop");
+    a.pool(false);
+    let code = a.finish(c0::CODE);
+    let mut img = image(c0::STACK, c0::FLASH, c0::CODE, &code);
+    let at = (GPU_REPLY_AT - c0::FLASH) as usize;
+    assert!(img.len() <= at, "the code runs into the reply");
+    img.resize(at, 0xff);
+    img.extend_from_slice(GPU_REPLY);
+    img
+}
+
+/// What the host leaves at [`l4::MARK`] when the C011 does not acknowledge
+/// its address.
+const NACKED: u64 = 0xed;
+
+/// The host's wait for the C011 to boot: a few milliseconds at 4 MHz.
+const GPU_BOOT_LOOPS: u32 = 4_000;
+
+/// How many times the host looks at SCL after releasing it before it
+/// gives up on a stretching target: some 450 us at the L4S5's 4 MHz, under
+/// the default 1 ms quantum and far over what the C011's loop takes to
+/// serve a byte.
+const SCL_PATIENCE: u16 = 255;
+
+/// The L4S5 bit-banging the C011's slave on PB6/PB7 the way a driver with
+/// a clock-stretch timeout does: write [`GPU_CMD`], STOP, then read
+/// [`GPU_REPLY`]'s length into [`l4::BUF`] and leave [`M_INSTALLED`] at
+/// [`l4::MARK`]. A stretch that outlasts [`SCL_PATIENCE`] leaves
+/// [`FAILED`] there instead; `MARK + 4` counts the SCL releases that
+/// were seen.
+fn gpu_slave_host_firmware() -> Vec<u8> {
+    const SCL_SET: u32 = 1 << 6;
+    const SCL_CLR: u32 = 1 << 22;
+    const SDA_SET: u32 = 1 << 7;
+    const SDA_CLR: u32 = 1 << 23;
+    let mut a = Asm::default();
+    a.li(0, l4::RCC).put(0, l4::RCC_AHB2ENR, 1 << 1);
+    a.li(0, l4::GPIOB).modify(0, OTYPER, 0, 3 << 6);
+    a.put(0, BSRR, 3 << 6)
+        .modify(0, MODER, 0xf << 12, 0x5 << 12);
+    a.li(0, l4::MARK).movs(1, 0).str(1, 0, 4);
+    a.li(4, l4::GPIOB).li(6, l4::BUF);
+    // Give the C011 time to boot and set its slave up: a few milliseconds,
+    // so the transaction starts in the middle of some round.
+    a.li(5, GPU_BOOT_LOOPS);
+    a.label("h_boot").subs(5, 1).bcc(NE, "h_boot");
+    // Write the command.
+    a.bl("i2c_start").movs(0, GPU_ADDR << 1).bl("i2c_tx");
+    a.cmp_i(0, 0).bcc(NE, "nacked");
+    a.movs(0, GPU_CMD).bl("i2c_tx").bl("i2c_stop");
+    // Read the answer: ACK all but the last byte.
+    a.bl("i2c_start").movs(0, GPU_ADDR << 1 | 1).bl("i2c_tx");
+    a.cmp_i(0, 0).bcc(NE, "nacked");
+    a.movs(7, GPU_REPLY.len() as u16);
+    a.label("h_byte")
+        .subs(7, 1)
+        .movs(0, 0)
+        .cmp_i(7, 0)
+        .bcc(NE, "h_go");
+    a.movs(0, 1);
+    a.label("h_go").bl("i2c_rx").strb(0, 6, 0).adds(6, 1);
+    a.cmp_i(7, 0).bcc(NE, "h_byte");
+    a.bl("i2c_stop");
+    a.li(0, l4::MARK).movs(1, M_INSTALLED as u16).str(1, 0, 0);
+    a.label("h_done").b("h_done");
+    a.label("fail")
+        .li(0, l4::MARK)
+        .movs(1, FAILED as u16)
+        .str(1, 0, 0);
+    a.label("h_hang").b("h_hang");
+    a.label("nacked")
+        .li(0, l4::MARK)
+        .movs(1, NACKED as u16)
+        .str(1, 0, 0);
+    a.b("h_hang");
+    a.pool(false);
+
+    // Release SCL and wait for it, at most SCL_PATIENCE looks. r1, r5.
+    a.label("scl_high")
+        .put(4, BSRR, SCL_SET)
+        .movs(5, SCL_PATIENCE);
+    a.label("sh_wait")
+        .ldr(1, 4, IDR)
+        .lsls(1, 1, 25)
+        .bcc(MI, "sh_ok");
+    a.subs(5, 1).bcc(NE, "sh_wait").b("fail");
+    a.label("sh_ok")
+        .li(1, l4::MARK)
+        .ldr(5, 1, 4)
+        .adds(5, 1)
+        .str(5, 1, 4);
+    a.bx_lr();
+    a.label("scl_low").put(4, BSRR, SCL_CLR).bx_lr();
+    a.label("i2c_start")
+        .push()
+        .put(4, BSRR, SDA_SET)
+        .bl("scl_high");
+    a.put(4, BSRR, SDA_CLR).bl("scl_low").pop();
+    a.label("i2c_stop")
+        .push()
+        .put(4, BSRR, SDA_CLR)
+        .bl("scl_high");
+    a.put(4, BSRR, SDA_SET).pop();
+    a.pool(false);
+    // r0 = byte out; returns r0 = 0 for ACK. r3 counts.
+    a.label("i2c_tx").push().movs(3, 8);
+    a.label("tx_bit").movs(1, 0x80).tst(0, 1).bcc(EQ, "tx_zero");
+    a.put(4, BSRR, SDA_SET).b("tx_clk");
+    a.label("tx_zero").put(4, BSRR, SDA_CLR);
+    a.label("tx_clk").bl("scl_high").bl("scl_low");
+    a.lsls(0, 0, 1).subs(3, 1).bcc(NE, "tx_bit");
+    a.put(4, BSRR, SDA_SET).bl("scl_high");
+    a.ldr(0, 4, IDR).lsls(0, 0, 24).lsrs(0, 0, 31);
+    a.bl("scl_low").pop();
+    // r0 = non-zero to NACK; returns the byte in r0. r2 counts, r3 shifts.
+    a.label("i2c_rx").push().mov(7, 0).put(4, BSRR, SDA_SET);
+    a.movs(3, 0).movs(2, 8);
+    a.label("rx_bit").bl("scl_high");
+    a.ldr(1, 4, IDR).lsls(1, 1, 24).lsrs(1, 1, 31);
+    a.lsls(3, 3, 1).orrs(3, 1).bl("scl_low");
+    a.subs(2, 1).bcc(NE, "rx_bit");
+    a.cmp_i(7, 0).bcc(NE, "rx_nack");
+    a.put(4, BSRR, SDA_CLR).b("rx_ackd");
+    a.label("rx_nack").put(4, BSRR, SDA_SET);
+    a.label("rx_ackd").bl("scl_high").bl("scl_low");
+    a.put(4, BSRR, SDA_SET).mov(0, 3).pop();
+    a.pool(false);
+    let code = a.finish(l4::CODE);
+    image(l4::STACK, l4::FLASH, l4::CODE, &code)
+}
+
+/// Run the host's write-then-read against the C011's polled slave: the
+/// bytes it read, or how many SCL releases it saw before a stretch
+/// outlasted its patience.
+fn read_gpu_slave(quantum: Option<GlobalTime>) -> (Machine, Result<Vec<u8>, u64>) {
+    let (mut m, _lcd) = board_with(gpu_slave_host_firmware(), gpu_slave_firmware(), quantum);
+    let mut elapsed = 0;
+    while mark(&m) == 0 && elapsed < 20_000 {
+        run_us(&mut m, 250);
+        elapsed += 250;
+    }
+    let got = match mark(&m) {
+        M_INSTALLED => Ok((0..GPU_REPLY.len() as u32)
+            .map(|i| peek(&m, "mem", l4::BUF + i, Width::U8) as u8)
+            .collect()),
+        FAILED => Err(peek(&m, "mem", l4::MARK + 4, Width::U32)),
+        NACKED => panic!("the C011 did not acknowledge its address: not up yet?"),
+        other => panic!("the host neither finished nor failed in {elapsed} us (mark {other})"),
+    };
+    (m, got)
+}
+
+/// rsemu#215: under the default 1 ms quantum, a bit-banged transaction to
+/// the C011's own polled slave is not lost to the C011 not having run yet
+/// when it stretches SCL.
+#[test]
+fn a_bit_banged_read_of_the_c011s_polled_slave_survives_the_default_quantum() {
+    let (m, got) = read_gpu_slave(None);
+    assert_eq!(
+        got.as_deref(),
+        Ok(&GPU_REPLY[..]),
+        "the host gave up on a stretch (Err: the SCL releases it saw)"
+    );
+    assert_eq!(
+        peek(&m, "gpu.mem", GPU_STOPS + 4, Width::U32),
+        u64::from(GPU_CMD)
+    );
+    assert_eq!(peek(&m, "gpu.mem", GPU_STOPS, Width::U32), 2, "two STOPs");
+}
+
+/// The same transaction with the run's quantum cut to 20 us, which is how
+/// an embedder worked around #215.
+#[test]
+fn a_bit_banged_read_of_the_c011s_polled_slave_at_a_fine_quantum() {
+    let (_m, got) = read_gpu_slave(Some(GlobalTime::from_nanos(20_000)));
+    assert_eq!(got.as_deref(), Ok(&GPU_REPLY[..]));
 }

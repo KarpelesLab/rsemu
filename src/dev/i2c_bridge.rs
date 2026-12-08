@@ -67,6 +67,35 @@
 //! until software has cleared `ADDR` and filled `TXDR`), so the byte is
 //! fetched from the bus when the stretch ends, not when it begins.
 //!
+//! # Two chips
+//!
+//! The bridge's clock is the target chip's, and the host that bit-bangs it is
+//! another processor on another crystal — so whether a stretch ends in time
+//! is a question about how the scheduler interleaves the two. Its
+//! deterministic round runs each processor to the round's end in turn, and a
+//! round is a quantum (1 ms by default) unless something ends it sooner. The
+//! target's firmware is what ends a stretch, and it can only do so on its own
+//! turn: left alone, a stretch that began in the host's turn was released no
+//! earlier than the target's next one, up to a quantum later, and a driver
+//! that gives up on a stretch after a few hundred microseconds lost the
+//! transaction (rsemu#215). Two things keep the two chips together instead:
+//!
+//! * **The target goes last.** The bridge asks for the runnables on its own
+//!   crystal to take their turn after every other runnable
+//!   ([`LazyHandle::trail`]), so the target never stands ahead of the host
+//!   while the host executes.
+//! * **A stretch ends the host's turn.** When the bus starts stretching, the
+//!   bridge ends the turn of whoever is executing at that instruction
+//!   ([`LazyHandle::yield_executing`]); the round closes there, after the
+//!   target has executed up to the same instant, and its firmware has had
+//!   its chance to serve the byte. While the stretch lasts, the bridge's
+//!   poll bounds every round, so the two chips advance a poll at a time
+//!   until it ends.
+//!
+//! What it costs is a round per stretch, and nothing between transactions.
+//! A board can still ask for a finer interleaving of everything with a
+//! `quantum` statement in its machine file.
+//!
 //! # Where it is not the part
 //!
 //! The pads belong to the target chip's GPIO port on silicon, and its
@@ -166,10 +195,14 @@ impl I2cSlave for Face {
         let stretching = self.bus.stretching();
         if stretching {
             // The engine is about to hold SCL (or already does): make sure the
-            // scheduler asks for our next poll. Takes no lock of its own.
+            // scheduler asks for our next poll, and end the host's turn here,
+            // so that the chip the stretch is waiting for executes up to this
+            // instant before the host polls SCL again (module docs, *Two
+            // chips*). Neither takes a lock of the scheduler's.
             let handle = self.lazy.lock().clone();
             if let Some(handle) = handle {
                 handle.event_moved();
+                handle.yield_executing();
             }
         }
         stretching
@@ -388,6 +421,9 @@ impl Device for I2cBridge {
     }
 
     fn attach_lazy(&self, handle: LazyHandle) {
+        // The chip behind the bridge takes its turn after the host's, so a
+        // stretch can be answered in the round it began (module docs).
+        handle.trail();
         *self.face.lazy.lock() = Some(handle);
     }
 }
