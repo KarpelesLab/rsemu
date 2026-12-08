@@ -201,11 +201,7 @@ const SLICE_NS: [u64; 4] = [271_000, 1_000, 1_233_000, 97_300];
 /// `slices` slices, and hold each translated one to the interpreter's state
 /// hash and trace after every slice. Returns the boards, the interpreter's
 /// first.
-fn lockstep(
-    firmware: Image,
-    qspi: Option<Image>,
-    slices: usize,
-) -> Vec<(&'static str, Board)> {
+fn lockstep(firmware: Image, qspi: Option<Image>, slices: usize) -> Vec<(&'static str, Board)> {
     let mut boards: Vec<(&str, Board)> = ENGINES
         .iter()
         .map(|&e| (e, boot(e, firmware(), qspi.map(|q| q()))))
