@@ -2765,6 +2765,14 @@ dev-stm32 = ["bus-swi", "bus-uart"]
 # DMEIF never fire; the DMAMUX is a separate class, `dev-stm32-dmamux`. See the
 # module header for exactly what each of those costs. Written from ST RM0090
 # and RM0351; no emulator source was consulted (ROADMAP.md §1).
+#
+# It also brings the H7's **MDMA** (src/dev/stm32/mdma.rs), class `st.mdma`
+# (RM0399/RM0433 §14), the other DMA controller of that family and a bus
+# master of its own: sixteen channels moving buffers of `TLEN + 1` bytes in
+# blocks, repeated blocks and linked lists, on one of sixty-four peripheral
+# request pins (`req0`..`req63`, RM0399 §14's numbering) or a software
+# request, with packing, the mask write, the five per-channel flags and one
+# `irq`. Lazily advanced on its clock domain, a tick an item.
 # `no_std + alloc`, no `unsafe`, no dependencies.
 dev-stm32-dma = []
 
@@ -2786,7 +2794,15 @@ dev-stm32-dma = []
 # `RCC_AHB1ENR.DMA2DEN`. `variant = "f7"` adds `AI`/`RBS` (RM0385) and
 # `variant = "u5"` the line-offset mode and fixed-colour blends (RM0456).
 # YCbCr input is not modelled. No emulator, driver or HAL source was consulted
-# (ROADMAP.md §1). `no_std + alloc`, no `unsafe`, no dependencies.
+# (ROADMAP.md §1).
+#
+# It also brings the H7's other graphics engine, the **hardware JPEG codec**
+# (src/dev/stm32/jpeg.rs), class `st.jpeg` (RM0399/RM0433 §36): ITU-T T.81
+# baseline decoding, written from T.81 -- header parsing into `CONFR1`-`7`
+# and `QMEM` with `HPDF`, MCUs out in the codec's YCbCr block layout, both
+# sixteen-word FIFOs with their flags, interrupt and MDMA request outputs,
+# `EOCF` -- lazily advanced at a block per 64 ticks. Encoding takes its input
+# and ends without output. `no_std + alloc`, no `unsafe`, no dependencies.
 dev-stm32-dma2d = []
 
 # The STM32 LTDC (src/dev/stm32/ltdc.rs), class `st.ltdc`: the LCD-TFT display
@@ -3879,9 +3895,9 @@ machine-stm32l496 = ["machine-stm32l476", "dev-stm32-firewall", "dev-stm32-crs"]
 # model unless the board's `cache` parameter says "incoherent". The display
 # path the OneKey Touch/Pro use is here: DMA2D, the LTDC on a host-visible
 # panel, and the FMC's SDRAM banks, fitted with `-p sdram1=`/`sdram2=`. The
-# SPIs, QUADSPI, ADC1-3, the EXTI and SYSCFG, USB OTG1/2 and DMAMUX1 are
-# there too; what has no class (MDMA, BDMA, DCMI and more) is left
-# unmapped. Written from ST RM0433 and the CMSIS stm32h743xx.h (Apache-2.0).
+# SPIs, QUADSPI, ADC1-3, the EXTI and SYSCFG, USB OTG1/2, DMAMUX1, the MDMA
+# and the JPEG codec's decoder are there too; what has no class (BDMA and
+# more) is left unmapped. Written from ST RM0433 and the CMSIS stm32h743xx.h (Apache-2.0).
 # Adds no dependencies.
 machine-stm32h743 = [
     "cpu-arm-v7m",
@@ -3907,7 +3923,8 @@ machine-stm32h743 = [
     # The FMC, whose registers SystemInit writes before main, with SDRAM
     # behind its `h7` variant.
     "dev-stm32-fmc",
-    # The Chrom-ART accelerator, `st.dma2d`, at 0x52001000.
+    # The Chrom-ART accelerator, `st.dma2d`, at 0x52001000, and the JPEG
+    # codec, `st.jpeg`, at 0x52003000.
     "dev-stm32-dma2d",
     # The LCD-TFT controller, `st.ltdc`, at 0x50001000.
     "dev-stm32-ltdc",

@@ -24,6 +24,8 @@
 //! | [`dsi`] | `st.dsi` | the F469's DSI Host and wrapper: generic/DCS packets to a panel, video and adapted command mode from the LTDC, TE, the regulator and PLL (RM0386) |
 //! | [`ltdc`] | `st.ltdc` | the LCD-TFT display controller of the F429/F7/H7: two blended layers of guest memory scanned out on the pixel clock, shadow registers, line and reload interrupts (RM0433 §32) |
 //! | [`dma2d`] | `st.dma2d` | the Chrom-ART accelerator of the F42x/F7/U5: fills, copies, pixel-format conversion and blending as a bus master, both CLUTs (RM0090 §11) |
+//! | [`mdma`] | `st.mdma` | the H7's master DMA: sixteen channels of buffer, block, repeated-block and linked-list transfers on peripheral or software requests (RM0399 §14) |
+//! | [`jpeg`] | `st.jpeg` | the H7's hardware JPEG codec: T.81 baseline decoding into MCUs, header parsing, its FIFOs and MDMA requests (RM0399 §36) |
 //! | [`dmamux`] | `st.dmamux` | the DMA request multiplexer of the L4+/G4/WB (RM0432 §14): `CxCR` routing, synchronization and the four request generators |
 //! | [`octospi`] | `st.octospi` | the L4+/H7A3/L5/U5 OCTOSPI, indirect and memory-mapped |
 //! | [`quadspi`] | `stm32.quadspi` | the H7's QUADSPI (RM0433 §23): its 32-byte FIFO, indirect and status-polling modes, and the memory-mapped window |
@@ -123,6 +125,14 @@ pub mod dma;
 #[cfg(feature = "dev-stm32-dma2d")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-stm32-dma2d")))]
 pub mod dma2d;
+
+#[cfg(feature = "dev-stm32-dma2d")]
+#[cfg_attr(docsrs, doc(cfg(feature = "dev-stm32-dma2d")))]
+pub mod jpeg;
+
+#[cfg(feature = "dev-stm32-dma")]
+#[cfg_attr(docsrs, doc(cfg(feature = "dev-stm32-dma")))]
+pub mod mdma;
 
 #[cfg(feature = "dev-stm32-ltdc")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-stm32-ltdc")))]
@@ -425,6 +435,10 @@ pub fn register_classes(registry: &mut crate::core::Registry) -> Result<()> {
     dma::register(registry)?;
     #[cfg(feature = "dev-stm32-dma2d")]
     dma2d::register(registry)?;
+    #[cfg(feature = "dev-stm32-dma2d")]
+    jpeg::register(registry)?;
+    #[cfg(feature = "dev-stm32-dma")]
+    mdma::register(registry)?;
     #[cfg(feature = "dev-stm32-ltdc")]
     ltdc::register(registry)?;
     #[cfg(feature = "dev-stm32-dsi")]
@@ -538,6 +552,10 @@ pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
     dma::bind(bindings)?;
     #[cfg(feature = "dev-stm32-dma2d")]
     dma2d::bind(bindings)?;
+    #[cfg(feature = "dev-stm32-dma2d")]
+    jpeg::bind(bindings)?;
+    #[cfg(feature = "dev-stm32-dma")]
+    mdma::bind(bindings)?;
     #[cfg(feature = "dev-stm32-ltdc")]
     ltdc::bind(bindings)?;
     #[cfg(feature = "dev-stm32-dsi")]
@@ -652,6 +670,10 @@ pub fn schemas() -> Vec<ClassSchema> {
     out.push(dma::schema());
     #[cfg(feature = "dev-stm32-dma2d")]
     out.push(dma2d::schema());
+    #[cfg(feature = "dev-stm32-dma2d")]
+    out.push(jpeg::schema());
+    #[cfg(feature = "dev-stm32-dma")]
+    out.push(mdma::schema());
     #[cfg(feature = "dev-stm32-ltdc")]
     out.push(ltdc::schema());
     #[cfg(feature = "dev-stm32-dsi")]
