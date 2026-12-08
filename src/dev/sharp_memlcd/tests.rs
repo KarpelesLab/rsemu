@@ -144,6 +144,112 @@ fn the_ls018b7dh02_takes_nine_bit_addresses_in_its_own_header() {
 }
 
 #[test]
+fn an_address_off_the_panel_skips_only_its_own_line() {
+    // LD-29604B Table 6-4-1 numbers the LS018B7DH02's lines 1 to 303:
+    // address 0 and 304 name nothing, but each still takes its data period
+    // and the line after it lands.
+    let d = build("ls018b7dh02");
+    let layout = d.shared.layout;
+    let black = vec![false; 230];
+    let gen0 = d.panel().generation();
+    send_bits(
+        &d,
+        &update(
+            &layout,
+            false,
+            &[
+                (0, black.clone()),
+                (2, black.clone()),
+                (304, black.clone()),
+                (303, black),
+            ],
+        ),
+    );
+    assert_eq!(d.panel().generation(), gen0 + 2, "two lines landed");
+    assert_eq!(d.pixel(0, 0), Some(true), "address 0 is no line");
+    assert_eq!(d.pixel(0, 1), Some(false), "line 2 after address 0");
+    assert_eq!(d.pixel(229, 302), Some(false), "line 303 after 304");
+    assert_eq!(
+        (0..303).filter(|&y| d.pixel(5, y) == Some(false)).count(),
+        2
+    );
+}
+
+#[test]
+fn first_address_zero_counts_lines_from_zero() {
+    let d = MemLcd::new(
+        &Props::new()
+            .with("model", "ls018b7dh02")
+            .with("first-address", 0u64),
+    )
+    .unwrap();
+    let layout = d.shared.layout;
+    // A whole frame as a firmware counting from 0 sends it: 0 to 302, row
+    // `y` black at x == y % 230, then the trailer.
+    let lines: Vec<(u32, Vec<bool>)> = (0..303)
+        .map(|y| (y, (0..230).map(|x| x != y % 230).collect()))
+        .collect();
+    send_bits(&d, &update(&layout, false, &lines));
+    assert_eq!(d.pixel(0, 0), Some(false), "address 0 is the top line");
+    assert_eq!(d.pixel(1, 0), Some(true));
+    assert_eq!(
+        d.pixel(72, 302),
+        Some(false),
+        "302 % 230 on the bottom line"
+    );
+    assert_eq!(d.pixel(0, 230), Some(false));
+    // The trailer named line 0 too, and wrote nothing into it.
+    assert_eq!(d.pixel(1, 0), Some(true));
+    // Out of range here is 303 and above.
+    send_bits(
+        &d,
+        &update(
+            &layout,
+            false,
+            &[(303, vec![false; 230]), (1, vec![false; 230])],
+        ),
+    );
+    assert_eq!(d.pixel(5, 1), Some(false));
+    assert_eq!(d.pixel(5, 302), Some(true));
+}
+
+#[test]
+fn the_other_parts_still_count_from_one() {
+    for model in [
+        "ls013b7dh03",
+        "ls027b7dh01",
+        "ls044q7dh01",
+        "ls012b7dd01",
+        "ls013b4dn04",
+    ] {
+        let d = build(model);
+        let layout = d.shared.layout;
+        let (w, h) = d.size();
+        send_bits(&d, &update(&layout, false, &[(1, vec![false; w as usize])]));
+        assert_eq!(
+            d.pixel(0, 0),
+            Some(false),
+            "{model}: address 1 is the top line"
+        );
+        let d = build(model);
+        send_bits(
+            &d,
+            &update(
+                &layout,
+                false,
+                &[(0, vec![false; w as usize]), (h, vec![false; w as usize])],
+            ),
+        );
+        assert_eq!(d.pixel(0, 0), Some(true), "{model}: address 0 is no line");
+        assert_eq!(
+            d.pixel(0, h - 1),
+            Some(false),
+            "{model}: the bottom line still lands"
+        );
+    }
+}
+
+#[test]
 fn msb_first_words_reach_the_same_pixels() {
     let d = MemLcd::new(&Props::new().with("bit-order", "msb")).unwrap();
     let slave = d.spi_slave();

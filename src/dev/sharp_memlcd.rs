@@ -13,7 +13,7 @@
 //! Bits are counted here in the order they cross the wire:
 //!
 //! ```text
-//!  header (16):   M0 M1 M2  dummy…  AG0 … AGn      line address, LSB first, from 1
+//!  header (16):   M0 M1 M2  dummy…  AG0 … AGn      line address, LSB first
 //!  data:          D1 … Dwidth  dummy…              leftmost pixel first
 //!  then (16):     dummy…  AG0 … AGn                the next line's address, or
 //!                 dummy × 16                         the trailer that ends the frame
@@ -23,8 +23,24 @@
 //! to white, and both clear is display mode, which only carries `M1`. A run of
 //! lines is one frame: after each line the next sixteen bits either name
 //! another line in the same place the header did, or are all dummy and end
-//! the frame (lines count from 1, so address 0 is never a line). A frame ends
-//! when `SCS` falls in any case.
+//! the frame. A frame ends when `SCS` falls in any case.
+//!
+//! # Line addresses
+//!
+//! Sharp's tables number the top line 1 (LS018B7DH02 Table 6-4-1: `GL1` is
+//! `AG0` alone, `GL303` is `0x12F`; the LS013B7DH03 and LS027B7DH01 tables
+//! likewise), so address 0 is no line and the all-dummy trailer names
+//! nothing. A firmware that counts its lines from 0 exists on shipping glass
+//! (an LS018B7DH02-class product writes 0 to 302), so `first-address = 0`
+//! makes address 0 the top line; the trailer is then the top line's address
+//! too, and the frame ends only when `SCS` falls — which every firmware does
+//! after its trailer.
+//!
+//! An address that names no line on the part — 0 with the default, or one
+//! past the bottom — still takes its data period: the bits are clocked into
+//! the panel's line latch (LD-29604B §6-6-2) and go nowhere, and the next
+//! sixteen bits are read as the next address. Only a header that is not a
+//! data update ends the frame early.
 //!
 //! The layout varies by part, so the `model` property carries it:
 //!
@@ -138,6 +154,8 @@ struct Layout {
     addr_bits: u32,
     /// The data period, in bits: the pixels and the dummies padding them.
     line_bits: u32,
+    /// The address of the top line: 1 as Sharp numbers them, or 0.
+    first: u32,
 }
 
 impl Layout {
@@ -148,6 +166,7 @@ impl Layout {
             addr_at: 8,
             addr_bits,
             line_bits,
+            first: 1,
         }
     }
 
@@ -160,6 +179,7 @@ impl Layout {
                 addr_at: 7,
                 addr_bits: 9,
                 line_bits: 240,
+                first: 1,
             },
             "ls027b7dh01" => Layout::standard(400, 240, 8, 400),
             "ls044q7dh01" => Layout::standard(320, 240, 8, 320),
@@ -224,7 +244,8 @@ struct State {
     /// The bits of the header or separator so far, wire order from bit 0.
     bits: u32,
     count: u32,
-    /// The line being written, from 0.
+    /// The line being written, from 0; the panel's height while a data
+    /// period whose address named no line runs out.
     line: u32,
     /// The current `VCOM` polarity.
     vcom: bool,
@@ -269,7 +290,9 @@ impl State {
     fn address(&self, layout: &Layout) -> Option<u32> {
         let mask = (1u32 << layout.addr_bits) - 1;
         let address = (self.bits >> layout.addr_at) & mask;
-        (1..=layout.height).contains(&address).then(|| address - 1)
+        address
+            .checked_sub(layout.first)
+            .filter(|&line| line < layout.height)
     }
 }
 
@@ -316,13 +339,17 @@ impl Shared {
                 }
             }
             Phase::Data => {
-                if s.count < l.width {
+                // A line that is not on the part (`line == height`) only
+                // runs its data period out.
+                if s.count < l.width && s.line < l.height {
                     let at = (s.line * l.width + s.count) as usize;
                     s.memory[at] = u8::from(bit);
                 }
                 s.count += 1;
                 if s.count == l.line_bits {
-                    s.generation = s.generation.wrapping_add(1);
+                    if s.line < l.height {
+                        s.generation = s.generation.wrapping_add(1);
+                    }
                     s.phase = Phase::Next;
                     s.bits = 0;
                     s.count = 0;
@@ -339,14 +366,15 @@ impl Shared {
         }
     }
 
-    /// Sixteen bits have named a line, or not.
+    /// Sixteen bits have named a line, or not. Either way a data update
+    /// goes on to the data period: an address off the panel still takes its
+    /// 240-odd bits, and the next line follows them.
     fn start_line(&self, s: &mut State) {
-        match s.address(&self.layout) {
-            Some(line) if s.update => {
-                s.line = line;
-                s.phase = Phase::Data;
-            }
-            _ => s.phase = Phase::Done,
+        if s.update {
+            s.line = s.address(&self.layout).unwrap_or(self.layout.height);
+            s.phase = Phase::Data;
+        } else {
+            s.phase = Phase::Done;
         }
         s.count = 0;
     }
@@ -495,6 +523,7 @@ impl MemLcd {
             _ => BitOrder::LsbFirst,
         };
         let external_vcom = r.or("extcomin", false)?;
+        let first = r.or_range("first-address", 1u64, 0..=1)? as u32;
         let bus_name = r.optional_str("bus")?.map(String::from);
         let cs = r.or_range("cs", 0u64, 0..=MAX_CHIP_SELECTS as u64 - 1)?;
         r.finish()?;
@@ -520,6 +549,7 @@ impl MemLcd {
                 )));
             }
         };
+        let layout = Layout { first, ..layout };
         let shared = Arc::new(Shared {
             layout,
             order,
@@ -634,6 +664,13 @@ pub static CLASS: DeviceClass = DeviceClass {
             summary: "EXTMODE high: VCOM follows the `extcomin` pin, not M1 (default false)",
         },
         PropertySpec {
+            name: "first-address",
+            kind: ValueKind::Uint,
+            required: false,
+            summary: "the line address of the top line: 1 as Sharp's tables number them \
+                      (default), or 0 for a panel whose firmware counts from 0",
+        },
+        PropertySpec {
             name: "bus",
             kind: ValueKind::Str,
             required: false,
@@ -733,9 +770,10 @@ impl Device for MemLcd {
         s.bits = r.read_u32()? & 0xffff;
         s.count = r.read_u32()?;
         // A snapshot is untrusted: a line or a count past the layout would
-        // index outside memory.
+        // index outside memory. `height` itself is the line that is not on
+        // the part.
         s.line = r.read_u32()?;
-        if s.line >= l.height || s.count > l.line_bits.max(16) {
+        if s.line > l.height || s.count > l.line_bits.max(16) {
             return Err(Error::State(String::from(
                 "a memory LCD snapshot with a frame outside the panel",
             )));
@@ -816,6 +854,7 @@ pub fn schema() -> crate::machine::validate::ClassSchema {
         .prop(PropSchema::new("height", ValueKind::Uint).range(1, MAX_CUSTOM_HEIGHT))
         .prop(PropSchema::new("bit-order", ValueKind::Str).values(&["lsb", "msb"]))
         .prop(PropSchema::new("extcomin", ValueKind::Bool))
+        .prop(PropSchema::new("first-address", ValueKind::Uint).range(0, 1))
         .prop(PropSchema::new("bus", ValueKind::Str))
         .prop(PropSchema::new("cs", ValueKind::Uint).range(0, MAX_CHIP_SELECTS as u64 - 1))
         .port(spi_pin::SCK_NAME, PortDir::In)
