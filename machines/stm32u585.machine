@@ -128,6 +128,8 @@ machine "stm32u585" {
     pclk1   = "pclk1", pclk2 = "pclk2", pclk3 = "pclk3"
     timclk1 = "timclk1", timclk2 = "timclk2"
     rtcclk  = "rtcclk"
+    # The reset controller: a cause resets the whole chip, not the core alone.
+    system-reset = true
   }
   object pwr "st.pwr" { clock = hse, variant = "u5" }
   object icache "st.icache" { clock = hclk, variant = "icache" }
@@ -590,21 +592,18 @@ machine "stm32u585" {
   wire gpioc.p13 -> tamp.in1
   wire gpioc.p13 -> rtc.ts
 
-  # Resets. Each source latches its own cause in RCC_CSR; they meet at a
-  # wire.or rather than sharing a net, so firmware can still tell which one
-  # rebooted it. SYSRESETREQ is the software reset (`NVIC_SystemReset()`,
-  # RCC_CSR.SFTRSTF, RM0456 §11); OBL_LAUNCH reloads the option bytes,
-  # which is a reset too.
-  object sysreset "wire.or" { inputs = 4 }
+  # Resets. Each source latches its own cause in RCC_CSR — they stay on
+  # separate nets, so firmware can still tell which one rebooted it — and
+  # the RCC, with `system-reset = true`, resets the machine, warm: "all
+  # registers to their reset values except the reset flags in the clock
+  # controller CSR register and the registers in the Backup domain"
+  # (RM0456 §11). SYSRESETREQ is the software reset (`NVIC_SystemReset()`,
+  # RCC_CSR.SFTRSTF); OBL_LAUNCH reloads the option bytes, which is a reset
+  # too.
   wire cpu.sysresetreq -> rcc.sftrst
-  wire cpu.sysresetreq -> sysreset.in3
   wire iwdg.reset      -> rcc.iwdgrst
-  wire iwdg.reset      -> sysreset.in0
   wire wwdg.reset      -> rcc.wwdgrst
-  wire wwdg.reset      -> sysreset.in1
   wire eflash.reset    -> rcc.oblrst
-  wire eflash.reset    -> sysreset.in2
-  wire sysreset.out    -> cpu.reset
   wire dbgmcu.iwdg  -> iwdg.freeze
   wire dbgmcu.wwdg  -> wwdg.freeze
 }

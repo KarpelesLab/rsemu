@@ -10,11 +10,20 @@
 //! and spins forever on the `b .` after the store — which is what the F4 and
 //! U5 boards did until this file existed.
 //!
+//! "All registers to their reset values except the reset flags in the clock
+//! controller CSR register and the registers in the Backup domain" — so the
+//! reset reaches every peripheral, not the core alone. Until the boards set
+//! `system-reset = true` on their RCC it reached the core alone, and a
+//! USART configured before `NVIC_SystemReset()` was still configured after
+//! it, which firmware that sets a peripheral up from its reset state does
+//! not survive.
+//!
 //! The program is branch-free and does the same thing on every boot: record
-//! `RCC_CSR` and bump a boot counter at the bottom of SRAM, then request the
-//! reset. SRAM survives, because the reset reaches the core through a
-//! `wire.or` and not the RAM, so the counter says how many boots there were
-//! and the recorded word says what the last one found.
+//! `RCC_CSR`; record a USART's `CR1` and then enable the USART; bump a
+//! backup-domain register and a boot counter at the bottom of SRAM; then
+//! request the reset. SRAM survives a system reset, and so does the backup
+//! domain, so the counters say how many boots there were and the recorded
+//! words say what the last one found.
 //!
 //! Each board is gated on its own feature.
 
@@ -62,6 +71,16 @@ struct Board {
     csr: u32,
     /// The bottom of SRAM, where the program leaves its evidence.
     sram: u32,
+    /// Stores made on every boot before the probe: the clock gates of the
+    /// blocks it touches, and the backup domain's write unlock.
+    setup: &'static [(u32, u32)],
+    /// A USART's `CR1` — USART2 on an F4, USART1 on a U5 — which resets to
+    /// zero on both families.
+    cr1: u32,
+    /// What the program writes to it: `UE | TE | RE`.
+    cr1_on: u32,
+    /// A backup register, which a system reset leaves alone.
+    bkp: u32,
 }
 
 /// The F4s alias their boot memory at zero and keep SRAM1 at `0x20000000`.
@@ -72,6 +91,18 @@ fn f4(name: &'static str) -> Board {
         stack: 0x2002_0000,
         csr: 0x4002_3800 + 0x74,
         sram: 0x2000_0000,
+        setup: &[
+            // RCC_APB1ENR.PWREN and USART2EN (RM0090 §7.3.13).
+            (0x4002_3800 + 0x40, 1 << 28 | 1 << 17),
+            // PWR_CR.DBP: the backup domain takes writes (§5.4.1).
+            (0x4000_7000, 1 << 8),
+        ],
+        // USART2, the one every F4 board has, is on APB1 at 0x40004400;
+        // CR1 is at +0x0C, UE is bit 13 (RM0090 §30.6.4).
+        cr1: 0x4000_4400 + 0x0c,
+        cr1_on: 1 << 13 | 1 << 3 | 1 << 2,
+        // RTC_BKP0R (§26.6.20).
+        bkp: 0x4000_2800 + 0x50,
     }
 }
 
@@ -86,6 +117,22 @@ fn u5(name: &'static str, secure: bool) -> Board {
         stack: 0x2003_0000 + alias,
         csr: 0x4602_0c00 + alias + 0xf4,
         sram: 0x2000_0000 + alias,
+        // The peripherals below are reached through their Non-secure
+        // addresses on both boards; they are Non-secure out of reset.
+        setup: &[
+            // RCC_AHB3ENR.PWREN, RCC_APB2ENR.USART1EN, RCC_APB3ENR.RTCAPBEN
+            // (RM0456 §11, the RCC register map).
+            (0x4602_0c00 + 0x94, 1 << 2),
+            (0x4602_0c00 + 0xa4, 1 << 14),
+            (0x4602_0c00 + 0xa8, 1 << 21),
+            // PWR_DBPR.DBP (RM0456 §10, the PWR register map).
+            (0x4602_0800 + 0x28, 1),
+        ],
+        // USART1 at 0x40013800; CR1 is at +0, UE is bit 0.
+        cr1: 0x4001_3800,
+        cr1_on: 1 << 3 | 1 << 2 | 1,
+        // TAMP_BKP0R (RM0456 §64).
+        bkp: 0x4600_7c00 + 0x100,
     }
 }
 
@@ -138,16 +185,43 @@ fn load32(d: u16, value: u32) -> Vec<u16> {
 
 /// ```text
 ///   entry: SRAM[0] = RCC_CSR          ; what this boot found
+///          *setup = …                 ; clock gates, backup-domain unlock
+///          SRAM[8] = CR1              ; what this boot found
+///          CR1 = UE | TE | RE
+///          SRAM[12] = CR1             ; that the write took
+///          BKP += 1                   ; a backup-domain boot counter
+///          SRAM[16] = BKP             ; read back through the bus
 ///          SRAM[4] += 1               ; how many boots there have been
 ///          AIRCR = 0x05FA0004         ; NVIC_SystemReset()
 ///          b .                        ; where an unwired board stays
 /// ```
+///
+/// The boot counter is the last thing written, so a count of two means the
+/// words before it were recorded by a boot that followed a reset.
 fn firmware(b: &Board) -> Vec<u8> {
     let mut main: Vec<u16> = Vec::new();
     main.extend(load32(0, b.csr));
     main.push(ldr_imm(1, 0, 0));
     main.extend(load32(2, b.sram));
     main.push(str_imm(1, 2, 0));
+    for &(addr, value) in b.setup {
+        main.extend(load32(0, addr));
+        main.extend(load32(1, value));
+        main.push(str_imm(1, 0, 0));
+    }
+    main.extend(load32(0, b.cr1));
+    main.push(ldr_imm(1, 0, 0));
+    main.push(str_imm(1, 2, 8));
+    main.extend(load32(1, b.cr1_on));
+    main.push(str_imm(1, 0, 0));
+    main.push(ldr_imm(1, 0, 0));
+    main.push(str_imm(1, 2, 12));
+    main.extend(load32(0, b.bkp));
+    main.push(ldr_imm(1, 0, 0));
+    main.push(adds(1, 1));
+    main.push(str_imm(1, 0, 0));
+    main.push(ldr_imm(1, 0, 0));
+    main.push(str_imm(1, 2, 16));
     main.push(ldr_imm(3, 2, 4));
     main.push(adds(3, 1));
     main.push(str_imm(3, 2, 4));
@@ -189,7 +263,9 @@ fn software_reset_restarts(b: &Board) {
         b.name
     );
 
-    m.run_for(GlobalTime::from_nanos(1_000_000))
+    // A system reset is taken at a quantum boundary, so give the run
+    // several of them.
+    m.run_for(GlobalTime::from_nanos(10_000_000))
         .expect("the machine runs");
 
     let boots = peek(&m, b.sram + 4);
@@ -212,6 +288,30 @@ fn software_reset_restarts(b: &Board) {
         b.name
     );
     assert_ne!(peek(&m, b.csr) & SFTRSTF, 0, "{}: RCC_CSR.SFTRSTF", b.name);
+
+    // The write took, so a zero below is the reset's doing and not a
+    // register that ignores the program.
+    assert_eq!(
+        peek(&m, b.sram + 12),
+        u64::from(b.cr1_on),
+        "{}: USART CR1 did not take the write",
+        b.name
+    );
+    assert_eq!(
+        peek(&m, b.sram + 8),
+        0,
+        "{}: USART CR1 kept its value through the system reset",
+        b.name
+    );
+    // The backup domain kept counting: one per boot, and possibly the one
+    // a boot in progress has already added. Read back by the firmware rather than peeked: the run may end just
+    // after a reset, with the register's clock gate closed again.
+    let bkp = peek(&m, b.sram + 16);
+    assert!(
+        bkp == boots || bkp == boots + 1,
+        "{}: the backup register counted {bkp} boot(s) of {boots} — the backup domain was reset",
+        b.name
+    );
 }
 
 #[cfg(feature = "machine-stm32f407")]

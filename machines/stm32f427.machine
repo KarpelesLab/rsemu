@@ -404,6 +404,8 @@ machine "stm32f427" {
     pclk1   = "pclk1", pclk2 = "pclk2"
     timclk1 = "timclk1", timclk2 = "timclk2"
     rtcclk  = "rtcclk"
+    # The reset controller: a cause resets the whole chip, not the core alone.
+    system-reset = true
   }
 
   # `PWR_CR.DBP` is the only thing on this board with a consumer: it is what
@@ -658,7 +660,7 @@ machine "stm32f427" {
   # `WINR`; the window one counts PCLK1 and `wdgtb-shift = 7` puts `WDGTB` at
   # bits [8:7], which is where an F4 has it (an L4 moved it to [12:11]).
   #
-  # Both drive `reset`, and both are wired to the core's reset input below.
+  # Both drive `reset`, and both are wired to RCC's reset causes below.
   object iwdg "st.iwdg" { clock = lsi,           window = false }
   object wwdg "st.wwdg" { clock = pclk1,         wdgtb-shift = 7 }
 
@@ -1237,47 +1239,21 @@ machine "stm32f427" {
   #
   # Either watchdog expiring pulses `reset`, and so does the core's own
   # `SYSRESETREQ` (`AIRCR = 0x05FA0004`, which is `NVIC_SystemReset()`); each
-  # is a system reset on the part: the core restarts and `RCC_CSR` remembers
-  # which of the three did it, because the flag is RCC's state and not the
-  # source's (RM0090 §6.1.2, §7.3.21: `SFTRSTF` for the software reset). So
-  # each pulse goes two places — the core's reset input, and the matching
-  # cause pin on RCC. That is the whole of the difference between a board that reboots and
-  # a board whose firmware can tell you *why* it rebooted.
+  # is a system reset on the part: "all registers to their reset values
+  # except the reset flags in the clock controller CSR register and the
+  # registers in the Backup domain" (RM0090 §6.1.2). So each goes to its own
+  # cause pin on RCC, which latches the flag in `RCC_CSR` (§7.3.21) — with
+  # `PINRSTF`, as `st.rcc` documents — and, with `system-reset = true`
+  # above, resets the machine, warm: every peripheral back to its reset
+  # state with the core, RAM and the backup domain kept.
   #
-  # `cpu.reset` resets the core and not the peripherals, which is narrower than
-  # the part: a real `NRST` clears every block on the die. Nothing here relies
-  # on the difference, and widening it needs a machine-level reset sink that
-  # does not exist yet.
-  #
-  # **The OR gate is load-bearing and the obvious wiring is wrong.** Writing
-  #
-  #     wire iwdg.reset -> cpu.reset        # do not do this
-  #     wire iwdg.reset -> rcc.iwdgrst
-  #     wire wwdg.reset -> cpu.reset
-  #     wire wwdg.reset -> rcc.wwdgrst
-  #
-  # puts all four ends on **one net**, because `cpu.reset` is a sink of both
-  # and a net is the transitive closure of what touches it — which is what a
-  # wire *is*, and is right for copper. It is not right for this: on the die
-  # these are two separate signals that happen to reach the same reset
-  # controller, and merging them means either watchdog expiring sets *both*
-  # `IWDGRSTF` and `WWDGRSTF`, so firmware can no longer tell which one
-  # rebooted it. Every unit test in the tree passes with that wiring;
-  # `tests/stm32f407_watchdog.rs` is what catches it.
-  #
-  # So each source keeps its own net, reaching only its own cause pin and one
-  # input of the gate, and the gate is the single thing that drives the core.
-  # `SYSRESETREQ` is no different: on the watchdogs' net it would set
-  # `SFTRSTF` on every watchdog reset, and on `cpu.reset`'s own net, every
-  # watchdog reset would look like a software one.
-  object sysreset "wire.or" { inputs = 3 }
+  # Each source keeps its own net. **Do not join them**: a net is the
+  # transitive closure of what touches it, so two sources on one net set
+  # both flags, and firmware can no longer tell which one rebooted it
+  # (`tests/stm32f407_watchdog.rs` is what catches it).
   wire cpu.sysresetreq -> rcc.sftrst
-  wire cpu.sysresetreq -> sysreset.in0
   wire iwdg.reset      -> rcc.iwdgrst
-  wire iwdg.reset      -> sysreset.in1
   wire wwdg.reset      -> rcc.wwdgrst
-  wire wwdg.reset      -> sysreset.in2
-  wire sysreset.out    -> cpu.reset
 
   # -- the debug freeze lines ------------------------------------------------
   #
