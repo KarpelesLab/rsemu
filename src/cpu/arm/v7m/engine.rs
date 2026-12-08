@@ -98,9 +98,16 @@
 //!
 //! * every store this core makes — from a block or from the interpreter —
 //!   reports what it touched (`Exec::watch_stores`), and the block cache
-//!   drops every translation of a page written;
-//! * a store into the running block's own page leaves the block at the next
-//!   boundary, where the instruction that made it ends;
+//!   drops every translation of a page written — under each address the
+//!   bytes have. RAM can answer at two: an STM32 that has copied code into
+//!   SRAM and pointed `SYSCFG_MEMRMP` at it runs it at zero and may rewrite
+//!   it at `0x2000_0000`. The space says where its RAM has more than one
+//!   name ([`Aliasing`], kept per topology generation, and nothing is lifted
+//!   under a generation it is not known for), and a store to one name is
+//!   noted at every other;
+//! * a store into the running block's own page — through any of its names —
+//!   leaves the block at the next boundary, where the instruction that made
+//!   it ends;
 //! * an `ISB` empties the cache, and so does a reset. A second bus master
 //!   writing code this core has translated — DMA into RAM it executes from,
 //!   or a flash controller erasing pages — is seen only there. The
@@ -119,6 +126,14 @@
 //! regions) allows the whole page, and the page is plain memory a
 //! [`ReadCache`] span covers. Then fetching an instruction is reading bytes,
 //! and a block that does not fetch is indistinguishable from one that does.
+//! A window a decoder publishes clear is such memory (`core::space`'s
+//! `passage`): the STM32 boot alias at zero, which moving the window makes a
+//! new topology generation, and so a flushed cache.
+//!
+//! A page refused because it is not plain memory is remembered under the
+//! generation it was found in ([`Refused`]), and a core on it takes the
+//! interpreter's own step with nothing of a block's around it — so code run
+//! from a device costs what the interpreter costs.
 //!
 //! # Sources
 //!
@@ -129,7 +144,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crate::core::error::{BusError, Result};
-use crate::core::space::{AddressSpace, MemAttrs, MemResult, Perms, ReadCache};
+use crate::core::space::{AddressSpace, Aliasing, MemAttrs, MemResult, Perms, ReadCache};
 use crate::core::value::Width;
 #[cfg(debug_assertions)]
 use crate::ir::verify;
@@ -299,6 +314,53 @@ impl Unlifted {
     }
 }
 
+/// How many pages [`Refused`] remembers.
+const REFUSED_PAGES: usize = 8;
+
+/// Instruction pages that are not plain memory, and the topology generation
+/// each was found so under: pages [`admissible`] refuses whatever else is
+/// true of the core, because no [`ReadCache`] span covers them — code run
+/// from a device, a hole, a decoder that publishes nothing.
+///
+/// What [`advance`] asks before anything else, so that a core spending its
+/// time on such a page pays the interpreter's own step and nothing more:
+/// no prologue split from its instruction, no key, no admission, no lift
+/// (issue #220 measured that path at 1.38 times the interpreter's cost).
+/// Only that reason is kept, because it is the one that is both expensive
+/// to find and lasting: a page's being plain memory changes only with the
+/// generation, which tags every entry. Direct-mapped and lossy; a miss
+/// costs one admission.
+#[derive(Debug)]
+struct Refused {
+    slots: [(u32, u64); REFUSED_PAGES],
+}
+
+impl Refused {
+    fn new() -> Refused {
+        Refused {
+            slots: [(NO_PAGE, 0); REFUSED_PAGES],
+        }
+    }
+
+    #[inline]
+    fn slot(page: u32) -> usize {
+        (page >> 12) as usize & (REFUSED_PAGES - 1)
+    }
+
+    /// Whether the page holding `pc` was found not plain memory under
+    /// `generation`.
+    #[inline]
+    fn holds(&self, pc: u32, generation: u64) -> bool {
+        let page = pc & !(lift::PAGE - 1);
+        self.slots[Self::slot(page)] == (page, generation)
+    }
+
+    fn note(&mut self, pc: u32, generation: u64) {
+        let page = pc & !(lift::PAGE - 1);
+        self.slots[Self::slot(page)] = (page, generation);
+    }
+}
+
 /// Whether this build's host code generator, if it has one, is worth running
 /// the lift on: it exists, and it compiles the divides and the pure helper
 /// calls the lift emits for `UDIV`/`SDIV` and the FP and DSP arithmetic.
@@ -350,6 +412,12 @@ pub(super) struct Runtime {
     /// [`Exec`] holds.
     fetches: ReadCache,
     unlifted: Unlifted,
+    /// Pages found not plain memory ([`Refused`]).
+    refused: Refused,
+    /// Where the space's RAM has more than one address, as of the
+    /// generation blocks are being lifted under: a store to one name of a
+    /// page is a store to every other (module docs, "Self-modifying code").
+    aliasing: Aliasing,
     features: Features,
     local: Stats,
     /// The table a host backend serves plain loads and stores from
@@ -509,6 +577,8 @@ impl Runtime {
             disp,
             fetches: ReadCache::new(),
             unlifted: Unlifted::new(),
+            refused: Refused::new(),
+            aliasing: Aliasing::default(),
             features: Features::new(arch, ext.dsp)
                 .with_divide(divide)
                 .with_fp(
@@ -541,22 +611,54 @@ impl Runtime {
         self.unlifted.clear();
     }
 
-    /// Hand what the interpreter's stores touched to the block cache.
+    /// Hand what the interpreter's stores touched to the block cache — at
+    /// every address the bytes have ([`Aliasing`]).
     fn drain(&mut self, exec: &mut Exec<'_>) {
         if let Some((lo, hi)) = exec.take_written() {
-            let hit = self.disp.cache_mut().note_write(lo, hi - lo);
+            let cache = self.disp.cache_mut();
+            let mut hit = cache.note_write(lo, hi - lo);
+            if !self.aliasing.is_empty() {
+                self.aliasing
+                    .each_other(lo, hi, |a, b| hit += cache.note_write(a, b - a));
+            }
             if hit > 0 {
                 self.local.invalidated += hit as u64;
                 self.unlifted.clear();
             }
         }
     }
+
+    /// Bring [`Runtime::aliasing`] up to the space's generation. Answers
+    /// whether it is: `false` only while a retopology holds the space, when
+    /// nothing may be lifted anyway.
+    #[inline]
+    fn aliasing_current(&mut self, space: &AddressSpace) -> bool {
+        self.aliasing.generation() == space.generation() || self.refresh_aliasing(space)
+    }
+
+    #[inline(never)]
+    fn refresh_aliasing(&mut self, space: &AddressSpace) -> bool {
+        match space.aliasing() {
+            Some(now) => {
+                self.aliasing = now;
+                self.aliasing.generation() == space.generation()
+            }
+            None => false,
+        }
+    }
 }
 
 /// Whether a block may run at `pc` (module docs, "Where a block may run at
 /// all"). `pc` rather than `r[15]`, because at a chained boundary the PC is
-/// what the block's exit published and nothing else.
-fn admissible(exec: &mut Exec<'_>, fetches: &mut ReadCache, pc: u32) -> bool {
+/// what the block's exit published and nothing else. A page refused because
+/// no span covers it is remembered in `refused` under the generation it was
+/// asked in.
+fn admissible(
+    exec: &mut Exec<'_>,
+    fetches: &mut ReadCache,
+    refused: &mut Refused,
+    pc: u32,
+) -> bool {
     let state = exec.state();
     if state.xpsr & xpsr::T == 0 || state.dcache.is_some() || state.locked_up {
         return false;
@@ -565,9 +667,17 @@ fn admissible(exec: &mut Exec<'_>, fetches: &mut ReadCache, pc: u32) -> bool {
         return false;
     }
     let page = u64::from(pc & !(lift::PAGE - 1));
-    fetches
-        .span_at(exec.space(), page, Perms::EXEC)
-        .is_some_and(|span| span.len() >= u64::from(lift::PAGE))
+    let space = exec.space();
+    // Read before the span is: a span found under a later generation than
+    // this is remembered under an earlier one, which no lookup asks for.
+    let generation = space.generation();
+    let plain = fetches
+        .span_at(space, page, Perms::EXEC)
+        .is_some_and(|span| span.len() >= u64::from(lift::PAGE));
+    if !plain {
+        refused.note(pc, generation);
+    }
+    plain
 }
 
 /// One call's worth of execution: a chain of blocks, or one interpreted step.
@@ -596,6 +706,20 @@ pub(super) fn advance(
     let start = exec.state().cycles;
     exec.watch_stores();
     let resetting = exec.state().reset_pending;
+    if !resetting
+        && rt
+            .refused
+            .holds(exec.state().r[15], exec.space().generation())
+    {
+        // A page no block can run on: the interpreter's step, whole, and
+        // nothing of a block's around it ([`Refused`]). Whatever the
+        // prologue then does — an exception entry, a cycle asleep — it is
+        // the step `Exec::step` makes, so this is the interpreter exactly.
+        exec.step(nmi);
+        rt.local.interpreted += 1;
+        rt.drain(exec);
+        return (exec.state().cycles.wrapping_sub(start), None);
+    }
     let Some(pends) = exec.step_prologue(nmi) else {
         // A reset, a lockup cycle, an exception entry, a cycle asleep. A
         // reset is a new program as far as the cache knows.
@@ -609,7 +733,13 @@ pub(super) fn advance(
     let fp_ready = exec.fp_ready();
     let key = lift::key(exec.state().itstate(), fp_ready);
     let unlifted = rt.unlifted.holds(pc, key);
-    if unlifted.is_some() || !admissible(exec, &mut rt.fetches, pc) {
+    // Nothing is lifted under a generation whose aliasing is not known, so
+    // that every block in the cache can be invalidated by a store through
+    // any name for its bytes.
+    if unlifted.is_some()
+        || !rt.aliasing_current(exec.space())
+        || !admissible(exec, &mut rt.fetches, &mut rt.refused, pc)
+    {
         exec.interpret_insn();
         exec.step_epilogue(pends.as_ref());
         rt.local.interpreted += 1;
@@ -624,6 +754,8 @@ pub(super) fn advance(
         disp,
         fetches,
         unlifted,
+        refused,
+        aliasing,
         features,
         local,
         tlb,
@@ -634,10 +766,21 @@ pub(super) fn advance(
         fetches,
         space,
         unlifted,
+        refused,
+        aliased: aliasing.generation(),
         key,
         first: true,
     };
-    let mut host = Host::new(exec, lines, seen, pends, pc, tlb.as_mut(), fp_ready);
+    let mut host = Host::new(
+        exec,
+        lines,
+        seen,
+        pends,
+        pc,
+        tlb.as_mut(),
+        fp_ready,
+        aliasing,
+    );
     let run = match disp.run(&mut front, &mut host, u64::from(pc), CHAIN) {
         Ok(run) => run,
         Err(e) => panic!("the v7-M frontend failed a run it cannot fail: {e}"),
@@ -897,6 +1040,10 @@ struct Lifter<'a> {
     fetches: &'a mut ReadCache,
     space: &'a AddressSpace,
     unlifted: &'a mut Unlifted,
+    refused: &'a mut Refused,
+    /// The generation the runtime's [`Aliasing`] describes: no block is
+    /// entered — so none is lifted — under any other.
+    aliased: u64,
     /// [`lift::key`] at the boundary being entered.
     key: u64,
     /// Whether [`advance`] already admitted the first block, so the
@@ -946,7 +1093,8 @@ impl<'h, 'e> Frontend<Host<'h, 'e>> for Lifter<'_> {
         // Control Space, an exception, a generation that moved).
         let page = pc & !(lift::PAGE - 1);
         if self.unlifted.holds(pc, self.key).is_some()
-            || (page != host.admitted && !admissible(host.exec, self.fetches, pc))
+            || self.space.generation() != self.aliased
+            || (page != host.admitted && !admissible(host.exec, self.fetches, self.refused, pc))
         {
             return Ok(Entry::Leave);
         }
@@ -1060,6 +1208,8 @@ struct Host<'h, 'e> {
     /// The page this run last admitted a block on ([`admissible`]).
     admitted: u32,
     dirty: DirtyPages,
+    /// Where the space's RAM has more than one address ([`Runtime::aliasing`]).
+    aliasing: &'h Aliasing,
     /// Steps closed: guest instructions retired inside blocks.
     steps: u64,
     /// Of `steps`, those closed by a batched run ([`Host::close_run`]).
@@ -1096,6 +1246,7 @@ struct Host<'h, 'e> {
 }
 
 impl<'h, 'e> Host<'h, 'e> {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         exec: &'h mut Exec<'e>,
         lines: &'h Lines,
@@ -1104,6 +1255,7 @@ impl<'h, 'e> Host<'h, 'e> {
         pc: u32,
         mut tlb: Option<&'h mut Fast>,
         fp_ready: bool,
+        aliasing: &'h Aliasing,
     ) -> Self {
         let privileged = exec.state().privileged();
         let generation = exec.space().generation();
@@ -1148,6 +1300,7 @@ impl<'h, 'e> Host<'h, 'e> {
             code_page: pc & !(lift::PAGE - 1),
             admitted: pc & !(lift::PAGE - 1),
             dirty: DirtyPages::new(),
+            aliasing,
             steps: 0,
             batched: 0,
             owed: 0,
@@ -1450,7 +1603,8 @@ impl<'h, 'e> Host<'h, 'e> {
     }
 
     /// Hand what this core's stores touched to the dirty log, and leave at
-    /// the next boundary if that was the running block's own page.
+    /// the next boundary if that was the running block's own page — under
+    /// any of the addresses its bytes have ([`Aliasing`]).
     #[inline]
     fn note_written(&mut self) {
         if let Some((lo, hi)) = self.exec.take_written() {
@@ -1459,7 +1613,23 @@ impl<'h, 'e> Host<'h, 'e> {
             if lo < page + u64::from(lift::PAGE) && hi > page {
                 self.leave = true;
             }
+            if !self.aliasing.is_empty() {
+                self.note_aliases(lo, hi);
+            }
         }
+    }
+
+    /// [`Host::note_written`] for the other names of `[lo, hi)`.
+    #[inline(never)]
+    fn note_aliases(&mut self, lo: u64, hi: u64) {
+        let page = u64::from(self.code_page);
+        let (dirty, leave) = (&mut self.dirty, &mut self.leave);
+        self.aliasing.each_other(lo, hi, |a, b| {
+            dirty.note(a, b - a);
+            if a < page + u64::from(lift::PAGE) && b > page {
+                *leave = true;
+            }
+        });
     }
 
     /// After every access: an input that moved, or a topology that did, is
