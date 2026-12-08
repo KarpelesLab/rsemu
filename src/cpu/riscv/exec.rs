@@ -1399,7 +1399,9 @@ impl<'a> Exec<'a> {
             self.charge();
         }
         self.publish_position();
-        let wrote = self.space.write(phys, width, value, self.data_attrs);
+        let wrote = self
+            .tlb
+            .write_phys(space, phys, width, value, self.data_attrs);
         self.settle();
         match wrote {
             Ok(()) => {

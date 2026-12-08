@@ -25,7 +25,7 @@
 //! permission. One shared array would need the permission bits re-checked on
 //! every hit, which is most of the walk's cost back again.
 
-use crate::core::space::{AddressSpace, DirectSpan, MemAttrs, MemResult, ReadCache};
+use crate::core::space::{AccessCache, AddressSpace, DirectSpan, MemAttrs, MemResult, ReadCache};
 use crate::core::value::Width;
 
 use super::csr::{Csrs, Priv, status};
@@ -752,6 +752,9 @@ pub struct Tlb {
     /// behind them — the interpreter's half of what the shadow below is for
     /// compiled code. See [`Tlb::read_phys`].
     reads: ReadCache,
+    /// The space's plain RAM, for the stores this hart makes. See
+    /// [`Tlb::write_phys`].
+    stores: AccessCache,
     /// The host half of the same answers, for a code generator that inlines a
     /// load. See [`Tlb::attach_shadow`].
     #[cfg(feature = "jit")]
@@ -774,9 +777,43 @@ impl Tlb {
             misses: 0,
             pmp: PmpCache::new(),
             reads: ReadCache::new(),
+            stores: AccessCache::new(),
             #[cfg(feature = "jit")]
             shadow: None,
         }
+    }
+
+    /// Write `width` bytes at a **physical** address: [`AddressSpace::write`],
+    /// made straight into the store where the address is plain RAM.
+    ///
+    /// Every store the interpreter makes ends in one of these, after the
+    /// translation and the PMP check. [`AccessCache`] makes the same store —
+    /// the same bytes, the same dirty page, the same two calls to the space's
+    /// exclusive monitor, the same error — without taking the topology guard,
+    /// and anything that is not plain RAM is handed to the space unchanged.
+    /// The guard was two locked read-modify-writes per store: on the
+    /// frame-time bench's `riscv-virt` loop, which stores once every seven
+    /// instructions, going around it took the row from 146 to 138 ms a frame
+    /// (p50, the two binaries interleaved).
+    ///
+    /// What it does **not** do is what the caller did around
+    /// [`AddressSpace::write`] and still does around this: break the
+    /// reservation, and record the page for the block cache
+    /// (`Exec::note_write`). `cpu::arm::a64` stores the same way.
+    ///
+    /// # Errors
+    ///
+    /// Exactly those of [`AddressSpace::write`].
+    #[inline]
+    pub fn write_phys(
+        &mut self,
+        space: &AddressSpace,
+        phys: u64,
+        width: Width,
+        value: u64,
+        attrs: MemAttrs,
+    ) -> MemResult {
+        self.stores.write(space, phys, width, value, attrs)
     }
 
     /// Read `width` bytes at a **physical** address: [`AddressSpace::read`],
@@ -841,6 +878,7 @@ impl Tlb {
         // a reset do, and holding sixty-four stores alive across either would
         // be keeping derived state for no reason.
         self.reads.clear();
+        self.stores.clear();
         // The shadow is only ever as live as this table is, so it goes with
         // it. Losing it costs a refill; keeping it after a flush would let a
         // compiled load skip a walk this table would have charged for.
