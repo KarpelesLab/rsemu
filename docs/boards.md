@@ -570,9 +570,13 @@ fits a part with `-p sdram1=32M` or `-p sdram2=32M` (the NUCLEO has none).
 SPI1-6 (`stm32.spi-h7`), QUADSPI with its memory-mapped window at 0x90000000
 (`stm32.quadspi`), ADC1-3 (`st.adc`'s sixteen-bit `h7` variant), the EXTI
 and SYSCFG (`h7` variants), USB OTG1 and OTG2 (`usb.dwc2`'s `h7`) and
-DMAMUX1 in front of the DMA streams are placed; a flash part goes on the
-`qspi` or an `spiN` bus from a board file. The machine file lists what has
-no class yet (MDMA, BDMA, DCMI, JPEG and more).
+DMAMUX1 in front of the DMA streams are placed, and so are the MDMA
+(`st.mdma`: sixteen channels of buffer, block, repeated-block and
+linked-list transfers on peripheral or software requests) and the hardware
+JPEG codec (`st.jpeg`: T.81 baseline decoding into MCUs in the codec's YCbCr
+layout, its FIFOs served by the MDMA; encoding is not modelled); a flash
+part goes on the `qspi` or an `spiN` bus from a board file. The machine file
+lists what has no class yet (BDMA and more).
 `rsemu run stm32h743 --media firmware=app.bin`.
 `stm32h753` is the same board as an **STM32H753VI**, Foundation Passport's
 part: the H743 with CRYP (`st.cryp`: AES-128/192/256 in ECB, CBC, CTR, GCM

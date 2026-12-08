@@ -42,11 +42,10 @@
 # What is not here
 # ---------------------------------------------------------------------------
 #
-# MDMA, BDMA, DMAMUX2, the DAC, JPEG, Ethernet, FDCAN, SAI, SPDIFRX,
+# BDMA, DMAMUX2, the DAC, Ethernet, FDCAN, SAI, SPDIFRX,
 # DFSDM, HRTIM, LPTIMs, the comparators, HSEM and the RAMECC monitors: none
 # has a class here, and an access to any of their addresses is a BusFault.
-# So SPI6's DMA (DMAMUX2 and the BDMA) and QUADSPI's (the MDMA) are not
-# wired, and DMAMUX1's request generators 4-7 are not modelled. The SPIs
+# So SPI6's DMA (DMAMUX2 and the BDMA) is not wired, and DMAMUX1's request generators 4-7 are not modelled. The SPIs
 # are masters only, with no CRC or I2S; QUADSPI has no dual-flash or DDR
 # mode; the ADCs no dual mode or clocking; the OTG cores no internal DMA, and
 # OTG1's ULPI PHY runs at full speed only; the kernel-clock selections that
@@ -330,8 +329,8 @@ machine "stm32h753" {
   # flash. No flash is fitted by default (a NUCLEO has none; Passport and
   # the OneKey boards carry a quad NOR): a board puts a `flash.spinor` on
   # the bus. Dual-flash mode and DDR are not modelled
-  # (src/dev/stm32/quadspi.rs); its DMA request goes to the MDMA, which is
-  # not modelled either, so it is left unwired.
+  # (src/dev/stm32/quadspi.rs); its DMA request, `FTF`, is the MDMA's
+  # request 22.
   object quadspi "stm32.quadspi" { link = "transactional", bus = qspi-bus, window = qspi-window }
 
   # The ADCs (RM0433 §25), the sixteen-bit H7 block: ADC1 and ADC2 share a
@@ -383,6 +382,19 @@ machine "stm32h753" {
   # `st.dma2d` has as its "u5" variant — and the header agrees
   # (`DMA2D_CR_LOM`, `DMA2D_OPFCCR_SB`). It runs on the AXI/AHB3 clock.
   object dma2d "st.dma2d" { clock = hclk, space = mem, variant = "u5" }
+
+  # The MDMA (RM0433 §14), the D1 domain's master DMA, on the AXI clock:
+  # sixteen channels of buffer, block, repeated-block and linked-list
+  # transfers, on software requests or its request lines — the JPEG codec's
+  # 17-21 and QUADSPI's FIFO threshold, 22, are wired below; a board wires
+  # another peripheral's to its `req` pin by the manual's number. It masters
+  # `mem`, so it reaches the TCMs, as the part's MDMA does through the AHBS.
+  object mdma "st.mdma" { clock = hclk, space = mem }
+  # The hardware JPEG codec (RM0433 §36): T.81 baseline decoding, the header
+  # into CONFR1-7, MCUs out in the codec's YCbCr layout through its FIFOs,
+  # which the MDMA serves on the codec's requests. Encoding is not modelled
+  # (src/dev/stm32/jpeg.rs).
+  object jpeg "st.jpeg" { clock = hclk }
 
   # The LTDC (RM0433 §32), scanning out on `pixclk`.
   object ltdc "st.ltdc" {
@@ -438,7 +450,9 @@ machine "stm32h753" {
   map mem d2-ahb2 + 0x0000 size 0x2c  = dcmi      # DCMI_BASE
   map mem d1-apb1 + 0x1000 size 4K    = ltdc        # LTDC_BASE
   map mem d1-apb1 + 0x3000 size 0x0c  = wwdg
+  map mem d1-ahb1 + 0x0000 size 4K    = mdma        # MDMA_BASE
   map mem d1-ahb1 + 0x1000 size 0xc00 = dma2d       # DMA2D_BASE; CLUTs at +0x400/+0x800
+  map mem d1-ahb1 + 0x3000 size 4K    = jpeg        # JPGDEC_BASE
   map mem d1-ahb1 + 0x2000 size 0x164 = eflash      # FLASH_R_BASE
   map mem d1-ahb1 + 0x4000 size 0x15c = fmc         # FMC_R_BASE, through SDSR
   map mem d1-ahb1 + 0x5000 size 1K    = quadspi     # QSPI_R_BASE
@@ -533,6 +547,15 @@ machine "stm32h753" {
   wire ltdc.err      -> cpu.irq89  # LTDC_ER
   wire dma2d.irq     -> cpu.irq90  # DMA2D
   wire quadspi.irq   -> cpu.irq92  # QUADSPI
+  wire jpeg.irq      -> cpu.irq121 # JPEG
+  wire mdma.irq      -> cpu.irq122 # MDMA
+  # The MDMA's request lines (RM0433 §14's request mapping).
+  wire jpeg.ift      -> mdma.req17 # JPEG input FIFO threshold
+  wire jpeg.ifnf     -> mdma.req18 # JPEG input FIFO not full
+  wire jpeg.oft      -> mdma.req19 # JPEG output FIFO threshold
+  wire jpeg.ofne     -> mdma.req20 # JPEG output FIFO not empty
+  wire jpeg.eoc      -> mdma.req21 # JPEG end of conversion
+  wire quadspi.dma   -> mdma.req22 # QUADSPI FIFO threshold
   wire i2c4.ev       -> cpu.irq95  # I2C4_EV
   wire i2c4.er       -> cpu.irq96  # I2C4_ER
   wire lpuart1.irq   -> cpu.irq142 # LPUART1
@@ -842,8 +865,12 @@ machine "stm32h753" {
   wire rcc.ahb2rst6 -> rng.reset
   wire rcc.ahb2en0  -> dcmi.enable   # DCMIEN
   wire rcc.ahb2rst0 -> dcmi.reset    # DCMIRST
+  wire rcc.ahb3en0   -> mdma.enable
+  wire rcc.ahb3rst0  -> mdma.reset
   wire rcc.ahb3en4   -> dma2d.enable
   wire rcc.ahb3rst4  -> dma2d.reset
+  wire rcc.ahb3en5   -> jpeg.enable    # JPGDECEN
+  wire rcc.ahb3rst5  -> jpeg.reset     # JPGDECRST
   wire rcc.ahb3en12  -> fmc.enable
   wire rcc.ahb3rst12 -> fmc.reset
   wire rcc.ahb3en14  -> quadspi.enable
