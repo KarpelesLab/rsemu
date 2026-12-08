@@ -177,6 +177,11 @@ fn visit_stmt(stmt: &Stmt) {
                 visit_stmt(inner);
             }
         }
+        Stmt::Drop(d) => visit_path(&d.target),
+        Stmt::Replace(r) => {
+            visit_path(&r.target);
+            visit_props(&r.props);
+        }
     }
 }
 

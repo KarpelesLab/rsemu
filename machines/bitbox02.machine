@@ -88,20 +88,26 @@
 # `param` on this machine, because the two parts share no description — the
 # SH1107 needs `com-base = 96`, which no other variant takes — and a param
 # can set a property but not drop one; the image needs the Nova's screen-type
-# byte too. A Nova board is a copy of this file whose `oled` reads:
+# byte too. A Nova board extends this one and replaces the panel, keeping the
+# three wires below (issue #208):
 #
-#   object oled "solomon.ssd1306" {
-#     variant   = "ssd1312"
-#     interface = "spi4"
-#     width     = 128
-#     height    = 64
-#     com-flip  = true
-#     bus       = "sercom3-spi"
-#     cs        = 0
+#   include "bitbox02.machine"
+#   machine "nova" extends "bitbox02" {
+#     replace object oled "solomon.ssd1306" {
+#       variant   = "ssd1312"
+#       interface = "spi4"
+#       width     = 128
+#       height    = 64
+#       com-flip  = true
+#       bus       = "sercom3-spi"
+#       cs        = 0
+#     }
 #   }
 #
-# with the same three wires below (issue #208). `--screenshot` and `--window`
-# show either.
+# The same way, `drop object atecc` takes the secure chip out (with its SDA
+# wire) for a unit built around another one, and `replace object sercom0`
+# with `link = "…"` instead of `port = console` puts SERCOM0 on a link to a
+# co-processor. `--screenshot` and `--window` show either panel.
 #
 # Not here: the USB-C port's host side beyond `usb-bus`, and the BitBox02
 # Plus's Bluetooth chip.

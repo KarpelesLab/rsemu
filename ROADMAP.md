@@ -1466,7 +1466,11 @@ Required language features, all driven by "any remotely possible configuration":
   host, wasm included.
 - **`extends`** — `machine "seedsigner" extends "raspi0" { … }` is the base
   board's body plus the add-on's, so a board with a HAT or a shield is not a
-  second copy of the board.
+  second copy of the board. A board that lacks one of the base's parts, or
+  has another in its place, says so with **`drop object atecc`** (the object,
+  every wire to it and every map onto it) or **`replace object oled "class" {
+  … }`** (redefined where it stands, the base's wiring kept). Both act on
+  what precedes them and refuse a name nothing there declares.
 - **`template`** — parameterized reusable subsystems, instantiated N times.
   This is how you get four identical CPU complexes, or two PCI segments.
 - **Loops / indexed instantiation** for `for i in 0..4 { object cpu$i … }`.

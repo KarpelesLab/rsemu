@@ -222,7 +222,11 @@ will not start without, and runs a released firmware to its main loop:
   32) assume. `--screenshot` and `--window` show the picture. The Nova's
   SSD1312 is `variant = "ssd1312"` with `com-flip = true` and no
   `com-base`, on the same pins: its firmware is upright with `A0h`/`C8h`,
-  which needs glass whose top row is the last common (issue #208).
+  which needs glass whose top row is the last common (issue #208). A board
+  that `extends "bitbox02"` writes `replace object oled …` for it, `drop
+  object atecc` for a unit without the ATECC, and `replace object sercom0 …`
+  with `link` in place of `port` to put SERCOM0 on a co-processor (issue
+  #211).
 
 The image is the application at 0x10000 (a released `*.signed.bin` minus its
 588-byte header) with its first 0x400 bytes also at zero, so the core boots
