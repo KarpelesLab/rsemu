@@ -428,8 +428,17 @@
 //!   `DIVN1[8:0]`, `DIVP1[15:9]`, `DIVQ1[22:16]` each "value + 1"; the
 //!   fraction only while `PLLCFGR.PLL1FRACEN` stands, `P` and `Q` only behind
 //!   `DIVP1EN`/`DIVQ1EN` (§8.7.11–§8.7.14). PLL1's `Q` is
-//!   [`ClockOutput::PLL48`]. PLL2 and PLL3 answer their ready bits and drive
-//!   no output.
+//!   [`ClockOutput::PLL48`]. PLL2 and PLL3 are computed the same way
+//!   (§8.7.15–§8.7.18) and only their `Q` outputs go anywhere: to the USART
+//!   kernel clocks below.
+//! * The USART kernel clocks: `D2CCIP2R.USART16SEL[5:3]` gives
+//!   [`ClockOutput::USART16`] (USART1, USART6), `USART234578SEL[2:0]`
+//!   [`ClockOutput::USART234578`] (USART2/3, UART4/5/7/8) and
+//!   `D3CCIPR.LPUART1SEL[2:0]` [`ClockOutput::LPUART1`], each choosing among
+//!   its bus clock (`PCLK2`, `PCLK1`, `PCLK4`; the reset value), `pll2_q_ck`,
+//!   `pll3_q_ck`, `hsi_ker_ck`, `csi_ker_ck` and `lse_ck`. A board hangs
+//!   each domain off the bus clock it names. `HSIKERON`/`CSIKERON` are
+//!   storage: the HSI and the CSI are a kernel source while they are ready.
 //! * Nine ready bits: HSI, CSI, HSI48, HSE and PLL1–3 in `CR`; LSE in `BDCR`
 //!   (`+0x70`, the F4's layout); LSI in `CSR` (`+0x74`). `CIER`/`CIFR`/`CICR`
 //!   at `+0x60`/`+0x64`/`+0x68` carry them at `LSIRDY` 0 … `PLL3RDY` 8.
@@ -456,8 +465,9 @@
 //!   registers again (§8.7.1, "the control of PERxEN and PERxLPEN bits can
 //!   be performed at two different address offset"), so the window is
 //!   `0x180` bytes and an access there lands `0x60` lower.
-//! * Not modelled on an H7: the kernel clock selections (`D1CCIPR`,
-//!   `D2CCIP1R`, `D2CCIP2R`, `D3CCIPR`), `CRRCR`, the calibration registers'
+//! * Not modelled on an H7: the kernel clock selections other than the
+//!   USARTs' (`D1CCIPR`, `D2CCIP1R`, the rest of `D2CCIP2R` and
+//!   `D3CCIPR`), `CRRCR`, the calibration registers'
 //!   factory values (`HSICFGR` and `CSICFGR` reset with their trims at
 //!   mid-scale and the calibration fields zero), `GCR`, `D3AMR`, the MCO
 //!   outputs, `HSEBYP`'s write rule and the rules that keep `HSION`, `CSION`
@@ -693,9 +703,21 @@ impl ClockOutput {
     /// An H7's APB4 clock, the D3 domain's: `HCLK / D3CFGR.D3PPRE`. Zero on
     /// every other family.
     pub const PCLK4: ClockOutput = ClockOutput(12);
+    /// An H7's USART1/USART6 kernel clock, `usart16_ker_ck`: what
+    /// `D2CCIP2R.USART16SEL` picks, `PCLK2` out of reset. Zero on every
+    /// other family.
+    pub const USART16: ClockOutput = ClockOutput(13);
+    /// An H7's USART2/3, UART4/5/7/8 kernel clock, `usart234578_ker_ck`:
+    /// what `D2CCIP2R.USART234578SEL` picks, `PCLK1` out of reset. Zero on
+    /// every other family.
+    pub const USART234578: ClockOutput = ClockOutput(14);
+    /// An H7's LPUART1 kernel clock, `lpuart1_ker_ck`: what
+    /// `D3CCIPR.LPUART1SEL` picks, `PCLK4` out of reset. Zero on every other
+    /// family.
+    pub const LPUART1: ClockOutput = ClockOutput(15);
 
     /// How many outputs there are, which is the width of a [`Clocks`] table.
-    pub const COUNT: usize = 13;
+    pub const COUNT: usize = 16;
 
     /// The name this output is known by, for a diagnostic.
     #[must_use]
@@ -714,6 +736,9 @@ impl ClockOutput {
             ClockOutput::HCLK4 => "hclk4",
             ClockOutput::CPUCLK => "cpuclk",
             ClockOutput::PCLK4 => "pclk4",
+            ClockOutput::USART16 => "usart16clk",
+            ClockOutput::USART234578 => "usart234578clk",
+            ClockOutput::LPUART1 => "lpuart1clk",
             _ => return None,
         })
     }
@@ -745,6 +770,9 @@ pub const OUTPUT_TREE: &[(ClockOutput, &str)] = &[
     (ClockOutput::TIMCLK2, "timclk2"),
     (ClockOutput::PCLK3, "pclk3"),
     (ClockOutput::PCLK4, "pclk4"),
+    (ClockOutput::USART16, "usart16clk"),
+    (ClockOutput::USART234578, "usart234578clk"),
+    (ClockOutput::LPUART1, "lpuart1clk"),
     (ClockOutput::HCLK2, "hclk2"),
     (ClockOutput::HCLK4, "hclk4"),
     (ClockOutput::RTCCLK, "rtcclk"),
@@ -762,8 +790,14 @@ fn parent_output(out: ClockOutput) -> Option<ClockOutput> {
         ClockOutput::PCLK1 | ClockOutput::PCLK2 | ClockOutput::PCLK3 | ClockOutput::PCLK4 => {
             ClockOutput::HCLK
         }
-        ClockOutput::TIMCLK1 => ClockOutput::PCLK1,
-        ClockOutput::TIMCLK2 => ClockOutput::PCLK2,
+        // An H7 USART kernel clock hangs off the bus clock it is out of
+        // reset, whatever its selector picks, and is rated against that:
+        // `hsi_ker_ck`, the CSI, the LSE and PLL2/PLL3's `Q` are then exact
+        // ratios of the HSE, the deviation `drive_domains` documents for the
+        // HSI.
+        ClockOutput::TIMCLK1 | ClockOutput::USART234578 => ClockOutput::PCLK1,
+        ClockOutput::TIMCLK2 | ClockOutput::USART16 => ClockOutput::PCLK2,
+        ClockOutput::LPUART1 => ClockOutput::PCLK4,
         _ => return None,
     })
 }
@@ -2218,6 +2252,10 @@ const H7_PLLCFGR: u64 = 0x2c;
 const H7_PLL1DIVR: u64 = 0x30;
 /// `RCC_PLL1FRACR`: `FRACN1[15:3]`.
 const H7_PLL1FRACR: u64 = 0x34;
+/// `RCC_D2CCIP2R`: `USART234578SEL[2:0]`, `USART16SEL[5:3]`, among others.
+const H7_D2CCIP2R: u64 = 0x54;
+/// `RCC_D3CCIPR`: `LPUART1SEL[2:0]`, among others.
+const H7_D3CCIPR: u64 = 0x58;
 /// `RCC_RSR`, the reset flags.
 const H7_RSR: u64 = 0xd0;
 /// Where the `C1_` aliases start, and how far below them their registers
@@ -2964,50 +3002,85 @@ impl Registers {
             }
             // A C0 has no PLL (RM0490 §6.2).
             Variant::C0 => (zero, zero),
-            Variant::H7 => {
-                // RM0433 §8.7.11–§8.7.14: PLLSRC[1:0] 00 HSI, 01 CSI, 10 HSE,
-                // 11 none; DIVM1[9:4], zero "prescaler disabled"; DIVN1[8:0]
-                // (× N+1) plus FRACN1[15:3] / 2^13 behind PLL1FRACEN[0];
-                // DIVP1[15:9] and DIVQ1[22:16] (÷ x+1) behind DIVP1EN[16] and
-                // DIVQ1EN[17].
-                let cksel = state.word(H7_PLLCKSELR);
-                let src = match cksel & 0x3 {
-                    0 => Osc::Hsi,
-                    1 => Osc::Csi,
-                    2 => Osc::Hse,
-                    _ => return (zero, zero),
-                };
-                let m = u64::from((cksel >> 4) & 0x3f);
-                if m == 0 {
-                    return (zero, zero);
-                }
-                let divr = state.word(H7_PLL1DIVR);
-                let n = u64::from(divr & 0x1ff) + 1;
-                let p = u64::from((divr >> 9) & 0x7f) + 1;
-                let q = u64::from((divr >> 16) & 0x7f) + 1;
-                let frac = if cfg & 1 != 0 {
-                    u64::from((state.word(H7_PLL1FRACR) >> 3) & 0x1fff)
-                } else {
-                    0
-                };
-                let Some(vco) = self
-                    .source_hz(state, src)
-                    .checked_scale(n * 8192 + frac, m * 8192)
-                else {
-                    return (zero, zero);
-                };
-                let sys = if cfg & (1 << 16) != 0 {
-                    vco.checked_scale(1, p).unwrap_or(zero)
-                } else {
-                    zero
-                };
-                let out48 = if cfg & (1 << 17) != 0 {
-                    vco.checked_scale(1, q).unwrap_or(zero)
-                } else {
-                    zero
-                };
-                (sys, out48)
+            Variant::H7 => self.h7_pll(state, 0),
+        }
+    }
+
+    /// An H7 PLL's `P` and `Q` outputs; `pll` is 0, 1 or 2 for PLL1–PLL3.
+    ///
+    /// RM0433 §8.7.11–§8.7.18 (RM0399 §9.7 is the same map): the three PLLs
+    /// share `PLLSRC[1:0]` (00 HSI, 01 CSI, 10 HSE, 11 none) and are laid out
+    /// alike — `DIVMx` at `PLLCKSELR[9:4]`, `[17:12]`, `[25:20]`, zero
+    /// "prescaler disabled"; `PLLxDIVR` at `+0x30`, `+0x38`, `+0x40` with
+    /// `DIVNx[8:0]` (× N+1), `DIVPx[15:9]` and `DIVQx[22:16]` (÷ x+1);
+    /// `PLLxFRACR` 4 bytes above it, `FRACNx[15:3]` / 2^13, behind
+    /// `PLLCFGR.PLLxFRACEN` (bit 0, 4, 8); `P` and `Q` behind `DIVPxEN` and
+    /// `DIVQxEN` (bits 16 + 3x and 17 + 3x); and nothing until `CR.PLLxRDY`
+    /// (25, 27, 29).
+    fn h7_pll(&self, state: &State, pll: u32) -> (Rational, Rational) {
+        let zero = Rational::integer(0);
+        if state.word(H7_CR) & (1 << (25 + 2 * pll)) == 0 {
+            return (zero, zero);
+        }
+        let cfg = state.word(H7_PLLCFGR);
+        let cksel = state.word(H7_PLLCKSELR);
+        let src = match cksel & 0x3 {
+            0 => Osc::Hsi,
+            1 => Osc::Csi,
+            2 => Osc::Hse,
+            _ => return (zero, zero),
+        };
+        let m = u64::from((cksel >> (4 + 8 * pll)) & 0x3f);
+        if m == 0 {
+            return (zero, zero);
+        }
+        let stride = 8 * u64::from(pll);
+        let divr = state.word(H7_PLL1DIVR + stride);
+        let n = u64::from(divr & 0x1ff) + 1;
+        let p = u64::from((divr >> 9) & 0x7f) + 1;
+        let q = u64::from((divr >> 16) & 0x7f) + 1;
+        let frac = if cfg & (1 << (4 * pll)) != 0 {
+            u64::from((state.word(H7_PLL1FRACR + stride) >> 3) & 0x1fff)
+        } else {
+            0
+        };
+        let Some(vco) = self
+            .source_hz(state, src)
+            .checked_scale(n * 8192 + frac, m * 8192)
+        else {
+            return (zero, zero);
+        };
+        let out = |en: u32, by: u64| {
+            if cfg & (1 << en) != 0 {
+                vco.checked_scale(1, by).unwrap_or(zero)
+            } else {
+                zero
             }
+        };
+        (out(16 + 3 * pll, p), out(17 + 3 * pll, q))
+    }
+
+    /// What an H7 USART's kernel-clock selector picks: `sel` is
+    /// `D2CCIP2R.USART16SEL[5:3]`, `USART234578SEL[2:0]` or
+    /// `D3CCIPR.LPUART1SEL[2:0]`, which share one encoding (RM0433 §8.7 and
+    /// RM0399 §9.7, `RCC_D2CCIP2R` and `RCC_D3CCIPR`): 000 the bus's APB clock
+    /// (`rcc_pclk2`, `rcc_pclk1`, `rcc_pclk_d3`), 001 `pll2_q_ck`, 010
+    /// `pll3_q_ck`, 011 `hsi_ker_ck`, 100 `csi_ker_ck`, 101 `lse_ck`; the
+    /// rest are reserved and give nothing.
+    ///
+    /// `hsi_ker_ck` and `csi_ker_ck` are taken while the oscillator is
+    /// ready: `HSIKERON`/`CSIKERON`, which keep it running in Stop mode with
+    /// `HSION`/`CSION` clear, are storage like the rest of the low-power
+    /// rules.
+    fn h7_usart_kernel(&self, state: &State, sel: u32, pclk: Rational) -> Rational {
+        match sel & 0x7 {
+            0 => pclk,
+            1 => self.h7_pll(state, 1).1,
+            2 => self.h7_pll(state, 2).1,
+            3 => self.source_hz(state, Osc::Hsi),
+            4 => self.source_hz(state, Osc::Csi),
+            5 => self.source_hz(state, Osc::Lse),
+            _ => Rational::integer(0),
         }
     }
 
@@ -3252,7 +3325,13 @@ impl Registers {
         out[usize::from(ClockOutput::RTCCLK.0)] = self.rtc_hz(state);
         out[usize::from(ClockOutput::PLL48.0)] = pll48;
         out[usize::from(ClockOutput::PCLK3.0)] = div(hclk, ppre_div((d1 >> 4) & 0x7));
-        out[usize::from(ClockOutput::PCLK4.0)] = div(hclk, ppre_div((d3 >> 4) & 0x7));
+        let pclk4 = div(hclk, ppre_div((d3 >> 4) & 0x7));
+        out[usize::from(ClockOutput::PCLK4.0)] = pclk4;
+        let d2ccip2 = state.word(H7_D2CCIP2R);
+        out[usize::from(ClockOutput::USART234578.0)] = self.h7_usart_kernel(state, d2ccip2, pclk1);
+        out[usize::from(ClockOutput::USART16.0)] = self.h7_usart_kernel(state, d2ccip2 >> 3, pclk2);
+        out[usize::from(ClockOutput::LPUART1.0)] =
+            self.h7_usart_kernel(state, state.word(H7_D3CCIPR), pclk4);
         out
     }
 
@@ -4518,6 +4597,27 @@ pub static CLASS: DeviceClass = DeviceClass {
             required: false,
             summary: "the object whose clock domain is PCLK3 (a U5's APB3); it must hang off \
                       `hclk`",
+        },
+        PropertySpec {
+            name: "usart16clk",
+            kind: ValueKind::Str,
+            required: false,
+            summary: "the object whose clock domain is an H7's USART1/USART6 kernel clock, \
+                      what D2CCIP2R.USART16SEL selects; it must hang off `pclk2`",
+        },
+        PropertySpec {
+            name: "usart234578clk",
+            kind: ValueKind::Str,
+            required: false,
+            summary: "the object whose clock domain is an H7's USART2/3 and UART4/5/7/8 kernel \
+                      clock, what D2CCIP2R.USART234578SEL selects; it must hang off `pclk1`",
+        },
+        PropertySpec {
+            name: "lpuart1clk",
+            kind: ValueKind::Str,
+            required: false,
+            summary: "the object whose clock domain is an H7's LPUART1 kernel clock, what \
+                      D3CCIPR.LPUART1SEL selects; it must hang off `pclk4`",
         },
         PropertySpec {
             name: "hclk2",

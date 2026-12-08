@@ -2921,6 +2921,79 @@ fn an_h7_runs_the_hal_pll_sequence_to_480_mhz() {
 }
 
 #[test]
+fn an_h7_usart_kernel_clocks_follow_their_selectors() {
+    // `D2CCIP2R` and `D3CCIPR` (RM0433 §8.7): out of reset each USART kernel
+    // clock is its bus clock.
+    const D2CCIP2R: u64 = 0x54;
+    const D3CCIPR: u64 = 0x58;
+    const PLL2DIVR: u64 = 0x38;
+    const BDCR: u64 = 0x70;
+    let rcc = h7::rcc();
+    h7::pll_480(&rcc);
+    let mhz = |n: u64| Rational::integer(n * 1_000_000);
+    assert_eq!(h7::hz(&rcc, ClockOutput::USART234578), mhz(120), "pclk1");
+    assert_eq!(h7::hz(&rcc, ClockOutput::USART16), mhz(120), "pclk2");
+    assert_eq!(h7::hz(&rcc, ClockOutput::LPUART1), mhz(120), "pclk4");
+    // APB1 alone to /4: only the USART2-8 clock follows it.
+    poke(&rcc, h7::D2CFGR, (0b100 << 8) | (0b101 << 4));
+    assert_eq!(h7::hz(&rcc, ClockOutput::USART234578), mhz(60));
+    assert_eq!(h7::hz(&rcc, ClockOutput::USART16), mhz(120));
+
+    // USART234578SEL = 011, hsi_ker_ck: the 64 MHz HSI, which the PLL
+    // switch left running.
+    poke(&rcc, D2CCIP2R, 0b011);
+    assert_eq!(h7::hz(&rcc, ClockOutput::USART234578), mhz(64));
+    // USART16SEL = 100, csi_ker_ck: nothing until the CSI is ready.
+    poke(&rcc, D2CCIP2R, 0b100 << 3);
+    assert_eq!(h7::hz(&rcc, ClockOutput::USART16), Rational::integer(0));
+    assert_eq!(
+        h7::hz(&rcc, ClockOutput::USART234578),
+        mhz(60),
+        "back to pclk1"
+    );
+    h7::start(&rcc, 1 << 7, 1 << 8);
+    assert_eq!(h7::hz(&rcc, ClockOutput::USART16), mhz(4));
+
+    // USART16SEL = 001, pll2_q_ck: DIVM2 = 4 off the 8 MHz HSE, N = 200,
+    // Q = 5 — an 80 MHz Q from a 400 MHz VCO, once PLL2 is ready and
+    // DIVQ2EN (20) stands.
+    poke(&rcc, D2CCIP2R, 0b001 << 3);
+    poke(&rcc, h7::PLLCKSELR, (4 << 12) | (1 << 4) | 0b10);
+    poke(&rcc, PLL2DIVR, (4 << 16) | 199);
+    assert_eq!(
+        h7::hz(&rcc, ClockOutput::USART16),
+        Rational::integer(0),
+        "PLL2 off"
+    );
+    h7::start(&rcc, 1 << 26, 1 << 27);
+    assert_eq!(
+        h7::hz(&rcc, ClockOutput::USART16),
+        Rational::integer(0),
+        "DIVQ2EN clear"
+    );
+    poke(&rcc, h7::PLLCFGR, peek(&rcc, h7::PLLCFGR) | (1 << 20));
+    assert_eq!(h7::hz(&rcc, ClockOutput::USART16), mhz(80));
+    assert_eq!(
+        h7::hz(&rcc, ClockOutput::SYSCLK),
+        mhz(480),
+        "PLL1 untouched"
+    );
+
+    // LPUART1SEL = 101, lse_ck, once LSERDY.
+    poke(&rcc, D3CCIPR, 0b101);
+    assert_eq!(h7::hz(&rcc, ClockOutput::LPUART1), Rational::integer(0));
+    poke(&rcc, BDCR, 1);
+    tick(&rcc, DELAY);
+    assert_eq!(
+        h7::hz(&rcc, ClockOutput::LPUART1),
+        Rational::integer(32_768)
+    );
+    // A reserved encoding gives nothing.
+    poke(&rcc, D3CCIPR, 0b110);
+    assert_eq!(h7::hz(&rcc, ClockOutput::LPUART1), Rational::integer(0));
+}
+
+#[test]
 fn an_h7_timer_clock_follows_timpre() {
     let rcc = h7::rcc();
     // D2PPRE1 /4: HCLK / 4 = 16 MHz on APB1, the timers at 2 × that …
