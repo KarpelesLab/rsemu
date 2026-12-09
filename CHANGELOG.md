@@ -7,6 +7,95 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.30](https://github.com/rsemu/rsemu/compare/v0.0.29...v0.0.30) - 2026-12-09
+
+### Added
+
+- *(dev-dwc2)* reach an H7's external ULPI PHY through GPVNDCTL
+- *(dev-optiga)* an active-low rst pin and a vcc supply input
+- *(space)* passages that forward a window, and where a space's RAM has two names
+- *(machine)* the MDMA and the JPEG codec on the H743, H753, H747 and H757
+- *(dev-stm32)* the H7's MDMA and its hardware JPEG decoder
+- *(dev-apb-bridge)* waiting writes for a core with no write buffer, and the C011 behind its bridge
+- *(machine)* let a machine file state its scheduler quantum
+- *(machine)* let a board drop or replace an object of its base
+- *(dev-ssd1306)* seg-flip and com-flip describe any glass's bonding
+- *(machine)* a composable Catalog
+- *(dev-samd51)* a SERCOM USART on a link to another device on the board
+
+### Fixed
+
+- *(clock)* keep ClockControl UnwindSafe with a turn-ending callback in it
+- *(sched)* a clock change a processor writes lands at its instruction
+- *(machine)* register the bus family with stm32c011, whose APB bridge it names
+- *(machine)* wire the H7 USARTs to DMAMUX1 and clock them from RCC
+- *(jit)* invalidate v7-M blocks at every name of their RAM, and step refused pages as the interpreter does
+- *(dev-stm32)* leave a channel's EN set at the end of a normal transfer
+- *(machine)* resolve a mapping's bridge name in the scope the map was written in
+- *(sched)* let a stretching i2c.bridge target answer within the round it was addressed
+- *(dev-atecc)* find the next whole flag after a busy spell on the single wire
+- *(dev-sharp-memlcd)* let an off-panel line address skip its line, and let a panel count lines from 0
+- *(machine)* land Krux's mirrored drawing where it was meant on maix-amigo
+- *(machine)* make SYSRESETREQ and the watchdogs reset the whole F4 and U5 part
+- *(machine)* list the boards in the catalog's order again
+- *(dev-samd51)* a USB transaction is taken only if its token found the bank armed
+- *(cpu-arm)* keep the interrupted FPSCR until the handler's first FP instruction
+- *(dev-stm32)* a USB FS control endpoint takes a SETUP whatever its buffer allocates
+
+### Other
+
+- *(raspi0)* pin the end state hash at the version 8 dwc2 chunk
+- *(jit)* re-check a v7-M page's bytes after an ISB instead of emptying the cache
+- raise the MSRV to 1.95
+- *(dev-stm32)* a timer that moves only its own registers ends no round
+- permit oscall and record that the accel syscalls live there
+- *(accel)* reach the OS through oscall
+- rustfmt the F469 SRAM remap test
+- *(dev-stm32)* publish the SYSCFG boot alias as a passage
+- record Phase B of the crate split as executed
+- *(cpu-riscv)* fetch an instruction from the kept page in one go
+- *(cpu-riscv)* store to plain RAM through an access cache
+- *(cpu-riscv)* run an interpreted budget under one lock and one borrow
+- *(cpu-arm)* run the FP-context boards only under the engines the build has
+- import Vec and Box in the test modules the split moved
+- enforce the crate-boundary check
+- record what executing split steps A12-A13 changed in the design
+- the adapter tests that moved with A8 compose only their family
+- expose cross-crate internals as doc(hidden)
+- move cycle-closing tests to the crate that owns the device
+- record what executing split step A8 changed in the design
+- *(host)* input adapters live with their devices
+- *(host)* audio adapters live with their devices
+- *(host)* display adapters live with their devices
+- record what executing split steps A9-A11 changed in the design
+- *(ffi)* built-in images come from the catalog
+- *(trace)* per-CPU capture lives with the CPU
+- *(host-gdb)* register maps live with their CPUs
+- record what executing split steps A4 and A5 changed in the design
+- *(machine)* the microcontroller and SoC families ship their boards, and the catalog lists none
+- *(machine)* the Amiga, Macintosh and PC families ship their boards
+- *(machine)* the shared device and console families ship their boards
+- *(machine)* the CPU-only mini boards live with their cores
+- *(machine)* the catalog's boards are its composition's too
+- the pad hooks are registered by the console families
+- *(machine)* each console family registers its own pad hook
+- record what executing split steps A6-A7 changed in the design
+- *(host)* the display and audio seams expose what their adapters use
+- *(host)* the input seam names no device; pads are a PadPort
+- *(dev-fdt)* the device-tree source seam moves under core
+- *(machine)* the BCM2835 and R-Car families register themselves, and the catalog is pure composition
+- *(machine)* the RP2350, K210, nRF52, SAMD51 and ESP32 families register themselves
+- *(machine)* the STM32 family registers itself
+- *(machine)* the PC family registers itself
+- *(machine)* the Amiga and Macintosh families register themselves
+- *(machine)* the console families register themselves
+- *(machine)* the bus and the shared device families register themselves
+- *(machine)* each family registers itself, starting with the CPUs
+- *(dev-stm32)* serve DMAMUX-fed streams on demand, so a waiting H7 stream takes no turn
+- record what executing split steps A1-A3 changed in the design
+- *(machine)* BuildOptions carries includes and migrations
+- add a crate-boundary check in report mode
+
 ## [0.0.29](https://github.com/KarpelesLab/rsemu/compare/v0.0.28...v0.0.29) - 2026-12-07
 
 ### Added
