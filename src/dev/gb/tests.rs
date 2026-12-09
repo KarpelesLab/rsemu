@@ -298,6 +298,105 @@ fn a_power_cycle_keeps_the_battery_clock_and_its_part_second() {
     assert_eq!(cart.rtc().expect("a clock").seconds, 16);
 }
 
+/// The battery save of an MBC3 with a clock: RAM, then the trailer.
+fn mbc3_save(cart: &GbCart) -> alloc::sync::Arc<crate::core::nvram::BatteryRam> {
+    use crate::core::device::ExportId;
+    use crate::core::nvram::BatteryRam;
+    let export = Device::export(cart, ExportId::BATTERY_RAM).expect("a battery save");
+    BatteryRam::from_export(&export).expect("carries a BatteryRam")
+}
+
+#[test]
+fn the_mbc3_clock_rides_after_the_ram_in_the_battery_save() {
+    use super::cart::{RTC_TRAILER_LEN, RTC_TRAILER_MAGIC};
+    let cart = banked_cart(4, 0x10, 0x02);
+    cart.poke_ram(0x42, 0x99);
+    // 1 day, 2 hours, 3 minutes, 4 seconds, and a quarter.
+    let seconds = 86_400 + 2 * 3600 + 3 * 60 + 4;
+    Device::advance_to(&cart, RTC_HZ * seconds + RTC_HZ / 4);
+    rom_write(&cart, 0x6000, 0);
+    rom_write(&cart, 0x6000, 1); // latch
+    let save = mbc3_save(&cart);
+    assert_eq!(save.ram_len(), 8 * 1024);
+    assert_eq!(save.len(), 8 * 1024 + RTC_TRAILER_LEN);
+    let bytes = save.read().expect("readable");
+    assert_eq!(bytes[0x42], 0x99, "the RAM comes first, as the raw image");
+    let trailer = &bytes[8 * 1024..];
+    assert_eq!(trailer[..4], RTC_TRAILER_MAGIC);
+    assert_eq!(trailer[4], 1, "layout version");
+    assert_eq!(trailer[5..10], [4, 3, 2, 1, 0], "the live registers");
+    assert_eq!(trailer[10..15], [4, 3, 2, 1, 0], "the latched copy");
+    assert_eq!(trailer[16..24], (RTC_HZ / 4).to_le_bytes());
+
+    // Into a cartridge fresh from the factory: the clock, the latch and the
+    // part-second all come back, and the save reads back the same bytes.
+    let fresh = banked_cart(4, 0x10, 0x02);
+    mbc3_save(&fresh).write(&bytes).expect("same layout");
+    assert_eq!(mbc3_save(&fresh).read().expect("readable"), bytes);
+    assert_eq!(fresh.rtc(), cart.rtc());
+    assert_eq!(fresh.peek_ram(0x42), Some(0x99));
+    // Three quarters of a second more is the fifth second, on both.
+    Device::advance_to(&fresh, RTC_HZ * 3 / 4);
+    assert_eq!(fresh.rtc().expect("a clock").seconds, 5);
+
+    // And the device's own snapshot still round-trips with the clock loaded
+    // from a save rather than counted.
+    let restored = banked_cart(4, 0x10, 0x02);
+    round_trip(&fresh, &restored, "cart");
+}
+
+#[test]
+fn a_save_without_the_clock_loads_and_a_foreign_trailer_is_refused() {
+    let cart = banked_cart(4, 0x10, 0x02);
+    Device::advance_to(&cart, RTC_HZ * 7);
+    let save = mbc3_save(&cart);
+
+    // The raw RAM image another tool keeps: the RAM changes, the clock stays.
+    let mut raw = vec![0u8; 8 * 1024];
+    raw[1] = 0x11;
+    save.write(&raw).expect("RAM only");
+    assert_eq!(cart.peek_ram(1), Some(0x11));
+    assert_eq!(cart.rtc().expect("a clock").seconds, 7);
+
+    // A trailer that is not ours changes nothing at all, RAM included.
+    let mut bytes = save.read().expect("readable");
+    bytes[1] = 0x22;
+    let tail = bytes.len() - 24;
+    bytes[tail] = b'X';
+    assert!(save.write(&bytes).is_err());
+    assert_eq!(cart.peek_ram(1), Some(0x11));
+    // Nor a residual of a second or more.
+    let mut bytes = save.read().expect("readable");
+    bytes[tail + 16..].copy_from_slice(&RTC_HZ.to_le_bytes());
+    assert!(save.write(&bytes).is_err());
+    // Nor the 48-byte block other emulators append, which is not a layout
+    // this cartridge claims to read.
+    assert!(save.write(&vec![0u8; 8 * 1024 + 48]).is_err());
+
+    // All zeroes, the whole length, is how a front end erases a save: it
+    // cannot know where the RAM ends, so the clock takes it too.
+    save.write(&vec![0u8; 8 * 1024 + 24]).expect("an erase");
+    assert_eq!(cart.peek_ram(1), Some(0));
+    assert_eq!(cart.rtc(), Some(super::cart::Rtc::default()));
+}
+
+#[test]
+fn a_clock_with_no_ram_is_still_a_battery_save() {
+    // $0F is MBC3+timer+battery with no RAM.
+    let cart = banked_cart(4, 0x0f, 0x00);
+    Device::advance_to(&cart, RTC_HZ * 3);
+    let save = mbc3_save(&cart);
+    assert_eq!((save.ram_len(), save.len()), (0, 24));
+    let bytes = save.read().expect("readable");
+    let fresh = banked_cart(4, 0x0f, 0x00);
+    mbc3_save(&fresh).write(&bytes).expect("a clock alone");
+    assert_eq!(fresh.rtc().expect("a clock").seconds, 3);
+
+    // An MBC3 with RAM and a battery but no clock ($13) saves the RAM alone.
+    let plain = banked_cart(4, 0x13, 0x02);
+    assert_eq!(mbc3_save(&plain).len(), 8 * 1024);
+}
+
 #[test]
 fn the_mbc3_clock_counts_its_own_crystals_ticks() {
     // $10 is MBC3 with RAM, a battery and the timer.

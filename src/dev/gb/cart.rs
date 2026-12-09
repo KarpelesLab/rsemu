@@ -46,6 +46,41 @@
 //! register is selected. A ROM read never syncs, because a ROM byte does not
 //! depend on the time.
 //!
+//! # The battery
+//!
+//! Types `$03`, `$06`, `$09`, `$0F`, `$10`, `$13`, `$1B` and `$1E` carry a
+//! battery (Pan Docs, *The Cartridge Header*, `$0147`), and it keeps two
+//! things through a power cycle: the external RAM, and on an MBC3 the clock,
+//! which "needs an external battery (if it should continue to tick when the
+//! Game Boy is turned off)" (Pan Docs, *MBC3*). So no reset of any kind
+//! touches either on such a cartridge. RAM *without* a battery is undefined at
+//! power-on on hardware and is zeroed here, because undefined and
+//! deterministic cannot both hold and determinism is the one `ROADMAP.md` §0
+//! makes non-negotiable.
+//!
+//! A front end keeps both between runs through [`BatteryRam`]: the RAM as the
+//! raw image other tools exchange, then, on a cartridge with a clock, the
+//! [`RTC_TRAILER_LEN`]-byte trailer [`RtcTrailer`] documents. The layout is
+//! rsemu's own. Pan Docs does not define a save-file layout for the clock,
+//! and the 48-byte block several emulators append is a convention we could
+//! not confirm from a documentation source, so it is not adopted; a save that
+//! holds only the RAM still loads and leaves the clock as it was.
+//!
+//! ## The clock does not catch up for time spent switched off
+//!
+//! On hardware the crystal keeps counting while the console is off. Here it
+//! counts **virtual** time and nothing else: the trailer holds the registers
+//! and the sub-second residual, and no wall-clock reading, so loading a save
+//! resumes the clock exactly where the last run left it. Advancing it for the
+//! hours the program was closed would make a machine's state depend on when
+//! the host ran it, which is the input `CLAUDE.md` (Determinism) says may only
+//! enter through the record/replay seam. A front end that wants that catch-up
+//! is the one place that may read the wall clock, and the file's modification
+//! time is the stamp it needs; it would apply the difference by editing the
+//! trailer *before* writing the save in — exactly as a person editing the file
+//! would — which is media content, outside the recording, like any other image.
+//! None of rsemu's front ends does this today.
+//!
 //! # Sources
 //!
 //! [Pan Docs](https://gbdev.io/pandocs/) (CC0), *The Cartridge Header*, *MBC1*,
@@ -62,7 +97,7 @@ use crate::core::device::{
     Device, DeviceClass, Export, ExportId, PropertySpec, RealizeCtx, ResetKind,
 };
 use crate::core::error::{BusError, Error, Result};
-use crate::core::nvram::BatteryRam;
+use crate::core::nvram::{BatteryRam, BatteryTrailer};
 use crate::core::props::{Props, ValueKind};
 use crate::core::sched::{AccessKind, LazyHandle};
 use crate::core::space::{
@@ -644,6 +679,113 @@ impl Shared {
     }
 }
 
+/// How long the clock trailer after a battery save's RAM is.
+pub const RTC_TRAILER_LEN: u64 = 24;
+
+/// The first four bytes of the clock trailer.
+pub const RTC_TRAILER_MAGIC: [u8; 4] = *b"rRTC";
+
+/// The trailer layout version this build writes and reads.
+const RTC_TRAILER_VERSION: u8 = 1;
+
+/// An MBC3's clock, as the bytes a battery save carries after the RAM.
+///
+/// rsemu's own layout (see the [module documentation](self#the-battery) for
+/// why it is not borrowed), every multi-byte field little-endian:
+///
+/// | Offset | Size | Field |
+/// | --- | --- | --- |
+/// | 0 | 4 | magic, `rRTC` |
+/// | 4 | 1 | layout version, 1 |
+/// | 5 | 5 | the live registers `$08`-`$0C`: seconds, minutes, hours, day low, day high |
+/// | 10 | 5 | the latched copy, in the same order |
+/// | 15 | 1 | zero |
+/// | 16 | 8 | ticks of the 32.768 kHz crystal not yet a whole second, below [`RTC_HZ`] |
+///
+/// The registers are kept exactly as the program left them, out-of-range
+/// values included, because the counters have no clamp and a game that wrote
+/// 63 seconds is owed 63 back. There is no wall-clock field, deliberately: the
+/// clock is virtual time (`CLAUDE.md`, Determinism).
+pub struct RtcTrailer {
+    shared: Arc<Shared>,
+}
+
+impl fmt::Debug for RtcTrailer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RtcTrailer").finish_non_exhaustive()
+    }
+}
+
+impl BatteryTrailer for RtcTrailer {
+    fn size(&self) -> u64 {
+        RTC_TRAILER_LEN
+    }
+
+    fn read(&self) -> Vec<u8> {
+        let banks = self.shared.banks.lock();
+        let mut out = Vec::with_capacity(RTC_TRAILER_LEN as usize);
+        out.extend_from_slice(&RTC_TRAILER_MAGIC);
+        out.push(RTC_TRAILER_VERSION);
+        for rtc in [banks.rtc, banks.rtc_latched] {
+            out.extend_from_slice(&[
+                rtc.seconds,
+                rtc.minutes,
+                rtc.hours,
+                rtc.day_low,
+                rtc.day_high,
+            ]);
+        }
+        out.push(0);
+        out.extend_from_slice(&banks.rtc_residual.to_le_bytes());
+        out
+    }
+
+    fn write(&self, bytes: &[u8]) -> Result<()> {
+        let bad = |why: &str| Error::State(alloc::format!("gb.cart clock trailer: {why}"));
+        if bytes.len() as u64 != RTC_TRAILER_LEN {
+            return Err(bad("wrong length"));
+        }
+        // All zeroes is an erased save (`BatteryTrailer::write`): the clock as
+        // it left the factory: zero, and running.
+        if bytes.iter().all(|b| *b == 0) {
+            let mut banks = self.shared.banks.lock();
+            banks.rtc = Rtc::default();
+            banks.rtc_latched = Rtc::default();
+            banks.rtc_residual = 0;
+            return Ok(());
+        }
+        if bytes[..4] != RTC_TRAILER_MAGIC {
+            return Err(bad("not an rsemu clock trailer (no `rRTC` magic)"));
+        }
+        if bytes[4] != RTC_TRAILER_VERSION {
+            return Err(bad(&alloc::format!(
+                "layout version {} is unknown",
+                bytes[4]
+            )));
+        }
+        let mut residual = [0u8; 8];
+        residual.copy_from_slice(&bytes[16..24]);
+        let residual = u64::from_le_bytes(residual);
+        if residual >= RTC_HZ {
+            return Err(bad("the sub-second residual is a second or more"));
+        }
+        // The same masks a program's own write goes through, so a hand-edited
+        // file cannot set bits the chip does not have.
+        let decode = |at: usize| {
+            let mut rtc = Rtc::default();
+            for (i, index) in (0x08..=0x0c).enumerate() {
+                rtc.write(index, bytes[at + i]);
+            }
+            rtc
+        };
+        let mut banks = self.shared.banks.lock();
+        banks.rtc = decode(5);
+        banks.rtc_latched = decode(10);
+        banks.rtc_residual = residual;
+        Ok(())
+    }
+}
+
 /// A Game Boy cartridge as a device.
 pub struct GbCart {
     shared: Arc<Shared>,
@@ -651,9 +793,8 @@ pub struct GbCart {
     ram_region: RegionRef,
     /// The external RAM as a front end keeps it between runs, when the
     /// cartridge type says a battery backs it ([`ExportId::BATTERY_RAM`]).
-    /// The RAM only: an MBC3's clock registers are not in it, because the
-    /// `.sav` layout other tools append them in is a convention, not the
-    /// cartridge's.
+    /// On an MBC3 with a clock, the clock follows the RAM as an
+    /// [`RtcTrailer`].
     battery: Option<Arc<BatteryRam>>,
 }
 
@@ -671,10 +812,6 @@ impl GbCart {
     pub fn new(cart: Cartridge) -> GbCart {
         let rom = Arc::new(RomStore::new(cart.bytes.to_vec()));
         let ram = (cart.ram_len > 0).then(|| Arc::new(RamStore::new(cart.ram_len)));
-        let battery = ram
-            .as_ref()
-            .filter(|_| cart.kind.battery)
-            .and_then(|r| BatteryRam::new(Arc::clone(r)));
         let ram_enabled = cart.kind.ram_always_enabled();
         let shared = Arc::new(Shared {
             cart,
@@ -689,6 +826,21 @@ impl GbCart {
             tick: AtomicU64::new(0),
         });
         shared.republish(&Banks::default());
+        let battery = if !shared.cart.kind.battery {
+            None
+        } else if shared.cart.kind.rtc {
+            // An MBC3 with a clock keeps the clock even with no RAM ($0F).
+            let store = shared
+                .ram
+                .clone()
+                .unwrap_or_else(|| Arc::new(RamStore::new(0)));
+            let trailer = Arc::new(RtcTrailer {
+                shared: Arc::clone(&shared),
+            });
+            Some(BatteryRam::with_trailer(store, trailer))
+        } else {
+            shared.ram.clone().and_then(BatteryRam::new)
+        };
         let rom_region = Arc::new(MmioRegion::io(
             "gb.cart.rom",
             ROM_WINDOW,
