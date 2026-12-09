@@ -288,21 +288,20 @@ mod raspi0 {
     /// The handler runs on the same cycle whatever the quantum, and that cycle
     /// is the interval after the arming store.
     ///
-    /// Exactly, under the deterministic round.
+    /// Exactly, under both rounds, and the dispatched round on the
+    /// deterministic one's cycle.
     ///
-    /// The dispatched round is held only to the short quantum here, and the
-    /// reason is the scheduler's rather than the core's. `raspi0` has other
-    /// runnables, and a dispatched round runs them alongside the core; the
-    /// timer then takes a guest access where the round began rather than
-    /// where the core stands (`core::sched::LazyLink::accessor_tick`), and an
-    /// event a device armed from there is not offered as a stop
-    /// (`Scheduler::stop_view`: "Such a device waits for the round's close,
-    /// as it did before a round could end early"). Measured: the program
-    /// reads `CLO` four counts early on the first five-microsecond round, and
-    /// on one-millisecond dispatched rounds the handler runs at the round's
-    /// end. The core asks after every instruction all the same; the
-    /// single-runnable AArch64 board below shows a dispatched round ending
-    /// at the event when the scheduler offers it.
+    /// `raspi0` has other runnables, each with a crystal of its own, and the
+    /// system timer's crystal drives none of them, so in a dispatched round
+    /// several runnables might reach the timer at once. It used to be caught
+    /// up along nobody's position there: the program read `CLO` four counts
+    /// early on the first five-microsecond round, and since an event placed
+    /// from the round's start is not offered as a stop (`Scheduler::stop_view`),
+    /// on one-millisecond rounds the handler ran 995 019 cycles after the
+    /// arming store, at the round's end. The scheduler now gives the timer a
+    /// live view per runnable and catches it up along the view of the
+    /// runnable executing on the thread that reaches it
+    /// (`Scheduler::arm_parallel_lives`).
     #[test]
     fn a_system_timer_armed_mid_round_interrupts_the_arm1176_on_its_own_tick() {
         let (want, _) = run(5_000, ThreadingMode::Deterministic, ALARM);
@@ -322,15 +321,19 @@ mod raspi0 {
              five-microsecond ones -- at the end of the round it was armed in"
         );
 
-        // Dispatched: on the compare's own tick, from the count it read.
-        let (par, _) = run(5_000, ThreadingMode::Parallel, ALARM);
-        assert_eq!(par.taken, 1, "dispatched: the interrupt was taken once");
-        let latency = par.seen - par.armed;
-        assert!(
-            (ALARM_CYCLES - 6_000..=ALARM_CYCLES + 100).contains(&latency),
-            "dispatched, on five-microsecond rounds the handler ran {latency} cycles \
-             after the arming store, not about {ALARM_CYCLES}"
-        );
+        // Dispatched: on the compare's own tick, from the count the core
+        // read where it stood, whatever the quantum.
+        for quantum in [5_000, 1_000_000] {
+            let (par, _) = run(quantum, ThreadingMode::Parallel, ALARM);
+            assert_eq!(
+                par,
+                want,
+                "dispatched, on {quantum} ns rounds the handler ran {} cycles after \
+                 the arming store, against {} under the deterministic round",
+                par.seen.wrapping_sub(par.armed),
+                want.seen - want.armed
+            );
+        }
     }
 }
 
