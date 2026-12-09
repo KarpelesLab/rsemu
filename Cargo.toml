@@ -596,9 +596,9 @@ display-png = ["std", "dep:oxideav-png"]
 # offers. This is the feature set `web/README.md` builds; plain `wasm` stays
 # minimal so the CI wasm job keeps checking the boundary rather than the catalog.
 #
-# Seven machines in two groups (nine catalog entries: the NES and the Master
-# System each ship an NTSC and a PAL file), and the selection rule is **what a
-# visitor can actually run**. Four of them boot on an image the module carries,
+# Eight machines in two groups (eleven catalog entries: the NES, the Master
+# System and the SNES each ship an NTSC and a PAL file), and the selection rule
+# is **what a visitor can actually run**. Four of them boot on an image the module carries,
 # so the page has something to press before it has a file to open:
 #
 #   apple1              a console, RSMON built in, nothing to upload.
@@ -618,14 +618,20 @@ display-png = ["std", "dep:oxideav-png"]
 #                       It is also the one you can *type* at and boot a diskette
 #                       on: `rsemu_key` and `rsemu_stage_media` landed with it.
 #
-# The other three want a cartridge the visitor supplies, read in the page and
+# The other four want a cartridge the visitor supplies, read in the page and
 # never uploaded:
 #
 #   nes-ntsc / nes-pal  everyone knows what a .nes is; a picture and sound.
 #   gameboy             a .gb, and a second not-6502-shaped console with a
 #                       picture — `host::display::gb` is what makes it one.
-#   sms-ntsc / sms-pal  a .sms, a Z80 with a separate I/O space, and the only
-#                       machine here with two controller ports.
+#   sms-ntsc / sms-pal  a .sms, a Z80 with a separate I/O space, and two
+#                       controller ports.
+#   snes-ntsc /         a .sfc or .smc: a 65C816, the S-PPU pair, and the only
+#     snes-pal          stereo sound and the only twelve-button pad on the
+#                       page. +345 085 bytes (4 463 465 -> 4 808 550, both
+#                       `--release` and unstripped; +85 354 gzipped), and the
+#                       PAL file costs nothing on top: it is the same classes
+#                       on a different crystal. Measured 2026-12-09.
 #
 # **`pc-at` costs 1 204 854 bytes** — 1 844 822 before and 3 049 676 after,
 # both `--release` and unstripped; 496 323 and 774 438 gzipped, so ≈272 KB more
@@ -691,6 +697,7 @@ demo = [
     "machine-spi-panel",
     "machine-gameboy",
     "machine-sms",
+    "machine-snes",
     "machine-pc-at",
     "fw-pcbios",
 ]

@@ -1228,8 +1228,11 @@ pub extern "C" fn rsemu_audio_rate() -> u32 {
     with_state(|state| state.audio_rate)
 }
 
-/// How many channels one queued frame holds. `1` is mono, which every machine
-/// in this build is.
+/// How many channels one queued frame holds: `1` for mono, `2` for stereo.
+///
+/// Every console in the demo is mono except the SNES, whose S-DSP mixes a left
+/// and a right channel. A page sizes its `AudioBuffer` from this rather than
+/// assuming either.
 #[unsafe(no_mangle)]
 pub extern "C" fn rsemu_audio_channels() -> u32 {
     with_state(|state| {
@@ -2261,7 +2264,8 @@ mod tests {
         feature = "machine-gameboy",
         feature = "machine-pc-at",
         feature = "machine-spi-panel",
-        feature = "machine-sms"
+        feature = "machine-sms",
+        feature = "machine-snes"
     ))]
     fn machine_index(name: &str) -> u32 {
         (0..rsemu_machine_count())
@@ -2984,6 +2988,92 @@ mod tests {
             rsemu_set_buttons(1, 0);
             assert_eq!((pads.buttons(0), pads.buttons(1)), (0, 0));
         }
+
+        rsemu_shutdown();
+    }
+
+    /// The SNES through the ABI: its own picture size, stereo sound, and all
+    /// twelve buttons of a pad arriving in the pad's own B-first order.
+    ///
+    /// The page has no SNES-specific code path at the boundary — the twelve
+    /// bits ride [`rsemu_set_buttons`] like every other console's eight — so
+    /// reading them back off the pad the machine opened is the only proof that
+    /// X, Y, L and R are not quietly dropped by the `0xfff` mask.
+    #[cfg(feature = "machine-snes")]
+    #[test]
+    fn a_snes_draws_plays_and_takes_twelve_buttons_through_the_abi() {
+        let _one = ONE_MACHINE.lock();
+
+        // `SEI / CLC / XCE / LDA #$0F / STA $2100 / BRA $` — native mode, the
+        // display on at full brightness, then a park. The header byte at
+        // `$7FD5` says LoROM, and the emulation-mode reset vector is `$8000`.
+        let mut image = alloc::vec![0u8; 0x8000];
+        image[..10].copy_from_slice(&[0x78, 0x18, 0xfb, 0xa9, 0x0f, 0x8d, 0x00, 0x21, 0x80, 0xfe]);
+        image[0x7fc0..0x7fd5].copy_from_slice(b"RSEMU WASM ABI TEST  ");
+        image[0x7fd5] = 0x20;
+        image[0x7ffc..0x7ffe].copy_from_slice(&0x8000u16.to_le_bytes());
+
+        let index = machine_index("snes-ntsc");
+        rsemu_input_reserve(image.len());
+        with_state(|state| state.input.copy_from_slice(&image));
+        assert_eq!(rsemu_boot(index, image.len()), 1, "the SNES boots");
+
+        assert_eq!(rsemu_has_video(), 1);
+        assert_eq!((rsemu_frame_width(), rsemu_frame_height()), (256, 224));
+        assert_eq!(rsemu_frame_len(), 256 * 224 * 4, "four bytes a pixel");
+        assert!(rsemu_run_frames(4) > 0, "four frames produced no picture");
+
+        assert_eq!(rsemu_has_audio(), 1);
+        assert_eq!(rsemu_audio_channels(), 2, "the S-DSP is stereo");
+        assert!(rsemu_audio_frames() > 0, "four frames made no sound at all");
+
+        assert_eq!(rsemu_has_pad(), 1);
+        {
+            use crate::dev::snes::input::{buttons, pads};
+
+            let hosts = with_state(|state| state.hosts.clone()).expect("a machine is booted");
+            let pad = pads::find(&hosts).expect("the machine opened its pad port");
+            // The ABI's order: A $80, B $40, Select $20, Start $10, the d-pad in
+            // the low nibble, then X $100, Y $200, L $400, R $800.
+            rsemu_set_buttons(0, 0xfff);
+            assert_eq!(
+                pad.get(0),
+                buttons::A
+                    | buttons::B
+                    | buttons::X
+                    | buttons::Y
+                    | buttons::L
+                    | buttons::R
+                    | buttons::SELECT
+                    | buttons::START
+                    | buttons::UP
+                    | buttons::DOWN
+                    | buttons::LEFT
+                    | buttons::RIGHT,
+                "a button of the twelve went missing"
+            );
+            rsemu_set_buttons(1, 0x100 | 0x800);
+            assert_eq!(
+                pad.get(1),
+                buttons::X | buttons::R,
+                "port 2 is a real second pad"
+            );
+            rsemu_set_buttons(0, 0);
+            rsemu_set_buttons(1, 0);
+            assert_eq!((pad.get(0), pad.get(1)), (buttons::NONE, buttons::NONE));
+        }
+
+        // A snapshot round-trips, cartridge and all.
+        let hash = rsemu_state_hash();
+        let len = rsemu_save();
+        assert!(len > 0);
+        let snapshot = with_state(|state| state.output.clone());
+        rsemu_run_frames(2);
+        assert_ne!(rsemu_state_hash(), hash, "time did not pass");
+        rsemu_input_reserve(snapshot.len());
+        with_state(|state| state.input.copy_from_slice(&snapshot));
+        assert_eq!(rsemu_load(snapshot.len()), 1, "load failed");
+        assert_eq!(rsemu_state_hash(), hash, "the snapshot did not restore");
 
         rsemu_shutdown();
     }
