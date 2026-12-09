@@ -58,17 +58,23 @@
     feature = "dev-at24c"
 ))]
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 
-use rsemu::bus::spi::Link;
+use rsemu::bus::spi::{Format, Link, SlavePins, SpiSlave, pin as spi_pin};
 use rsemu::core::Captured;
 use rsemu::core::clock::GlobalTime;
+use rsemu::core::device::{Device, DeviceClass, RealizeCtx, ResetKind, SinkPin};
 use rsemu::core::space::MemAttrs;
+use rsemu::core::space::RamStore;
+use rsemu::core::state::{ChunkWriter, Sink};
 use rsemu::core::value::Width;
+use rsemu::core::wire::{Level, WireId, WireSource};
 use rsemu::cpu::arm::v7m::ArmV7m;
 use rsemu::dev::stm32::i2c_v2::Stm32I2cV2;
 use rsemu::dev::stm32::spi_h7::Stm32SpiH7;
-use rsemu::machine::{Machine, catalog};
+use rsemu::machine::realize::Instance;
+use rsemu::machine::{BuildOptions, Machine, catalog};
 
 const BOARD: &str = "stm32h753";
 
@@ -112,19 +118,25 @@ const TIM2_VECTOR: usize = 16 + 28;
 const OUT: u64 = 0x2000_0000;
 
 fn firmware() -> Vec<u8> {
-    let mut image = vec![0u8; RESET as usize + 2 * CODE.len()];
+    image(CODE, TIM2_ISR, FAULT)
+}
+
+/// A vector table at `0x0800_0000` with TIM2's entry at `tim2_isr`, every
+/// other at `fault`, and `code` from `reset` on.
+fn image(code: &[u16], tim2_isr: u32, fault: u32) -> Vec<u8> {
+    let mut image = vec![0u8; RESET as usize + 2 * code.len()];
     let mut word = |at: usize, value: u32| image[at..at + 4].copy_from_slice(&value.to_le_bytes());
     word(0, 0x2002_0000);
     word(4, FLASH + RESET + 1);
     for vector in 2..(16 + 150) {
         let handler = if vector == TIM2_VECTOR {
-            TIM2_ISR
+            tim2_isr
         } else {
-            FAULT
+            fault
         };
         word(4 * vector, FLASH + handler + 1);
     }
-    for (i, h) in CODE.iter().enumerate() {
+    for (i, h) in code.iter().enumerate() {
         let at = RESET as usize + 2 * i;
         image[at..at + 2].copy_from_slice(&h.to_le_bytes());
     }
@@ -181,6 +193,29 @@ struct Board {
 /// lazily advanced device caught up at every round's close when
 /// `every_round` is (`RealizeOptions::catch_up_every_round`).
 fn boot_with(engine: &str, per_edge: bool, every_round: bool) -> Board {
+    boot_image(
+        engine,
+        per_edge,
+        every_round,
+        &firmware(),
+        &source(),
+        None,
+        |_| {},
+    )
+}
+
+/// [`boot_with`] for any firmware `image` on any board `text`, with the
+/// test's own part ([`ReadyPart`]) in the registry when `ready_claims`
+/// says what it is to declare.
+fn boot_image(
+    engine: &str,
+    per_edge: bool,
+    every_round: bool,
+    image: &[u8],
+    text: &str,
+    ready_claims: Option<bool>,
+    more: impl FnOnce(&mut BuildOptions),
+) -> Board {
     let cores: Arc<Captured<ArmV7m>> = Arc::new(Captured::new());
     let spis: Arc<Captured<Stm32SpiH7>> = Arc::new(Captured::new());
     let i2cs: Arc<Captured<Stm32I2cV2>> = Arc::new(Captured::new());
@@ -209,10 +244,20 @@ fn boot_with(engine: &str, per_edge: bool, every_round: bool) -> Board {
         kept.push(&i2c);
         Ok(i2c)
     });
-    options.realize.media.insert("firmware", firmware());
+    options.realize.media.insert("firmware", image.to_vec());
     options.realize.catch_up_every_round = every_round;
-    let registry = catalog::registry().expect("a registry");
-    let machine = rsemu::machine::build(BOARD, &source(), &registry, &options)
+    let mut registry = catalog::registry().expect("a registry");
+    if let Some(claims) = ready_claims {
+        options
+            .bindings
+            .bind(READY_CLASS.name, move |_| {
+                Ok(Arc::new(ReadyPart::new(claims)))
+            })
+            .expect("the part is a new class");
+        registry.add(&READY_CLASS).expect("the part is a new class");
+    }
+    more(&mut options);
+    let machine = rsemu::machine::build(BOARD, text, &registry, &options)
         .unwrap_or_else(|e| panic!("{BOARD} does not realize: {e}"));
     let cpu = cores.all().pop().expect("one core");
     Board {
@@ -507,4 +552,457 @@ fn quiet_devices_are_devices_caught_up_every_round() {
     );
     assert!(peek(&quiet.machine, OUT + 4) > 10, "TIM2 interrupted");
     assert!(peek(&quiet.machine, OUT + 8) > 10, "I2C2 read bytes");
+}
+
+// ---------------------------------------------------------------------------
+// A NOR polled with no interrupt or DMA enable (#219)
+// ---------------------------------------------------------------------------
+
+/// The polling firmware, from `reset` on at `0x0800_0300`: SPI4 one byte at
+/// a time, `TXP` and `RXP` polled for each, no `IER` or DMA enable, the
+/// NOR's select on PE11. It loops for ever:
+///
+/// * `06h` (write enable), started with `CSTART` and left alone for a
+///   40-iteration loop — well past the frame's end, touching no SPI
+///   register — before PE12 is sampled from `GPIOE_IDR` and counted at
+///   `0x2000_0010`; then `EOT`, `SPE` off, PE11 high;
+/// * `02h` at `0x100 + 4 × (pass mod 64)`: the pass count's four bytes;
+/// * a status poll: `05h` and two status bytes in one select, until `BUSY`
+///   (bit 0 of the second) is clear and at least three times, counted at
+///   `0x2000_000c`;
+/// * every 32nd pass, `06h` and `20h` (sector erase) at 0, and the poll;
+/// * `03h` at the programmed address, its four data bytes folded into
+///   `0x2000_0008` (`x = data ^ ror(x, 5)`), and the pass counted at
+///   `0x2000_0000`.
+///
+/// ```text
+/// reset @ 0x300:  RCC AHB4ENR |= GPIOEEN; APB1LENR |= TIM2EN; APB2ENR |= SPI4EN
+///                 GPIOE MODER = 0xfc7fffff (PE11 out, PE12 in); BSRR = 1<<11
+///                 SPI4 CFG2 = SSM|MASTER; CFG1 = 7
+///                 TIM2 ARR = 6399; DIER = UIE; CR1 = CEN; ISER0 = 1<<28; cpsie i
+/// main:           wren; program(pass); wait_ready
+///                 if pass % 32 == 0 { wren; erase(0); wait_ready }
+///                 read(addr); OUT[2] = data ^ ror(OUT[2], 5); OUT[0]++
+/// xfer(n):        BSRR = 1<<27; CR2 = n; CR1 = SSI|SPE; CR1 |= CSTART
+///                 n × { until SR.TXP; TXDR = tx[i]; until SR.RXP; rx[i] = RXDR }
+///                 until SR.EOT; IFCR = EOTC|TXTFC; CR1 = SSI; BSRR = 1<<11
+/// wren:           BSRR = 1<<27; CR2 = 1; CR1 = SSI|SPE; TXDR = 06h; CR1 |= CSTART
+///                 spin 40; OUT[4] += IDR.12
+///                 until SR.EOT; (void)RXDR; IFCR = EOTC|TXTFC; CR1 = SSI; BSRR = 1<<11
+/// wait_ready:     k = 3; do { xfer(05h, -, -); OUT[3]++ } while rx[2] & 1 || --k
+/// ```
+///
+/// TIM2 interrupts as in [`CODE`]'s firmware. W25Q128JV datasheet rev. F
+/// §8.2.5 (`06h`), §8.2.4 (`05h`, repeated while CS stays low), §8.2.13
+/// (`02h`), §8.2.15 (`20h`), §8.2.6 (`03h`); RM0433 §50.11 for `CR1`,
+/// `CR2`, `CFG1`, `CFG2`, `SR` and `IFCR`, and §11.4 for `GPIOx_IDR`.
+/// Assembled with GNU `as -mcpu=cortex-m7 -mthumb`, linked at
+/// `0x0800_0000`.
+const POLL_CODE: &[u16] = &[
+    0x487c, 0xf8d0, 0x10e0, 0xf041, 0x0110, 0xf8c0, 0x10e0, 0xf8d0, //
+    0x10e8, 0xf041, 0x0101, 0xf8c0, 0x10e8, 0xf8d0, 0x10f0, 0xf441, //
+    0x5100, 0xf8c0, 0x10f0, 0x4c74, 0xf06f, 0x7160, 0x6021, 0xf44f, //
+    0x6100, 0x61a1, 0x4d71, 0xf04f, 0x6188, 0x60e9, 0xf04f, 0x0107, //
+    0x60a9, 0xf04f, 0x4080, 0xf641, 0x01ff, 0x62c1, 0xf04f, 0x0101, //
+    0x60c1, 0x6001, 0x486a, 0xf04f, 0x5180, 0x6001, 0xb662, 0xf04f, //
+    0x5600, 0x4f68, 0xf8df, 0x91a0, 0xf000, 0xf874, 0x6830, 0xf000, //
+    0x083f, 0xea4f, 0x0888, 0xf508, 0x7880, 0xf04f, 0x0102, 0x7039, //
+    0xf04f, 0x0100, 0x7079, 0xea4f, 0x2118, 0x70b9, 0xf887, 0x8003, //
+    0x6078, 0xf04f, 0x0208, 0xf000, 0xf830, 0xf000, 0xf885, 0x6830, //
+    0xf010, 0x0f1f, 0xd10f, 0xf000, 0xf855, 0xf04f, 0x0120, 0x7039, //
+    0xf04f, 0x0100, 0x7079, 0x70b9, 0x70f9, 0xf04f, 0x0204, 0xf000, //
+    0xf81c, 0xf000, 0xf871, 0xf04f, 0x0103, 0x7039, 0xf04f, 0x0100, //
+    0x7079, 0xea4f, 0x2118, 0x70b9, 0xf887, 0x8003, 0xf04f, 0x0208, //
+    0xf000, 0xf80b, 0xf8d9, 0x1004, 0x68b2, 0xea81, 0x1272, 0x60b2, //
+    0x6830, 0xf100, 0x0001, 0x6030, 0xe7b6, 0xf04f, 0x6100, 0x61a1, //
+    0x606a, 0xf241, 0x0101, 0x6029, 0xf241, 0x2101, 0x6029, 0xf04f, //
+    0x0300, 0x6969, 0xf011, 0x0f02, 0xd0fb, 0x5cf9, 0xf885, 0x1020, //
+    0x6969, 0xf011, 0x0f01, 0xd0fb, 0xf895, 0x1030, 0xf809, 0x1003, //
+    0xf103, 0x0301, 0x4293, 0xd1ec, 0x6969, 0xf011, 0x0f08, 0xd0fb, //
+    0xf04f, 0x0118, 0x61a9, 0xf241, 0x0100, 0x6029, 0xf44f, 0x6100, //
+    0x61a1, 0x4770, 0xf04f, 0x6100, 0x61a1, 0xf04f, 0x0101, 0x6069, //
+    0xf241, 0x0101, 0x6029, 0xf04f, 0x0106, 0xf885, 0x1020, 0xf241, //
+    0x2101, 0x6029, 0xf04f, 0x0328, 0x3b01, 0xd1fd, 0x6921, 0xf3c1, //
+    0x3100, 0x6932, 0x440a, 0x6132, 0x6969, 0xf011, 0x0f08, 0xd0fb, //
+    0xf895, 0x1030, 0xf04f, 0x0118, 0x61a9, 0xf241, 0x0100, 0x6029, //
+    0xf44f, 0x6100, 0x61a1, 0x4770, 0xb500, 0xf04f, 0x0a03, 0xf04f, //
+    0x0105, 0x7039, 0xf04f, 0x0203, 0xf7ff, 0xff9f, 0x68f1, 0xf101, //
+    0x0101, 0x60f1, 0xf899, 0x1002, 0xf011, 0x0f01, 0xd1ef, 0xf1ba, //
+    0x0a01, 0xd1ec, 0xbd00, 0xf04f, 0x4080, 0xf04f, 0x0100, 0x6101, //
+    0xf04f, 0x5000, 0x6841, 0xf101, 0x0101, 0x6041, 0xf3bf, 0x8f4f, //
+    0x4770, 0xe7fe, 0x4400, 0x5802, 0x1000, 0x5802, 0x3400, 0x4001, //
+    0xe100, 0xe000, 0x0100, 0x2000, 0x0200, 0x2000, //
+];
+const POLL_TIM2_ISR: u32 = 0x4d6;
+const POLL_FAULT: u32 = 0x4f2;
+
+fn poll_firmware() -> Vec<u8> {
+    image(POLL_CODE, POLL_TIM2_ISR, POLL_FAULT)
+}
+
+/// What [`compare`] counted.
+#[derive(Debug)]
+struct Compared {
+    /// Cuts at which the whole-machine state was compared.
+    whole: u32,
+}
+
+/// Run a per-edge board and a frame-level one in step for `slices` cuts,
+/// and say where they first differ: the core at every cut, the whole
+/// machine wherever SPI4 stands at one tick on both.
+fn compare(boards: &mut [Board; 2], slices: usize) -> Result<Compared, String> {
+    let (mut whole, mut at_ns) = (0, 0);
+    for n in 0..slices {
+        at_ns += SLICE_NS[n % SLICE_NS.len()];
+        let deadline = GlobalTime::from_nanos(at_ns);
+        for b in boards.iter_mut() {
+            b.machine.step_until(deadline).expect("it runs");
+        }
+        let (edges, frames) = (&boards[0], &boards[1]);
+        let (a, b) = (
+            machine_state(&edges.machine),
+            machine_state(&frames.machine),
+        );
+        if (frames.cpu.cycles(), frames.cpu.pc()) != (edges.cpu.cycles(), edges.cpu.pc())
+            || a.chunk("cpu") != b.chunk("cpu")
+        {
+            return Err(format!("the core after slice {n}"));
+        }
+        // Where every lazily advanced device stands, as `positions` has
+        // it: with fewer rounds on one board, the devices a round's close
+        // passed by may stand a tick short of the core's overshoot past the
+        // instant on one board and not the other, until the next access.
+        if positions(&a) == positions(&b) {
+            if a.hash != b.hash {
+                return Err(format!(
+                    "the state after slice {n}; chunks that differ: {:?}",
+                    a.differing(&b)
+                ));
+            }
+            whole += 1;
+        }
+    }
+    Ok(Compared { whole })
+}
+
+/// Where the lazily advanced devices stand: the domain tick SPI4, SPI1 (on
+/// `pclk2`), I2C2 (on `pclk1`) and USART1 save first.
+fn positions(state: &MachineState) -> Vec<&[u8]> {
+    [("spi4", 0), ("spi1", 0), ("i2c2", 0), ("usart1", 59)]
+        .iter()
+        .map(|&(path, at)| &state.chunk(path).expect("a device")[at..at + 8])
+        .collect()
+}
+
+/// How many rounds a device ended, by path.
+fn ended_by(m: &Machine, path: &str) -> u64 {
+    round_ends(m)
+        .1
+        .iter()
+        .find(|(p, _)| p == path)
+        .map_or(0, |(_, n)| *n)
+}
+
+/// A NOR polled through a frame-level SPI4 with no interrupt or DMA enable
+/// is the per-edge machine at every cut (#219), and its frames' ends are no
+/// longer scheduler events: the flash declares that nothing but its master
+/// sees it (`SpiSlave::seen_only_through_master`), so it takes each frame at
+/// the next poll or at its chip select's edge.
+#[test]
+fn a_polled_nor_is_the_per_edge_nor_without_an_event_per_frame() {
+    let image = poll_firmware();
+    let mut boards = [
+        boot_image("interp", true, false, &image, &source(), None, |_| {}),
+        boot_image("interp", false, false, &image, &source(), None, |_| {}),
+    ];
+    let compared = compare(&mut boards, 400).unwrap_or_else(|e| panic!("{e}"));
+    let (edges, frames) = (&boards[0], &boards[1]);
+    let passes = peek(&frames.machine, OUT);
+    assert!(
+        passes > 32,
+        "the firmware got through a sector erase: {passes}"
+    );
+    for at in [OUT, OUT + 4, OUT + 8, OUT + 12, OUT + 16] {
+        assert_eq!(peek(&frames.machine, at), peek(&edges.machine, at));
+    }
+    assert!(
+        peek(&frames.machine, OUT + 12) >= 3 * passes,
+        "the status was polled"
+    );
+    assert!(peek(&frames.machine, OUT + 4) > 10, "TIM2 interrupted");
+    assert_ne!(peek(&frames.machine, OUT + 8), 0, "the reads came back");
+    assert!(compared.whole > 100, "compared {compared:?}");
+    assert!(spi4(frames).frame_level(), "SPI4 delivers frame-level");
+    // Each pass is a dozen frames and more; the per-edge board ends a round
+    // at every edge of each, the frame-level one at none of them.
+    assert_eq!(ended_by(&frames.machine, "spi4"), 0, "SPI4 ended rounds");
+    assert!(ended_by(&edges.machine, "spi4") > 100 * passes);
+}
+
+/// A write enable and then a four-byte page program at `0x200`
+/// (`DE AD BE EF`) on SPI4 with its own `NSS` (`SSOE`) as the NOR's select,
+/// `TSIZE` frames each; the write enable's `EOT` is polled, the program's
+/// is not — the core spins for ever once `CSTART` is set, touching nothing.
+/// So the select rises, and the program commits, at the program's `EOT`,
+/// inside whatever catches SPI4 up next.
+///
+/// ```text
+/// reset @ 0x300:  RCC APB2ENR |= SPI4EN; SPI4 CFG2 = SSOE|MASTER; CFG1 = 7
+///                 CR2 = 1; CR1 = SPE; TXDR = 06h; CR1 |= CSTART
+///                 until SR.EOT; (void)RXDR; IFCR = EOTC|TXTFC; CR1 = 0
+///                 CR2 = 8; CR1 = SPE; TXDR = 02h 00h 02h 00h DEh ADh BEh EFh
+///                 CR1 |= CSTART; b .
+/// ```
+///
+/// RM0433 §50.4.7 (`SSOE`: "SS is ... released at the end of the
+/// transfer") and §50.11; W25Q128JV §8.2.5 and §8.2.13. Assembled with GNU
+/// `as -mcpu=cortex-m7 -mthumb`, linked at `0x0800_0000`.
+const FLUSH_CODE: &[u16] = &[
+    0x481f, 0xf8d0, 0x10f0, 0xf441, 0x5100, 0xf8c0, 0x10f0, 0x4d1d, //
+    0xf04f, 0x5101, 0x60e9, 0xf04f, 0x0107, 0x60a9, 0xf04f, 0x0101, //
+    0x6069, 0x6029, 0xf04f, 0x0106, 0xf885, 0x1020, 0xf240, 0x2101, //
+    0x6029, 0x6969, 0xf011, 0x0f08, 0xd0fb, 0xf895, 0x1030, 0xf04f, //
+    0x0118, 0x61a9, 0xf04f, 0x0100, 0x6029, 0xf04f, 0x0108, 0x6069, //
+    0xf04f, 0x0101, 0x6029, 0xa207, 0xf04f, 0x0300, 0x5cd1, 0xf885, //
+    0x1020, 0xf103, 0x0301, 0x2b08, 0xd1f8, 0xf240, 0x2101, 0x6029, //
+    0xe7fe, 0xbf00, 0x0002, 0x0002, 0xadde, 0xefbe, 0xe7fe, 0x0000, //
+    0x4400, 0x5802, 0x3400, 0x4001, //
+];
+const FLUSH_FAULT: u32 = 0x37c;
+
+/// The flash a run leaves behind reaches the host at its end, frames
+/// delivered late or not (`SpiSlave::seen_only_through_master`). Nothing
+/// the firmware does catches SPI4 up after the program's last frame — no
+/// poll, no GPIO — and a machine flush, unlike a snapshot, catches nothing
+/// up by itself. Today the close of the round the `CSTART` write fell in
+/// catches the block up anyway (the write marked it), so this holds either
+/// way; the part's own flush brings its master to the present first so that
+/// it does not rest on where rounds end.
+#[test]
+fn a_flush_catches_the_master_up_first() {
+    let image = image(FLUSH_CODE, FLUSH_FAULT, FLUSH_FAULT);
+    let text = source()
+        .replace("wire gpioe.p11 -> nor.cs", "wire spi4.nss -> nor.cs")
+        .replace(
+            "object nor \"flash.spinor\" { size = 1M }",
+            "object nor \"flash.spinor\" { size = 1M, image = \"nor\" }",
+        );
+    let flushed = |per_edge: bool| {
+        let medium = Arc::new(RamStore::new(1 << 20));
+        medium.fill(0, 1 << 20, 0xff).expect("erased");
+        let held = Arc::clone(&medium);
+        let mut board = boot_image("interp", per_edge, false, &image, &text, None, move |o| {
+            rsemu::dev::medium::install(&o.realize.hosts, "nor", held)
+                .expect("nothing else claimed the slot");
+            o.realize.media.insert("nor", Vec::new());
+        });
+        board
+            .machine
+            .run_for(GlobalTime::from_nanos(2_000_000))
+            .expect("it runs");
+        let lazy = spi4(&board).frame_level();
+        board.machine.flush().expect("a flush");
+        let mut bytes = [0u8; 4];
+        medium.read_at(0x200, &mut bytes).expect("in range");
+        (bytes, lazy)
+    };
+    let (edges, _) = flushed(true);
+    let (frames, lazy) = flushed(false);
+    assert_eq!(
+        edges,
+        [0xde, 0xad, 0xbe, 0xef],
+        "the per-edge board programmed"
+    );
+    assert!(lazy, "SPI4 delivered frame-level");
+    assert_eq!(frames, edges, "the frame-level board's flush");
+}
+
+// ---------------------------------------------------------------------------
+// A part that must not declare it
+// ---------------------------------------------------------------------------
+
+/// A frame-level part with a ready pin: `ready` toggles at every word it
+/// takes. Something besides the master — PE12's input — sees that, so the
+/// honest answer to `SpiSlave::seen_only_through_master` is no; `claims`
+/// says what it answers instead.
+///
+/// (Its `frame_level` is a lie too, strictly: the pin is an output besides
+/// MISO. A frame-end event masks that one here, because the firmware looks
+/// at PE12 long after the frame's last edge; nothing masks the other.)
+#[derive(Debug)]
+struct ReadyPart {
+    shared: Arc<ReadyShared>,
+    pins: Arc<SlavePins>,
+}
+
+#[derive(Debug)]
+struct ReadyShared {
+    claims: bool,
+    level: AtomicBool,
+    ready: StdMutex<Option<WireSource>>,
+}
+
+impl SpiSlave for ReadyShared {
+    fn format(&self) -> Format {
+        Format::DEFAULT
+    }
+
+    fn select(&self, _selected: bool) {}
+
+    fn transfer(&self, _mosi: u32) -> u32 {
+        let level = !self.level.fetch_xor(true, Ordering::Relaxed);
+        let port = self.ready.lock().expect("not poisoned").clone();
+        if let Some(port) = port {
+            port.set(Level::from_bool(level));
+        }
+        0
+    }
+
+    fn peek(&self) -> u32 {
+        // Zero on MISO, so the firmware's status poll reads "not busy".
+        0
+    }
+
+    fn frame_level(&self) -> bool {
+        true
+    }
+
+    fn seen_only_through_master(&self) -> bool {
+        self.claims
+    }
+}
+
+impl ReadyPart {
+    fn new(claims: bool) -> ReadyPart {
+        let shared = Arc::new(ReadyShared {
+            claims,
+            level: AtomicBool::new(false),
+            ready: StdMutex::new(None),
+        });
+        let pins = Arc::new(SlavePins::new(Arc::clone(&shared) as Arc<dyn SpiSlave>));
+        ReadyPart { shared, pins }
+    }
+}
+
+impl Device for ReadyPart {
+    fn class(&self) -> &'static DeviceClass {
+        &READY_CLASS
+    }
+
+    fn realize(&self, _ctx: &mut RealizeCtx<'_>) -> rsemu::core::error::Result<()> {
+        Ok(())
+    }
+
+    fn reset(&self, _kind: ResetKind) {
+        self.shared.level.store(false, Ordering::Relaxed);
+        self.pins.reset();
+    }
+
+    fn save(&self, w: &mut ChunkWriter<'_>) -> rsemu::core::error::Result<()> {
+        w.write_bool(self.shared.level.load(Ordering::Relaxed))
+    }
+
+    fn sink(&self, port: &str, _sources: &[WireId]) -> Option<SinkPin> {
+        let line = match port {
+            spi_pin::SCK_NAME => spi_pin::SCK,
+            spi_pin::MOSI_NAME => spi_pin::MOSI,
+            spi_pin::CS_NAME => spi_pin::CS,
+            _ => return None,
+        };
+        Some(SinkPin {
+            sink: self.pins.sink(line),
+            line,
+        })
+    }
+
+    fn connect(&self, port: &str, source: WireSource) -> rsemu::core::error::Result<()> {
+        match port {
+            "ready" => *self.shared.ready.lock().expect("not poisoned") = Some(source),
+            spi_pin::MISO_NAME => self.pins.connect_miso(source),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn announce(&self, port: &str) {
+        match port {
+            "ready" => {
+                let port = self.shared.ready.lock().expect("not poisoned").clone();
+                if let Some(port) = port {
+                    port.set(Level::from_bool(self.shared.level.load(Ordering::Relaxed)));
+                }
+            }
+            spi_pin::MISO_NAME => self.pins.publish_miso(),
+            _ => {}
+        }
+    }
+}
+
+impl Instance for ReadyPart {}
+
+static READY_CLASS: DeviceClass = DeviceClass {
+    name: "test.ready-part",
+    version: 1,
+    summary: "a frame-level SPI part whose ready pin toggles at every word",
+    properties: &[],
+    construct: |_| -> rsemu::core::error::Result<Box<dyn Device>> {
+        Ok(Box::new(ReadyPart::new(false)))
+    },
+};
+
+/// The polling board with [`ReadyPart`] where the NOR was, its `ready` on
+/// PE12.
+fn ready_source() -> String {
+    let text = source();
+    let nor = "  object nor \"flash.spinor\" { size = 1M }\n\
+               \x20 wire spi4.sck  -> nor.sck\n\
+               \x20 wire spi4.mosi -> nor.mosi\n\
+               \x20 wire gpioe.p11 -> nor.cs\n\
+               \x20 wire nor.miso  -> spi4.miso\n";
+    assert!(text.contains(nor), "the NOR's lines");
+    text.replace(
+        nor,
+        "  object part \"test.ready-part\" { }\n\
+         \x20 wire spi4.sck   -> part.sck\n\
+         \x20 wire spi4.mosi  -> part.mosi\n\
+         \x20 wire gpioe.p11  -> part.cs\n\
+         \x20 wire part.miso  -> spi4.miso\n\
+         \x20 wire part.ready -> gpioe.in12\n",
+    )
+}
+
+/// The equivalence above is not vacuous. A part whose state something
+/// besides its master can see — here a ready pin on PE12 — keeps the frame
+/// end an event when it answers honestly, and the boards agree; when it
+/// claims nobody else sees it, the firmware samples PE12 before the frame
+/// that toggled it has reached the part, and the comparison fails.
+#[test]
+fn a_part_with_a_ready_pin_must_not_declare_itself_unseen() {
+    let image = poll_firmware();
+    let text = ready_source();
+    let mut honest = [
+        boot_image("interp", true, false, &image, &text, Some(false), |_| {}),
+        boot_image("interp", false, false, &image, &text, Some(false), |_| {}),
+    ];
+    let compared = compare(&mut honest, 150).unwrap_or_else(|e| panic!("honest: {e}"));
+    assert!(compared.whole > 20, "honest: compared {compared:?}");
+    assert!(spi4(&honest[1]).frame_level(), "honest: frame-level");
+    // An even number of words between one write enable's and the next, so
+    // PE12 reads high after every one, once a pass and twice on an erase.
+    let samples = peek(&honest[1].machine, OUT + 16);
+    let passes = peek(&honest[1].machine, OUT);
+    assert!(passes > 5, "the firmware got round its loop: {passes}");
+    assert!(
+        samples >= passes,
+        "PE12 was seen high {samples} times in {passes} passes"
+    );
+    let mut lying = [
+        boot_image("interp", true, false, &image, &text, Some(true), |_| {}),
+        boot_image("interp", false, false, &image, &text, Some(true), |_| {}),
+    ];
+    let failed = compare(&mut lying, 150);
+    assert!(
+        failed.is_err(),
+        "a part claiming no other observer, with one, went unnoticed: {failed:?}"
+    );
 }

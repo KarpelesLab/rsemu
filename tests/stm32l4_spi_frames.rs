@@ -472,6 +472,9 @@ struct Outcome {
     skips: u64,
     /// Whether each SPI of the `frames` board delivered frame-level.
     frame_level: Vec<bool>,
+    /// Rounds SPI2's events ended on the `edges` board and on the `frames`
+    /// board.
+    spi2_round_ends: [u64; 2],
     /// Whether each SPI of the `frames` board was seen delivering
     /// frame-level with a frame in flight while a DMA1 channel was enabled —
     /// a round the controller would once have crowded into one event per
@@ -652,8 +655,22 @@ fn agree(case: &str, script: &mut Script, routed: bool) -> Outcome {
             .to_vec(),
         skips: boards[2].cpu.idle_stats().0,
         frame_level: boards[1].spis.iter().map(|s| s.frame_level()).collect(),
+        spi2_round_ends: [
+            ended_by(&boards[0].machine, "spi2"),
+            ended_by(&boards[1].machine, "spi2"),
+        ],
         dma_frame_level,
     }
+}
+
+/// How many rounds the device at `path` ended with an event of its own.
+fn ended_by(m: &Machine, path: &str) -> u64 {
+    let (_, ends) = m.scheduler().round_stats();
+    m.devices()
+        .iter()
+        .find(|d| d.path() == path)
+        .and_then(|d| ends.get(d.lazy()?.index()).copied())
+        .unwrap_or(0)
 }
 
 /// A script with the prologue already in it.
@@ -711,6 +728,53 @@ fn every_mode_and_both_frame_widths_on_the_flash() {
             }
         }
     }
+}
+
+/// A driver programming and erasing the NOR and polling its status in
+/// between, `TXE` and `RXNE` polled for every byte and no interrupt or DMA
+/// enable, is the per-edge machine at every cut (#219) — and SPI2's frame
+/// ends are no scheduler events at all: the flash declares that nothing but
+/// its master sees it (`SpiSlave::seen_only_through_master`), so it takes
+/// each frame at the next poll of `SR` or at `NSS`'s edge, which a write of
+/// `CR1` makes.
+///
+/// W25Q128JV datasheet rev. F §8.2.5 (`06h`), §8.2.4 (`05h`, the status
+/// repeated while CS stays low), §8.2.13 (`02h`), §8.2.15 (`20h`), §8.2.6
+/// (`03h`).
+#[test]
+fn a_polled_program_and_erase_is_the_same_frame_by_frame() {
+    let mut s = script();
+    let (cr1, cr2) = (MSTR | BR4, DS8 | FRXTH | SSOE);
+    let poll = |s: &mut Script| {
+        for _ in 0..3 {
+            flash_command(s, cr1, cr2, &[0x05, 0, 0], false);
+        }
+    };
+    flash_command(&mut s, cr1, cr2, &[0x06], false);
+    flash_command(
+        &mut s,
+        cr1,
+        cr2,
+        &[0x02, 0, 0x20, 0, 0x12, 0x34, 0x56, 0x78],
+        false,
+    );
+    poll(&mut s);
+    flash_command(&mut s, cr1, cr2, &[0x03, 0, 0x20, 0, 0, 0, 0, 0], false);
+    flash_command(&mut s, cr1, cr2, &[0x06], false);
+    flash_command(&mut s, cr1, cr2, &[0x20, 0, 0x20, 0], false);
+    poll(&mut s);
+    flash_command(&mut s, cr1, cr2, &[0x03, 0, 0x20, 0, 0, 0, 0, 0], false);
+    let out = agree("polled program and erase", &mut s, false);
+    assert!(out.frame_level[1], "SPI2 frame-level");
+    let log = &out.log;
+    // Each status poll answers zero twice — not busy, write enable clear —
+    // then the program reads back, and after the erase the page is ones.
+    assert_eq!(&log[log.len() - 4..], &[0xff; 4], "erased");
+    let programmed = log.windows(4).position(|w| w == [0x12, 0x34, 0x56, 0x78]);
+    assert!(programmed.is_some(), "programmed: {log:x?}");
+    let [edges, frames] = out.spi2_round_ends;
+    assert!(edges > 300, "SPI2 ended {edges} rounds edge by edge");
+    assert_eq!(frames, 0, "SPI2 ended rounds frame by frame");
 }
 
 #[test]
