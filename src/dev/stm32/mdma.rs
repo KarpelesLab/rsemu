@@ -484,6 +484,13 @@ impl Shared {
             }
         }
         self.next_event.store(next, Ordering::Relaxed);
+        // A round's close may pass the controller by exactly when it has no
+        // event: every buffer it moves is paid for by credit spent toward
+        // one, so with none — no channel eligible, gated, or with no bus —
+        // nothing of it moves until a register access, a request edge with a
+        // channel waiting on it, a gate edge or a load works its event out
+        // again, each of which comes through here.
+        self.lazy.set_quiet(next == NO_EVENT);
     }
 
     fn advance_to(&self, tick: u64) {
@@ -1227,21 +1234,27 @@ impl Device for Mdma {
         self.shared.lazy.attach(handle);
     }
 
-    /// No, deliberately (#219). Between its events a channel moves buffers from one address to another as the credit
-    /// pays for them, and a core reading that memory does not catch the
-    /// controller up: caught up at every round's close, the core sees the
-    /// work as far as the last close took it; passed by, as far as
-    /// wherever the controller was last reached — another machine.
-    /// `tests/stm32h753_quiet_devices.rs` reads a buffer while it moves,
-    /// and a quiet DMA2D parts from the reference by its first snapshot.
+    /// Yes, while it has no event (#219). Between its events a channel
+    /// moves buffers from one address to another as the credit pays for
+    /// them, and a core reading that memory does not catch the controller
+    /// up: passed by mid-transfer, the core would see the work as far as
+    /// wherever the controller was last reached rather than as far as the
+    /// last close took it. So `Shared::republish` turns the promise off
+    /// (`LazyLink::set_quiet`) whenever an event is pending and back on when
+    /// none is; while off the controller is caught up at every close, as a
+    /// device that never declared.
     ///
-    /// Idle, nothing moves and it would qualify. But the declaration is
-    /// asked once, at registration; quiet while idle and caught up every
-    /// round while busy wants the scheduler to ask again — a `LazyHandle`
-    /// call that turns the slot's quiet off (marking it reached) when work
-    /// starts and back on when it ends — which `core::sched` does not offer.
+    /// With no event, the three promises hold: no channel is eligible, so
+    /// nothing moves, idle ticks are not banked and the IRQ level stands;
+    /// and the event moves only by a register access through the link, a
+    /// request edge a channel waits on or a gate edge (both of which catch
+    /// up through `sync_marked` and call `event_moved`), or a load or
+    /// reset, which the scheduler sees. A request edge no channel waits on
+    /// changes no eligibility. `tests/stm32h753_quiet_devices.rs` reads a
+    /// buffer while it moves and compares every round with a board that
+    /// catches every device up.
     fn quiet_between_events(&self) -> bool {
-        false
+        true
     }
 }
 

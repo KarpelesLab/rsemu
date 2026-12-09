@@ -44,9 +44,9 @@
 //!
 //! A second firmware (`DISPLAY_CODE`) does the same for USART2, which the
 //! host types at between two rounds, and the LTDC scanning out, with DMA2D
-//! and MDMA — which are not quiet — moving memory the core reads as they
-//! go; it is held to the reference after every round, and through the
-//! record/replay seam.
+//! and MDMA — quiet only while idle (`LazyHandle::set_quiet`) — moving
+//! memory the core reads as they go; it is held to the reference after
+//! every round, and through the record/replay seam.
 //!
 //! Register addresses and bits: ST RM0433 Rev 9 §6 (PWR), §8 (RCC), §34
 //! (RNG), §38-§39 (TIM2, TIM3), §45 (IWDG), §47 (I2C), with
@@ -481,6 +481,18 @@ fn display_firmware() -> Vec<u8> {
     image(DISPLAY_CODE, &[(LTDC_VECTOR, LTDC_ISR)], DISPLAY_FAULT)
 }
 
+/// Words of DMA2D's fill (at `0x2401_0000`, 128 x 64 ARGB8888) and of
+/// MDMA's copy of its first 16 KiB (to `0x2402_0000`), at the start, the
+/// middle and the end of each.
+const BLIT_PROBES: [u64; 6] = [
+    0x2401_0000,
+    0x2401_4000,
+    0x2401_7ffc,
+    0x2402_0000,
+    0x2402_2000,
+    0x2402_3ffc,
+];
+
 /// How many scheduler rounds [`serial_and_display_are_devices_caught_up_every_round`]
 /// runs one at a time.
 const QUANTA: u64 = 12_000;
@@ -501,9 +513,11 @@ const QUANTA: u64 = 12_000;
 /// where a round's close would have made it look (the port's arrival
 /// notice, `CharDevice::listen`).
 ///
-/// DMA2D and MDMA are not quiet — they move memory between their events,
-/// and the core reads it here while they do — and are in the firmware so
-/// that the two boards are held to each other with them running too.
+/// DMA2D and MDMA are quiet only while idle: they move memory between their
+/// events, and the core reads it here while they do, so each turns the
+/// promise off while it has work (`LazyHandle::set_quiet`) and is caught up
+/// at every close until the work ends. They are in the firmware so that the
+/// two boards are held to each other through every start and end of it.
 #[test]
 fn serial_and_display_are_devices_caught_up_every_round() {
     let mut boards = [
@@ -518,11 +532,10 @@ fn serial_and_display_are_devices_caught_up_every_round() {
             .find(|d| d.path() == name)
             .is_some_and(|d| d.lazy().is_some() && d.device().quiet_between_events())
     };
-    for device in ["usart1", "usart2", "usart3", "uart4", "lpuart1", "ltdc"] {
+    for device in [
+        "usart1", "usart2", "usart3", "uart4", "lpuart1", "ltdc", "dma2d", "mdma",
+    ] {
         assert!(quiet(device), "{device} is quiet");
-    }
-    for device in ["dma2d", "mdma"] {
-        assert!(!quiet(device), "{device} is caught up every round");
     }
 
     let mut typed = 0u32;
@@ -548,6 +561,16 @@ fn serial_and_display_are_devices_caught_up_every_round() {
             reference.ltdc.frames(),
             "frames after round {q}"
         );
+        // DMA2D's fill and MDMA's copy as they stand between two rounds:
+        // what the core would read at this instant, and what a close that
+        // passed a busy engine by would leave short.
+        for addr in BLIT_PROBES {
+            assert_eq!(
+                peek(&other.machine, addr),
+                peek(&reference.machine, addr),
+                "{addr:#x} after round {q}"
+            );
+        }
         if q % 211 == 37 {
             // A burst the receiver takes a frame at a time, longer than its
             // one-byte `RDR` — so some land while the core is busy elsewhere

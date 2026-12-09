@@ -1123,10 +1123,18 @@ impl Shared {
 
     /// Republish the tick and the next event: the tick the current piece of
     /// work — a CLUT load, the transfer, or its watermarked line — ends on.
+    ///
+    /// Also tells the scheduler whether a round's close may pass the
+    /// accelerator by (`quiet_between_events`): exactly when it has no event.
+    /// Every way it moves memory spends credit toward one, so with none —
+    /// idle, suspended, gated or with no bus — nothing of it moves until an
+    /// access, a gate edge or a load works its event out again, and each of
+    /// those comes through here.
     fn republish(&self, st: &State) {
         self.tick.store(st.tick, Ordering::Relaxed);
         let next = self.next_event_of(st).unwrap_or(NO_EVENT);
         self.next_event.store(next, Ordering::Relaxed);
+        self.lazy.set_quiet(next == NO_EVENT);
     }
 
     fn next_event_of(&self, st: &State) -> Option<u64> {
@@ -1779,21 +1787,26 @@ impl Device for Dma2d {
         self.shared.lazy.attach(handle);
     }
 
-    /// No, deliberately (#219). Between its events a transfer or a CLUT load moves pixels and CLUT entries into memory and reads its layers as the credit
-    /// pays for them, and a core reading that memory does not catch the
-    /// accelerator up: caught up at every round's close, the core sees the
-    /// work as far as the last close took it; passed by, as far as
-    /// wherever the accelerator was last reached — another machine.
-    /// `tests/stm32h753_quiet_devices.rs` reads a buffer while it moves,
-    /// and a quiet DMA2D parts from the reference by its first snapshot.
+    /// Yes, while it has no event (#219). Between its events a transfer or
+    /// a CLUT load moves pixels and CLUT entries into memory and reads its
+    /// layers as the credit pays for them, and a core reading that memory
+    /// does not catch the accelerator up: passed by mid-transfer, the core
+    /// would see the work as far as wherever the accelerator was last
+    /// reached rather than as far as the last close took it. So
+    /// `Shared::republish` turns the promise off (`LazyLink::set_quiet`)
+    /// whenever an event is pending and back on when none is; while off the
+    /// accelerator is caught up at every close, as a device that never
+    /// declared.
     ///
-    /// Idle, nothing moves and it would qualify. But the declaration is
-    /// asked once, at registration; quiet while idle and caught up every
-    /// round while busy wants the scheduler to ask again — a `LazyHandle`
-    /// call that turns the slot's quiet off (marking it reached) when work
-    /// starts and back on when it ends — which `core::sched` does not offer.
+    /// With no event, the three promises hold: nothing moves and nothing
+    /// is driven (no credit is spent, the IRQ level stands); credit accrues
+    /// by addition, which composes; and the event moves only by a register
+    /// access through the link, a gate edge (`gate_enable`, which calls
+    /// `event_moved`) or a load or reset, which the scheduler sees.
+    /// `tests/stm32h753_quiet_devices.rs` reads a buffer while it moves
+    /// and compares every round with a board that catches every device up.
     fn quiet_between_events(&self) -> bool {
-        false
+        true
     }
 }
 
