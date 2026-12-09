@@ -351,6 +351,7 @@ pub(crate) fn register(c: &mut Catalog) -> crate::core::Result<()> {
     }
     #[cfg(feature = "machine-stm32c011")]
     {
+        crate::bus::family::register(c)?;
         crate::cpu::arm::register(c)?;
         c.add_machine(&STM32C011)?;
         c.add_template("stm32c011-chip", STM32C011_CHIP)?;
