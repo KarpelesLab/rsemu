@@ -291,15 +291,22 @@
 //! master's register reads catch it up to the reader before they answer. So
 //! the end needs the scheduler to stop there only if something else sees it
 //! at its instant: the interrupt line (`TXEIE`, `RXNEIE`, `ERRIE`), a DMA
-//! request (`TXDMAEN`, `RXDMAEN`), or a part on the link that takes the word.
-//! With none of those — a wired master with nothing on its nets, frames
-//! delivered whole, no other runnable on the crystal, every interrupt and
-//! DMA enable clear — a frame's end is only where a read of the block next
+//! request (`TXDMAEN`, `RXDMAEN`), or a part on the link that something
+//! other than this block can look at — a panel the host draws, a part with a
+//! timer of its own (`SpiSlave::seen_only_through_master`, and
+//! [`crate::bus::spi`], *Frame-level delivery*). With none of those — a
+//! wired master whose nets carry nothing or only parts that say nobody else
+//! sees them, frames delivered whole, no other runnable on the crystal,
+//! every interrupt and DMA enable clear — a frame's end is only where a read
+//! of the block next
 //! answers differently (`Device::next_read_change_tick`), the `st.rng`
 //! shape: a skip of a loop polling `TXE` or `BSY` stops short of it, and a
 //! round does not end at every byte. A driver that sends to an unconnected
 //! port, or a board that leaves the panel out, polls through a frame of
-//! bytes within one round instead of one round each (#87). Turning an
+//! bytes within one round instead of one round each (#87), and a driver
+//! polling a serial NOR's status register on a wired link does the same
+//! (#219): the flash takes each frame at the next access that catches this
+//! block up, which is the next poll, or at its chip select's edge. Turning an
 //! enable on is a register write, which the scheduler asks about at once
 //! (`LazyHandle::sync`), so the next frame's end is an event again from the
 //! instruction that made it one.
@@ -354,7 +361,7 @@ use core::fmt;
 
 use crate::bus::spi::{
     BitOrder, ChipSelect, Format, Link, MAX_CHIP_SELECTS, MasterNets, Mode, SlavePins, SpiBus,
-    SpiSlave, SpiUpstream, buses, frame_peers, pin as slave_pin,
+    SpiSlave, SpiUpstream, buses, frame_end_heard, frame_peers, pin as slave_pin,
 };
 use crate::core::device::{Device, DeviceClass, PropertySpec, RealizeCtx, ResetKind, SinkPin};
 use crate::core::error::{BusError, Error, Result};
@@ -1192,10 +1199,11 @@ struct Shared {
     /// clear and frames delivered whole on an uncrowded round, the end is
     /// no event (module docs, *A frame nobody hears is no event*).
     quiet: AtomicBool,
-    /// Whether anything on the link takes the words: a part a wired frame
-    /// reaches ([`Shared::decide`]'s peers), any transactional link, or a
-    /// wired one whose edges are delivered one by one. Derived, decided with
-    /// `delivery`.
+    /// Whether anything on the link hears a frame's end: a part a wired
+    /// frame reaches that something besides this block can look at
+    /// ([`Shared::decide`]'s peers, `bus::spi::frame_end_heard`), any
+    /// transactional link, or a wired one whose edges are delivered one by
+    /// one. Derived, decided with `delivery`.
     listened: AtomicBool,
     /// Whether this round's turn-taking makes every instant behaviour
     /// ([`LazyHandle::crowded`]), kept by the scheduler
@@ -1521,7 +1529,8 @@ impl Shared {
     /// stay events.
     ///
     /// And no event at all where nothing hears the frame end — no part on
-    /// the link, no interrupt or DMA enable — on such a round: a register
+    /// the link that anything but this block can look at, no interrupt or
+    /// DMA enable — on such a round: a register
     /// read is the only thing that sees it, and it catches up by itself
     /// (module docs, *A frame nobody hears is no event*).
     fn scheduled_event(&self) -> u64 {
@@ -1656,7 +1665,7 @@ impl Shared {
         // Before the delivery, which is what the lock-free question reads
         // first.
         self.listened.store(
-            self.link != Link::Wired || peers.as_ref().is_none_or(|p| !p.is_empty()),
+            self.link != Link::Wired || peers.as_deref().is_none_or(frame_end_heard),
             Ordering::Relaxed,
         );
         self.delivery.store(delivery, Ordering::Relaxed);
@@ -3366,7 +3375,10 @@ impl Device for Stm32Spi {
     /// next event a catch-up moves only the peripheral's own tick — but for
     /// a frame's edges on a link delivering frames whole, which may fall
     /// due unwatched by definition (module docs, *Frame-level delivery*)
-    /// and which every part's own pins catch up before they act. An edge or
+    /// and which every part's own pins catch up before they act — and, where
+    /// every part says nothing but this block sees it, the frame's end and
+    /// what it does to the part, which only a catch-up can show
+    /// (`SpiSlave::seen_only_through_master`). An edge or
     /// a frame end lands on its own tick however the walk is cut. The event
     /// moves only through a register access or `nss-in` (both caught up
     /// through the handle first), a gate edge (likewise), a crowded round

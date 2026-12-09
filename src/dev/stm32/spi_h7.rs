@@ -189,9 +189,13 @@
 //!
 //! A frame's end moves the FIFOs, the packet flags and `CTSIZE`, and a
 //! register read catches the block up to its reader first. So with frames
-//! delivered whole, nothing on the link, every `IER` enable and both DMA
-//! enables clear, the end is only where a read next answers differently
-//! (`Device::next_read_change_tick`), again as `stm32.spi` has it.
+//! delivered whole, nothing on the link that anything but this block can
+//! look at (`SpiSlave::seen_only_through_master`), every `IER` enable and
+//! both DMA enables clear, the end is only where a read next answers
+//! differently (`Device::next_read_change_tick`), again as `stm32.spi` has
+//! it. A driver polling a NOR's status register with its chip select on a
+//! GPIO (#219) is that case: the flash takes each frame at the next poll,
+//! or at the select's edge, and a round no longer ends at every frame.
 //!
 //! # The clock gate
 //!
@@ -223,7 +227,7 @@ use core::fmt;
 
 use crate::bus::spi::{
     BitOrder, ChipSelect, Format, Link, MAX_CHIP_SELECTS, MasterNets, Mode, SpiBus, SpiUpstream,
-    buses, frame_peers,
+    buses, frame_end_heard, frame_peers,
 };
 use crate::core::device::{Device, DeviceClass, PropertySpec, RealizeCtx, ResetKind, SinkPin};
 use crate::core::error::{BusError, Error, Result};
@@ -817,9 +821,10 @@ struct Shared {
     /// no `IER` enable and neither DMA enable, as the last publish found
     /// them (module docs, *A frame nobody hears is no event*).
     quiet: AtomicBool,
-    /// Whether anything on the link takes the frames: any transactional
+    /// Whether anything on the link hears a frame's end: any transactional
     /// link, a wired one delivered edge by edge, or a part a frame-level
-    /// wired one reaches. Derived, decided with `delivery`.
+    /// wired one reaches that something besides this block can look at
+    /// (`bus::spi::frame_end_heard`). Derived, decided with `delivery`.
     listened: AtomicBool,
     /// Whether this round's turn-taking makes every instant behaviour
     /// ([`LazyHandle::crowded`]), kept by the scheduler
@@ -1227,7 +1232,7 @@ impl Shared {
         // Before the delivery, which is what the lock-free question reads
         // first.
         self.listened.store(
-            self.link != Link::Wired || peers.as_ref().is_none_or(|p| !p.is_empty()),
+            self.link != Link::Wired || peers.as_deref().is_none_or(frame_end_heard),
             Ordering::Relaxed,
         );
         self.delivery.store(delivery, Ordering::Relaxed);
@@ -2317,7 +2322,10 @@ impl Device for Stm32SpiH7 {
     /// moves only the block's own tick — but for a frame's edges on a link
     /// delivering frames whole, which may fall due unwatched by definition
     /// (module docs, *Frame-level delivery on a wired link*) and which every
-    /// part's own pins catch up before they act. Catch-ups compose: an edge
+    /// part's own pins catch up before they act — and, where every part says
+    /// nothing but this block sees it, the frame's end and what it does to
+    /// the part, which only a catch-up can show
+    /// (`SpiSlave::seen_only_through_master`). Catch-ups compose: an edge
     /// or a frame end lands on its tick however the walk is cut. And the
     /// event moves only through a register access or an input pin, both of
     /// which catch the block up through its handle first, a crowded round
