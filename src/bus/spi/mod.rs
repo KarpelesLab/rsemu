@@ -629,8 +629,8 @@ pub trait SpiSlave: Send + Sync + fmt::Debug {
     ///   [`Device::flush`](crate::core::device::Device::flush) that writes
     ///   the part back calls [`SlavePins::catch_up`] before it reads.
     ///
-    /// A machine snapshot and a machine reset catch every lazily advanced
-    /// device up already, and a register read catches the master up before
+    /// A machine snapshot, a machine reset and a machine flush catch every
+    /// lazily advanced device up already, and a register read catches the master up before
     /// it answers, so those need nothing from the part. The module docs'
     /// *Frame-level delivery* says what a master does with the answer.
     ///
