@@ -72,13 +72,23 @@ Roadmap §1 has the long form. When in doubt, ask **before** reading.
   reach the permitted crates below; an embedder turns the defaults off and
   names what it wants.
 - Permitted dependencies are feature-gated only: the first-party `pktkit`,
-  `compcol`, `purecrypto`, `fstool`, `puremp`, `noroi`, **`oxideav-png`**
-  (`default-features = false`, which drops `oxideav-core` and leaves only
-  `compcol`), and **`minifb`** for the `window` feature (see below). Nothing
-  else — no `serde`, no `libc`, no async runtime, no other GUI toolkit.
+  `compcol`, `purecrypto`, `fstool`, `puremp`, `noroi`, **`oscall`**,
+  **`oxideav-png`** (`default-features = false`, which drops `oxideav-core` and
+  leaves only `compcol`), and **`minifb`** for the `window` feature (see
+  below). Nothing else — no `serde`, no `libc`, no async runtime, no other GUI
+  toolkit.
+- **`oscall`** is how the accel backends reach the OS: opening `/dev/kvm`, the
+  `ioctl`s, `mmap`, and raw syscalls through its `raw::linux` layer for what it
+  has no wrapper for. First-party, MIT, zero dependencies, `no_std` with
+  `default-features = false`; on Linux it *is* raw syscalls, so using it is the
+  rule below kept in one crate rather than hand-rolled per subsystem. Enabled
+  only by `accel-kvm`, and only on the Linux x86-64 target `accel/` compiles
+  on. Its MSRV is above ours, so the MSRV CI job builds every feature but
+  `accel-kvm`.
 - Several siblings pull external crates under optional features, so CI checks
   the feature-enabled tree's direct dependencies against this list too.
-- OS interaction is by raw syscall (the `purestd` pattern), not via `libc`.
+- OS interaction is by raw syscall (the `purestd` pattern), not via `libc` —
+  directly, or through `oscall`, which is that pattern packaged.
 - The exceptions that break purity are labelled features, never silent:
   macOS Hypervisor.framework and Windows WHPX are opt-in; the `window`
   feature's `minifb` (the one GUI crate, allowed by the owner for a native
@@ -105,7 +115,11 @@ Roadmap §1 has the long form. When in doubt, ask **before** reading.
 
 - Crate-wide `unsafe_code = "deny"` (not `forbid`), so **seven** subsystems can
   opt back in with a scoped `#[allow(unsafe_code)]`: the RAM host-pointer fast
-  path, the JIT code buffer, the raw-syscall accel backends, `ffi`, the
+  path, the JIT code buffer, the raw-syscall accel backends (the syscall
+  instruction itself is now `oscall`'s; what stays is `ioctl` argument
+  pointers, adopting the descriptors KVM returns, the `timer_*` syscalls
+  `oscall` does not wrap, and the atomic view of the shared `kvm_run` page),
+  `ffi`, the
   `core::sync` `single` backend (`RefCell` is not `Sync`), per-CPU execution
   state (a lock per instruction cannot hit the throughput gate), and the **host
   signal disposition** (`sigaction`; x86-64 Linux only, every other target gets

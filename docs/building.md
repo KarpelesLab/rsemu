@@ -60,18 +60,20 @@ stays a checked claim.
 ## Built on
 
 The default `cargo tree` is exactly `rsemu`. An **`--all-features` build carries
-eleven crates besides it, and seven of those are Karpelès Lab and MIT**:
+twelve crates besides it, and eight of those are Karpelès Lab and MIT**:
 [`pktkit`](https://github.com/KarpelesLab/pktkit-rs) (all networking),
 [`fstool`](https://github.com/KarpelesLab/fstool) (block devices, qcow2,
 partition tables, and read-write ext/FAT/exFAT/NTFS/XFS/HFS+),
 [`compcol`](https://github.com/KarpelesLab/compcol) (image + snapshot
 compression), [`purecrypto`](https://github.com/KarpelesLab/purecrypto),
-`oxideav-png` (`--screenshot`), and `intl` and `charcode`, which
+`oxideav-png` (`--screenshot`), [`oscall`](https://github.com/KarpelesLab/oscall)
+(the raw syscalls under `accel-kvm`), and `intl` and `charcode`, which
 `fstool` reaches for. The other four are one chain — `fstool → uuid (v4) →
 getrandom → libc, cfg-if` — so `libc` arrives through *randomness* rather than
 through an `ioctl`, and making `uuid`'s `v4` optional upstream would take all
 four out at once. That list was **33 crates two releases of `fstool` ago, then
-23, and is now 11**; `Cargo.toml` records what each step dropped.
+23, then 11**, and `oscall` is the twelfth; `Cargo.toml` records what each step
+dropped.
 
 `purecrypto` is the newest of them, and it arrived for a reason the dependency
 policy did not predict. It is named there for **disk and snapshot encryption**,
