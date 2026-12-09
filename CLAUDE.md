@@ -83,8 +83,7 @@ Roadmap §1 has the long form. When in doubt, ask **before** reading.
   `default-features = false`; on Linux it *is* raw syscalls, so using it is the
   rule below kept in one crate rather than hand-rolled per subsystem. Enabled
   only by `accel-kvm`, and only on the Linux x86-64 target `accel/` compiles
-  on. Its MSRV is above ours, so the MSRV CI job builds every feature but
-  `accel-kvm`.
+  on. Its MSRV (1.95) is ours too.
 - Several siblings pull external crates under optional features, so CI checks
   the feature-enabled tree's direct dependencies against this list too.
 - OS interaction is by raw syscall (the `purestd` pattern), not via `libc` —

@@ -2,11 +2,11 @@
 name          = "rsemu"
 version       = "0.0.29"
 edition       = "2024"
-# Edition 2024 stabilised in 1.85; 1.91 is the floor we hold to. The project is
+# Edition 2024 stabilised in 1.85; 1.95 is the floor we hold to. The project is
 # stable-only (ROADMAP.md §0) — the sole nightly is one CI job for threaded
-# wasm32-unknown-unknown, impossible on stable (§11.1). CI pins a 1.91 job so
+# wasm32-unknown-unknown, impossible on stable (§11.1). CI pins a 1.95 job so
 # the MSRV is a checked claim, not a comment.
-rust-version  = "1.91"
+rust-version  = "1.95"
 authors       = ["Karpeles Lab Inc."]
 license       = "MIT"
 description   = "A multiplatform emulator in pure Rust, built bottom-up on a generic framework."
@@ -173,9 +173,8 @@ purecrypto = { version = "0.10", default-features = false, features = [
 # Linux x86-64 only, the one target `src/accel` compiles on (lib.rs), so a
 # macOS, Windows or wasm build with the feature on fetches nothing.
 #
-# **Its MSRV is 1.95, above this crate's 1.91.** Only `accel-kvm` reaches it,
-# which is why the `msrv` CI job builds every feature but that one; a 1.91
-# toolchain that turns it on gets cargo's own rust-version error.
+# Its MSRV is 1.95, which is this crate's too: the floor was raised to match so
+# the `msrv` CI job can build `--all-features` again.
 [target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
 oscall = { version = "0.1", default-features = false, optional = true }
 

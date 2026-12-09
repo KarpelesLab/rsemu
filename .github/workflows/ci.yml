@@ -100,25 +100,15 @@ jobs:
         run: cargo bench --all-features --bench frame_time -- --smoke
 
   msrv:
-    name: MSRV (1.91)
+    name: MSRV (1.95)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
       # Pinned so the rust-version in Cargo.toml is a checked claim rather than
       # a comment that drifts.
-      - uses: dtolnay/rust-toolchain@1.91.0
+      - uses: dtolnay/rust-toolchain@1.95.0
       - uses: Swatinem/rust-cache@v2
-      # Every feature but `accel-kvm`: it is the one that reaches `oscall`,
-      # whose own rust-version is 1.95, and cargo refuses to build a package
-      # whose MSRV is above the toolchain's. Everything an embedder can turn on
-      # without it is still held to 1.91 (Cargo.toml, the `oscall` entry).
-      - run: |
-          features=$(cargo metadata --no-deps --format-version 1 | python3 -c '
-          import json, sys
-          pkg = json.load(sys.stdin)["packages"][0]
-          print(",".join(f for f in sorted(pkg["features"]) if f not in ("default", "accel-kvm")))
-          ')
-          cargo build --features "$features"
+      - run: cargo build --all-features
 
   no_std:
     name: no_std core

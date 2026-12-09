@@ -93,7 +93,7 @@ cargo build --no-default-features   # no_std core, as CI checks it
 scripts/check.sh         # everything CI gates on, per commit
 ```
 
-MSRV is 1.91. WebAssembly, the C ABI, fuzzing and the dependency list are in
+MSRV is 1.95. WebAssembly, the C ABI, fuzzing and the dependency list are in
 [`docs/building.md`](docs/building.md); the browser demo is in
 [`web/README.md`](web/README.md).
 
