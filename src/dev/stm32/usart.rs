@@ -1193,6 +1193,47 @@ impl Registers {
         (heard.data as u8, err)
     }
 
+    /// Hand the part the tokens of `frame`, which ended on tick `end`, each
+    /// with the instant it began on the line.
+    ///
+    /// This runs from this device's catch-up, which reaches the part
+    /// wherever the scheduler last left it: a round from the frame, maybe,
+    /// and in the same place for every frame one catch-up delivers. Stamped
+    /// there, the tokens of one flag reached the part zero or two frames
+    /// apart, and its rule for finding a flag's first token after a busy
+    /// spell — two frames of idle line — fired inside a flag (rsemu #225).
+    /// So each token carries its own instant, measured from where the
+    /// scheduler last published every lazily-advanced device
+    /// ([`SwiLink::deliver_at`]), which is one instant for both ends. Not
+    /// a [`LazyHandle::sync`] of the part from in here: that would carry it
+    /// to the executing runnable's position, which is no nearer the frame,
+    /// and from inside a catch-up.
+    ///
+    /// The frame's end is this device's own tick; its start is a frame
+    /// before, at the bit time the guest programmed, and each token's
+    /// falling edge sits where [`UartFrame::token_edges`] finds it. With no
+    /// scheduler — a device a test drives by hand — there is no published
+    /// position to measure from, and the part stamps the token itself.
+    fn swi_deliver(&self, link: &SwiLink, frame: &UartFrame, end: u64) {
+        let present = self.lazy.lock().as_ref().map(LazyHandle::present_tick);
+        let Some(present) = present else {
+            for (token, low_ns) in frame.tokens() {
+                link.deliver(token, low_ns);
+            }
+            return;
+        };
+        // Picoseconds from the published position to the frame's end, in
+        // `i128` so neither a long run nor a tick behind it can overflow.
+        let ticks = i128::from(end) - i128::from(present);
+        let end_ps = ticks * i128::from(PS_PER_SECOND) / i128::from(self.kernel_hz.max(1));
+        let start_ps = end_ps - i128::from(frame.duration_ps());
+        for (token, low_ns, edge_ps) in frame.token_edges() {
+            let at = start_ps + i128::from(edge_ps);
+            let at = i64::try_from(at).unwrap_or(if at < 0 { i64::MIN } else { i64::MAX });
+            link.deliver_at(token, low_ns, at);
+        }
+    }
+
     /// The part's token starting at `at` is on the line: the receiver takes
     /// it if it is listening, and the next one is due a token frame later.
     ///
@@ -1394,7 +1435,9 @@ impl Registers {
                     (landed, false, None, None)
                 } else {
                     state.line.ticks = next;
-                    let sent = self.complete_due(&mut state, next);
+                    let sent = self
+                        .complete_due(&mut state, next)
+                        .map(|frame| (frame, next));
                     let due = (state.line.swi_at <= next).then_some(state.line.swi_at);
                     self.publish(&state);
                     (landed, true, sent, due)
@@ -1403,13 +1446,11 @@ impl Registers {
             // The single wire's two outward calls, with no lock held: the
             // link reaches the part, and the part its own clock domain.
             if let Some(link) = &self.swi {
-                if let Some(frame) = sent {
+                if let Some((frame, end)) = sent {
                     // What the part samples out of the frame the guest's
                     // format put on the line, and the low time it measured:
                     // the part, not this end, decides what is a wake.
-                    for (token, low_ns) in frame.tokens() {
-                        link.deliver(token, low_ns);
-                    }
+                    self.swi_deliver(link, &frame, end);
                 }
                 if let Some(at) = due {
                     let token = link.recv();

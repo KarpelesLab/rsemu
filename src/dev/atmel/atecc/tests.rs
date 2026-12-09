@@ -4392,6 +4392,82 @@ fn an_i2c_parts_sda_is_not_a_single_wire() {
     assert!(b.listen(32 * 39 + 200).is_empty(), "no single wire here");
 }
 
+#[test]
+fn a_bit_banging_host_polling_through_a_command_is_answered() {
+    // rsemu #214 on the pin rather than the link: a host polling with the
+    // transmit flag every 0.42 ms while `Nonce` executes, the command ending
+    // part way through a flag. The pin engine stamps each token on its own
+    // falling edge, so the tokens of one flag are one frame apart and the
+    // part finds the next whole flag after the busy spell (rsemu #225 is
+    // the same for the UART link).
+    let mut b = PinBench::new();
+    b.wake(100);
+    b.byte(Flag::COMMAND.0);
+    for byte in command(OP_NONCE, 0x00, 0x0000, &[0x5a; 20]) {
+        b.byte(byte);
+    }
+    assert!(b.dev.busy(), "§9.4: Nonce takes time");
+    let done = b.dev.shared.state.lock().busy_until;
+    let (first, period) = (b.now + 200, 420);
+    let into = (done - first) % period;
+    assert!(
+        into > 0 && into < 7 * 39,
+        "the command must end part way through a flag, not {into} µs into a period"
+    );
+
+    let last_tok = |b: &PinBench| b.dev.shared.state.lock().swi_last_tok;
+    let mut answer = Vec::new();
+    for poll in 0..101 {
+        b.at(first + poll * period);
+        let mut stamps = Vec::new();
+        for i in 0..8 {
+            b.token((Flag::TRANSMIT.0 >> i) & 1 != 0);
+            stamps.push(last_tok(&b));
+        }
+        for pair in stamps.windows(2) {
+            assert_eq!(pair[1] - pair[0], 39, "flag {poll} stamped {stamps:?}");
+        }
+        // The answer begins a turnaround after the flag (§8.2).
+        let mut edges = b.listen(100);
+        if !edges.is_empty() {
+            edges.extend(b.listen(35 * 8 * 39));
+            answer = decode_pin(&edges);
+            break;
+        }
+    }
+    assert_eq!(answer.len(), 35, "RandOut, framed: {answer:02x?}");
+    assert_eq!(crc16(&answer[..33]), [answer[33], answer[34]]);
+}
+
+#[test]
+fn a_link_token_is_stamped_with_the_instant_the_host_says_it_began() {
+    // rsemu #225: a token the UART link delivers carries when it began, in
+    // picoseconds from the scheduler's published position, and the part
+    // takes that instant in its own ticks — not where it stands. With no
+    // scheduler the part's own tick is the position measured from.
+    let dev = swi_part();
+    let link = wire(&dev);
+    swi_wake(&link);
+    swi_wake_token(&link);
+    dev.advance_to(dev.ticks() + 10_000);
+    let base = dev.ticks();
+    let last_tok = || dev.shared.state.lock().swi_last_tok;
+    // Three tokens one 230.4 kBaud frame apart, the first a frame and a
+    // half before the part's position and the last after it.
+    let frame = TOKEN_FRAME_PS as i64;
+    let mut stamps = Vec::new();
+    for k in 0..3i64 {
+        link.deliver_at(Token::ZERO, 4_340, (2 * k - 3) * frame / 2);
+        stamps.push(last_tok());
+    }
+    assert_eq!(dev.ticks(), base, "an instant is never advanced to");
+    // -1.5, -0.5 and +0.5 frames: 39.06 µs each, to the nearest tick.
+    assert_eq!(stamps, [base - 59, base - 20, base + 20]);
+    // And the rule reads those gaps, not the part's own: a byte can begin
+    // only after two frames of idle line.
+    assert!(!dev.shared.swi_resync(stamps[0], stamps[1]));
+}
+
 // ---------------------------------------------------------------------------
 // KDF and the I/O protection key (DS40002138A §5.3.4)
 // ---------------------------------------------------------------------------

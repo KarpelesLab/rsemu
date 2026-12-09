@@ -90,6 +90,20 @@
 //!   line: [`TURNAROUND_NS`] after its last frame, then one
 //!   [`TOKEN_FRAME_PS`] apart.
 //!
+//!   What the fabric does carry, when the host end can say, is **when** each
+//!   token began on the line ([`SwiLink::deliver_at`]). A UART model hands
+//!   the link its frames from inside its own catch-up, which reaches the
+//!   part wherever the scheduler last left it — up to a round from the
+//!   instant the frame was on the wire, and the same place for every frame
+//!   one catch-up delivers. A part that stamps a token with its own position
+//!   then sees the tokens of one flag zero or two frames apart, and a rule
+//!   that tells the gap between two flags from the gap inside one by that
+//!   distance misframes (rsemu #225). So the instant travels with the token,
+//!   measured from the one point both ends' clocks agree on without a lock:
+//!   the position the scheduler last published for every lazily-advanced
+//!   device at once ([`crate::core::sched::LazyHandle::present_tick`]), in
+//!   picoseconds, which each end converts with its own rate.
+//!
 //! # A real UART on the line
 //!
 //! [`SwiLink::send`] assumes the host sends each token as a 7N1 frame of its
@@ -439,6 +453,27 @@ impl UartFrame {
     /// a frame much slower than the token rate can carry more than one.
     #[must_use]
     pub fn tokens(&self) -> Vec<(Token, u64)> {
+        self.token_edges()
+            .into_iter()
+            .map(|(token, low_ns, _)| (token, low_ns))
+            .collect()
+    }
+
+    /// How long the frame holds the line, start bit to the end of its stop
+    /// bits, in picoseconds.
+    #[must_use]
+    pub fn duration_ps(&self) -> u64 {
+        self.waveform().iter().map(|(_, ps)| *ps).sum()
+    }
+
+    /// [`UartFrame::tokens`], each with where its falling edge lies: how many
+    /// picoseconds after the frame's own start bit began.
+    ///
+    /// What a host end needs to tell the part *when* each token began
+    /// ([`SwiLink::deliver_at`]): the first token begins with the frame, and
+    /// a slow frame's later ones on their own falling edges.
+    #[must_use]
+    pub fn token_edges(&self) -> Vec<(Token, u64, u64)> {
         let wave = self.waveform();
         // The start of each run, and its level.
         let mut runs: Vec<(u64, u64, bool)> = Vec::with_capacity(wave.len());
@@ -480,7 +515,7 @@ impl UartFrame {
             } else {
                 Token::MALFORMED
             };
-            out.push((token, low_ps / 1_000));
+            out.push((token, low_ps / 1_000, edge));
             // Ready for the next start once the stop bit has been sampled.
             ready = edge + (FRAME_BITS - 1) * part_bit + part_bit / 2;
         }
@@ -573,6 +608,24 @@ pub trait SwiSlave: Send + Sync + fmt::Debug {
     /// thing distinguishing a wake from a data token (DS40002249B §8.1). The
     /// device compares it against its own tWLO; the wire does not know one.
     fn token(&self, token: Token, low_ns: u64);
+
+    /// A frame arrived from the host, which says when it began on the line.
+    ///
+    /// `from_present_ps` is the token's falling edge in picoseconds after
+    /// the position the scheduler last published for every lazily-advanced
+    /// device ([`crate::core::sched::LazyHandle::present_tick`]) — negative
+    /// for a token that began before it, which is the usual case: a host
+    /// end delivers its frames from its own catch-up, after they ended. Both
+    /// ends' published positions are the same instant, so the device takes
+    /// its own and adds this at its own rate; where its own position is is
+    /// beside the point (module docs, *Time*).
+    ///
+    /// The default forgets the instant, which is what a part that does not
+    /// time its input wants.
+    fn token_at(&self, token: Token, low_ns: u64, from_present_ps: i64) {
+        let _ = from_present_ps;
+        self.token(token, low_ns);
+    }
 
     /// The next frame the device drives back, if it is transmitting.
     ///
@@ -747,6 +800,25 @@ impl SwiLink {
         };
         if let Some(slave) = slave {
             slave.token(token, low_ns);
+        }
+    }
+
+    /// [`deliver`](SwiLink::deliver) from a host end that knows when the
+    /// token began on the line: `from_present_ps` picoseconds after the
+    /// position the scheduler last published ([`SwiSlave::token_at`]).
+    ///
+    /// The one a UART model inside a scheduled machine uses. Its frames
+    /// reach the part from its catch-up, which is not when they were on the
+    /// wire; stamped where the part stands instead, the tokens of one flag
+    /// came out zero or two frames apart (rsemu #225).
+    pub fn deliver_at(&self, token: Token, low_ns: u64, from_present_ps: i64) {
+        let slave = {
+            let mut inner = self.inner.lock();
+            inner.sent = inner.sent.saturating_add(1);
+            inner.slave.clone()
+        };
+        if let Some(slave) = slave {
+            slave.token_at(token, low_ns, from_present_ps);
         }
     }
 

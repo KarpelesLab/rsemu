@@ -361,7 +361,11 @@
 //! keeps sending flags through the execution time may still be part way
 //! through one when the command ends, so after a busy spell the part starts
 //! its next byte only on a token that follows an idle line
-//! (`Shared::swi_resync`, rsemu #214).
+//! (`Shared::swi_resync`, rsemu #214). That rule measures the gap between two
+//! tokens, so each token is stamped with when it was on the wire: the pin
+//! engine with where its edge's writer stood, and the UART link with the
+//! instant the host end says its frame began ([`SwiSlave::token_at`],
+//! rsemu #225) — never where the part happened to be caught up to.
 //!
 //! The wake pulse is the one piece of timing that does *not* belong to the
 //! scheduler, because it is not a duration this device waits out: it is the
@@ -4893,11 +4897,21 @@ impl Shared {
     }
 }
 
-impl SwiSlave for Shared {
-    fn token(&self, token: Token, low_ns: u64) {
+impl Shared {
+    /// A token from the UART link, which began on tick `start` — or, with
+    /// `None`, wherever the part stands.
+    fn link_token(&self, token: Token, low_ns: u64, start: Option<u64>) {
         let mut state = self.state.lock();
-        let now = self.now(&state);
-        self.swi_token(&mut state, token, low_ns, now, now);
+        let (start, now) = match start {
+            // Decided at the instant it was on the wire, unless the part has
+            // already been run past it; never advanced to.
+            Some(start) => (start, start.max(state.ticks)),
+            None => {
+                let now = self.now(&state);
+                (now, now)
+            }
+        };
+        self.swi_token(&mut state, token, low_ns, start, now);
         // The UART link turns the wire round by being asked for tokens, not
         // by a schedule, so the pin engine's cue is not this front end's.
         state.swi_turned = false;
@@ -4906,6 +4920,43 @@ impl SwiSlave for Shared {
         // A wake brings the pin up, and a group that completed has run its
         // command; either may have moved it.
         self.refresh_gpio();
+    }
+
+    /// The tick a token `from_present_ps` picoseconds after the scheduler's
+    /// published position began on: that position in this domain, plus the
+    /// distance at this domain's rate, to the nearest tick. With no
+    /// scheduler — a part a test advances by hand — its own tick is all the
+    /// present there is.
+    fn link_tick(&self, from_present_ps: i64) -> u64 {
+        let handle = self.lazy.lock().clone();
+        let present = match handle {
+            Some(handle) => handle.present_tick(),
+            None => self.ticks.load(Ordering::Relaxed),
+        };
+        let ticks = self.pin_ticks_exact(from_present_ps.unsigned_abs());
+        if from_present_ps < 0 {
+            present.saturating_sub(ticks)
+        } else {
+            present.saturating_add(ticks)
+        }
+    }
+}
+
+impl SwiSlave for Shared {
+    fn token(&self, token: Token, low_ns: u64) {
+        self.link_token(token, low_ns, None);
+    }
+
+    /// rsemu #225: a UART host's frames reach the part from the host's
+    /// catch-up, which is not when they were on the wire, and stamped where
+    /// the part stood the tokens of one flag landed zero or two frames apart
+    /// — so [`Shared::swi_resync`] took the inside of a flag for the idle
+    /// line between two. The host says when each began; the part takes that
+    /// instant in its own ticks, from the position the scheduler published
+    /// for both ([`SwiLink::deliver_at`]).
+    fn token_at(&self, token: Token, low_ns: u64, from_present_ps: i64) {
+        let start = self.link_tick(from_present_ps);
+        self.link_token(token, low_ns, Some(start));
     }
 
     fn next_token(&self) -> Option<Token> {
@@ -4974,6 +5025,14 @@ impl Shared {
     /// ticks — so it is the conversion for the wire's timings too.
     fn pin_ticks(&self, ps: u64) -> u64 {
         (ps.saturating_mul(self.exec_scale).saturating_add(500_000) / 1_000_000).max(1)
+    }
+
+    /// `ps` picoseconds in ticks of this device's domain, to the nearest —
+    /// zero included, since this is a distance between two instants and not
+    /// a pulse ([`Shared::pin_ticks`]).
+    fn pin_ticks_exact(&self, ps: u64) -> u64 {
+        let ticks = (u128::from(ps) * u128::from(self.exec_scale) + 500_000) / 1_000_000;
+        u64::try_from(ticks).unwrap_or(u64::MAX)
     }
 
     /// `ticks` of this device's domain in nanoseconds.
