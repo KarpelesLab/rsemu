@@ -343,6 +343,85 @@ ever: the tree stands at the slowest runnable, so such a runnable holds its
 crystal back, exactly as a lone runnable that stops holds back its own. Every
 core here consumes its whole budget when halted or switched off.
 
+### Where a dispatched round places catch-ups, writer ticks and wire edges
+
+A deterministic round runs one runnable at a time, so a device reached from
+inside a `run` call can tell whose instruction reached it: the round records
+the runnable it is executing. A dispatched round runs several at once and that
+one record cannot say, so each dispatched `run` call records the host thread
+it executes on in the runnable's cursor (`TickCursor::on_thread`, through
+`core::sync::thread_token`). An access is made by an instruction, and the
+instruction runs on its runnable's thread, so the thread names the runnable.
+Three things follow from that.
+
+* **Catch-up.** A device on a crystal no runnable drives (raspi0's system
+  timer) that several runnables are entitled to see holds one live view per
+  runnable (`LazyState::lives`, armed by `Scheduler::arm_parallel_lives`), and
+  a catch-up follows the view of the runnable executing on the thread that
+  asks. `writer_tick`, `stall_requester` and `LazyLink::accessor_tick` count
+  that view as the runnable's own. The link caches no target for such a slot,
+  because the answer depends on who asks, so `LazyLink::target` answers `None`
+  in a dispatched round. A host thread inside no `run` call finds no view and
+  gets the published position, as before.
+* **Writer ticks.** `LazyHandle::writer_tick` and `accessor_tick` answer from
+  the requester's own line, as they always did. A write is placed at the
+  position of the runnable that made it, converted exactly as the
+  deterministic round converts it.
+* **Wire edges.** A wire carries no requester, so `LazyHandle::input_tick`
+  names the writer the same way (`Readers::on_this_thread`): the deterministic
+  round's record, or else the runnable recorded on this thread. An edge driven
+  in a dispatched round is stamped from that runnable's live or read view
+  rather than from the published position. Between `run` calls the published
+  position is the answer, and it is exact: the machine stands where its last
+  round closed.
+
+On a crystal two runnables share, nothing is caught up inside the round, so no
+device there is carried past either of them. That rule is the one *What
+replaced the share* states, and the three answers above leave it intact as
+long as a device does not move itself to the answer.
+
+**The rule for a device: record, then apply.** A writer tick or an input tick
+says *where something happened*. It never says where to move. A write that
+arms an interval folds the writer's position into its own arithmetic (the
+APIC, the 8254 and the HPET above). An input edge that changes what the
+device's ticks mean, such as a clock gate opening or closing, a trigger
+starting a counter or a reset line, is **recorded** at `input_tick` and
+applied when the device's own catch-up reaches that tick:
+
+1. Keep the edge, with its tick and its level, in the device's state, in
+   arrival order. Never record one before an edge already held.
+2. Report the earliest held tick as one of the device's events
+   (`next_event_tick`), so the scheduler reaches it by the round's close at
+   the latest.
+3. Call `LazyHandle::event_moved` when recording moves the next event. A
+   device that declares `quiet_between_events` promises exactly that, and a
+   debug build asserts it.
+4. In the advance, stop at a held edge as at any other event: run the
+   arithmetic up to its tick, apply the level there, and go on. The result is
+   the device a catch-up to the edge followed by the edge would have left.
+   While an edge is held, read the level at the device's own tick from the
+   held edge, not from the wire. The wire's sink already holds the latest
+   level.
+5. Save the held edges. A runnable on a shared crystal may stand ahead of the
+   crystal's counter when a round closes, and an edge it drove there is still
+   ahead of the device at the snapshot.
+
+In a deterministic round nothing else is executing, so moving the device to
+the edge is allowed, and a device may keep doing it there. `LazyLink::target`
+answering is the sign that it may. `st.tim` (`Shared::take_input`: `TIMxEN`,
+`TIMxRST`, `TRGO` on `itr`, `ti`, `etr`) and `usb.dwc2` (`Dwc2::gate_edge`:
+`enable`, `reset`) do exactly this, and record only when `target` is `None`.
+`tests/stm32_timer_position.rs` and `tests/stm32l4_poll_timing.rs` hold both to
+the deterministic numbers in dispatched rounds.
+
+A test of this needs real workers. With `SchedulerConfig::workers` at zero a
+dispatched round runs its jobs inline, nothing is contended, `target`
+answers, and the deterministic path is the one exercised. Those tests set two
+workers and assert the pool has them. They do not assert
+`Scheduler::most_in_flight`: whether two `run` calls overlap in a short run
+is the host's to decide, and a check on it failed most runs at a 1 ms
+quantum.
+
 ## Boards whose processors hand work to each other
 
 `k210` and `m5stickv` (two RV64 harts), `esp32` and `esp32s3` (two Xtensa
