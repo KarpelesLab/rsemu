@@ -708,3 +708,52 @@ fn typed_input_replays_on_a_quiet_receiver() {
         assert_eq!(again.len(), timeline.len());
     }
 }
+
+/// A run that ends at a quantum leaves a quiet device where the round's close
+/// found it, and `Machine::flush` is what a host calls when it stops: what it
+/// pushes out has to be what a device caught up every round would push, so it
+/// brings every lazily advanced device to the present first.
+#[test]
+fn flush_catches_quiet_devices_up() {
+    let mut board = boot(false, false);
+    let m = &mut board.machine;
+    let lazy: Vec<_> = m
+        .devices()
+        .iter()
+        .filter_map(|d| Some((d.path().to_string(), d.lazy()?)))
+        .collect();
+    let handles: Vec<_> = lazy
+        .iter()
+        .map(|(path, id)| {
+            (
+                path.clone(),
+                m.scheduler().lazy_handle(*id).expect("a handle"),
+            )
+        })
+        .collect();
+    let behind = |handles: &[(String, rsemu::core::sched::LazyHandle)], m: &Machine| {
+        handles
+            .iter()
+            .filter(|(_, h)| {
+                let present = m.clocks().ticks(h.domain()).expect("a domain");
+                h.current_tick().expect("not in catch-up") < present
+            })
+            .map(|(path, _)| path.clone())
+            .collect::<Vec<_>>()
+    };
+    let mut left = Vec::new();
+    for _ in 0..2000 {
+        m.run_quantum().expect("the board runs");
+        left = behind(&handles, m);
+        if !left.is_empty() {
+            break;
+        }
+    }
+    assert!(!left.is_empty(), "a quantum left some quiet device behind");
+    m.flush().expect("every device flushed");
+    assert_eq!(
+        behind(&handles, m),
+        Vec::<String>::new(),
+        "after flush, from {left:?}"
+    );
+}
