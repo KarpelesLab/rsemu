@@ -7,6 +7,56 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.31](https://github.com/rsemu/rsemu/compare/v0.0.30...v0.0.31) - 2026-12-09
+
+### Added
+
+- *(cli)* keep a cartridge's battery save between runs
+- *(nvram)* keep an MBC3's clock in its battery save
+- *(machine)* build a reference that catches every device up every round, and hand a run back caught up
+- *(machine)* stm32u5g9-tz, the larger U5 die the Trezor Safe 7 runs on
+- *(dev-stm32)* the STM32U5G9's GFXMMU, GPU2D, DSI host, GTZC1 and 4 MiB flash
+- *(sync)* name the calling host thread with `thread_token`
+- *(web)* keep a cartridge's battery save between visits
+- *(wasm)* read and write a machine's battery RAM through the ABI
+- *(nvram)* publish a cartridge's battery RAM for a front end to keep
+- *(dev-samd51)* hardware handshaking on a SERCOM USART link (TXPO = 2)
+- *(sched)* count rounds, and the device each was planned to end on
+- *(web)* play the SNES, with gamepads, settings and quick-save slots
+- *(wasm)* ship snes-ntsc and snes-pal in the browser demo
+
+### Fixed
+
+- *(web)* let the core judge a battery save's size
+- *(dev-gb)* answer the clock's next event without the bank lock
+- *(dev-gb)* keep battery RAM and the clock through a power cycle
+- *(machine)* give the H7 boards' SDMMC1 the bus its IDMA masters
+- *(sched)* place a dispatched round's catch-ups and wire edges where their runnable stands
+- *(dev-atecc)* stamp a UART host's tokens with when they were on the wire
+- *(dev-usb-dwc2)* read DIEPTSIZ0.PKTCNT as two bits, keep DOEPTSIZ0's one
+- *(cpu-arm)* end an A-profile or AArch64 core's budget at an event a device takes on mid-round
+- *(sched)* a live view keeps the phase its round began at
+- *(dev-usb-dwc2)* stop and restart the frames at the instruction that moves the clock gate
+- *(dev-stm32-tim)* place a clock-gate or trigger edge where its writer stands on a shared crystal
+
+### Other
+
+- unlink private items from public documentation again
+- *(machine)* allow vec_init_then_push on the feature-gated board list
+- *(dev-stm32)* let the stm32h753 round-cost measurement catch every device up, or keep to edges
+- *(dev-stm32-tim)* assert TIM2 polling with a DMA channel enabled
+- *(dev-stm32-i2c-v2)* deliver an operation's edges whole on a wired link, and stay quiet between events
+- *(dev-stm32)* let a round's close pass by the STM32 devices that are quiet between events
+- stop linking two private items from public documentation
+- *(bench)* allow the guest list's mut without the FPU guest
+- *(dev-stm32-spi-h7)* stay quiet between events, and take a catch-up's edges with one look-up
+- *(dev-stm32-dma)* decode a unit once per beat, and re-drive only the channels a request moved
+- *(dev-stm32-spi-h7)* deliver a wired frame whole when only SPI parts see its edges
+- skip cargo-semver-checks for the release after 0.0.30
+- ship cpu/arm/v7m/liftdiff.rs in the package
+- *(web)* describe the SNES, gamepads, settings and slots; fix the URL
+- *(clock)* assert only UnwindSafe for ClockControl
+
 ## [0.0.30](https://github.com/rsemu/rsemu/compare/v0.0.29...v0.0.30) - 2026-12-09
 
 ### Added
