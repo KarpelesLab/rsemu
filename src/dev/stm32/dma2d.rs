@@ -1778,6 +1778,23 @@ impl Device for Dma2d {
     fn attach_lazy(&self, handle: LazyHandle) {
         self.shared.lazy.attach(handle);
     }
+
+    /// No, deliberately (#219). Between its events a transfer or a CLUT load moves pixels and CLUT entries into memory and reads its layers as the credit
+    /// pays for them, and a core reading that memory does not catch the
+    /// accelerator up: caught up at every round's close, the core sees the
+    /// work as far as the last close took it; passed by, as far as
+    /// wherever the accelerator was last reached — another machine.
+    /// `tests/stm32h753_quiet_devices.rs` reads a buffer while it moves,
+    /// and a quiet DMA2D parts from the reference by its first snapshot.
+    ///
+    /// Idle, nothing moves and it would qualify. But the declaration is
+    /// asked once, at registration; quiet while idle and caught up every
+    /// round while busy wants the scheduler to ask again — a `LazyHandle`
+    /// call that turns the slot's quiet off (marking it reached) when work
+    /// starts and back on when it ends — which `core::sched` does not offer.
+    fn quiet_between_events(&self) -> bool {
+        false
+    }
 }
 
 /// The machine layer's half: the accelerator is a bus master.
