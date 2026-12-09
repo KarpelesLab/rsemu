@@ -165,9 +165,33 @@
 //!
 //! `link` is required, as for every SPI master in the tree
 //! (`docs/buses/low-speed.md`). `transactional` hands each frame to the named
-//! [`SpiBus`] at the frame's end; `wired` drives `sck`, `mosi` and `nss` one
-//! edge per scheduler event and samples `miso`. The frame takes the same time
-//! either way.
+//! [`SpiBus`] at the frame's end; `wired` drives `sck`, `mosi` and `nss` an
+//! edge at a time and samples `miso`. The frame takes the same time either
+//! way.
+//!
+//! ## Frame-level delivery on a wired link
+//!
+//! A wired edge is a scheduler event only where something might watch it.
+//! When every party on the nets is one of the SPI fabric's own slave pins,
+//! of a part that cares only in what order its levels came
+//! ([`crate::bus::spi`], *Frame-level delivery on a wired link*, and
+//! [`frame_peers`]), the block publishes the frame's end as its event and,
+//! whenever it is caught up, drives every edge that has fallen due, in order,
+//! exactly as it would one wake-up at a time — `stm32.spi`'s rule, which
+//! this block follows to the letter. A part's chip select on a GPIO catches
+//! the block up before it moves (`SlavePins::catch_up`), and on a round
+//! another runnable takes turns in on the same crystal
+//! ([`LazyHandle::crowded`]) the edges are events again. A NOR flash whose
+//! select a GPIO drives (#219) was a scheduler round per `SCK` edge, which
+//! at `MBR` = /2 is one per kernel clock tick.
+//!
+//! ## A frame nobody hears is no event
+//!
+//! A frame's end moves the FIFOs, the packet flags and `CTSIZE`, and a
+//! register read catches the block up to its reader first. So with frames
+//! delivered whole, nothing on the link, every `IER` enable and both DMA
+//! enables clear, the end is only where a read next answers differently
+//! (`Device::next_read_change_tick`), again as `stm32.spi` has it.
 //!
 //! # The clock gate
 //!
@@ -193,18 +217,21 @@
 
 use alloc::boxed::Box;
 use alloc::string::{String, ToString};
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::fmt;
 
-use crate::bus::spi::{BitOrder, ChipSelect, Format, Link, MAX_CHIP_SELECTS, Mode, SpiBus, buses};
+use crate::bus::spi::{
+    BitOrder, ChipSelect, Format, Link, MAX_CHIP_SELECTS, MasterNets, Mode, SpiBus, SpiUpstream,
+    buses, frame_peers,
+};
 use crate::core::device::{Device, DeviceClass, PropertySpec, RealizeCtx, ResetKind, SinkPin};
 use crate::core::error::{BusError, Error, Result};
 use crate::core::props::{Props, ValueKind};
 use crate::core::sched::{AccessKind, LazyHandle};
 use crate::core::space::{AccessConstraints, MemAttrs, MemOps, MemResult, Region, RegionRef};
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
-use crate::core::sync::{AtomicBool, AtomicU64, LockRank, Mutex, Ordering};
+use crate::core::sync::{AtomicBool, AtomicU8, AtomicU64, LockRank, Mutex, Ordering};
 use crate::core::value::{Endian, Width};
 use crate::core::wire::{Level, WireId, WireSink, WireSource};
 #[cfg(feature = "dev-stm32-dma")]
@@ -341,6 +368,14 @@ const I2SCFGR_MASK: u32 = 0x03ff_7fbf;
 
 /// "Nothing scheduled".
 const NO_EVENT: u64 = u64::MAX;
+
+/// [`Shared::delivery`] before the wiring has been looked at.
+const DELIVERY_UNKNOWN: u8 = 0;
+/// One scheduler event per wired edge.
+const DELIVERY_EDGES: u8 = 1;
+/// A wired frame's edges fall due unwatched and are driven at catch-up
+/// (module docs, *Frame-level delivery on a wired link*).
+const DELIVERY_FRAMES: u8 = 2;
 
 /// Whose revision of the IP.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -771,7 +806,36 @@ struct Shared {
     bus: Option<Arc<SpiBus>>,
     cs: ChipSelect,
     ticks: AtomicU64,
+    /// The tick the next edge or frame end falls on, or [`NO_EVENT`].
     next_event: AtomicU64,
+    /// The same with a wired frame's edges left to fall due: the frame's
+    /// end. What [`Device::next_event_tick`] answers when frames are
+    /// delivered whole and the round is not crowded
+    /// ([`Shared::scheduled_event`]).
+    next_frame: AtomicU64,
+    /// Whether nothing hears a frame end at its instant but a register read:
+    /// no `IER` enable and neither DMA enable, as the last publish found
+    /// them (module docs, *A frame nobody hears is no event*).
+    quiet: AtomicBool,
+    /// Whether anything on the link takes the frames: any transactional
+    /// link, a wired one delivered edge by edge, or a part a frame-level
+    /// wired one reaches. Derived, decided with `delivery`.
+    listened: AtomicBool,
+    /// Whether this round's turn-taking makes every instant behaviour
+    /// ([`LazyHandle::crowded`]), kept by the scheduler
+    /// ([`LazyHandle::mirror_crowded`]).
+    crowded: Arc<AtomicBool>,
+    /// How a wired frame's edges reach the nets: `DELIVERY_*`. Derived from
+    /// the wiring ([`Shared::decide`]), never saved.
+    delivery: AtomicU8,
+    /// Keep one event per edge whatever the wiring allows
+    /// ([`Stm32SpiH7::deliver_per_edge`]).
+    per_edge: AtomicBool,
+    /// Itself, weakly, to name as the upstream of the parts it clocks a frame
+    /// at a time ([`crate::bus::spi::SlavePins::set_upstream`]).
+    this: Weak<Shared>,
+    /// The drivers of the `miso` input, as the realizer named them.
+    miso_sources: Mutex<Vec<WireId>>,
     miso: AtomicBool,
     /// The levels last driven on `irq`, `dma-rx` and `dma-tx`.
     irq_level: AtomicBool,
@@ -893,7 +957,7 @@ impl Stm32SpiH7 {
         variant: Variant,
     ) -> Stm32SpiH7 {
         let fifo = if fifo == 8 { 8 } else { 16 };
-        let shared = Arc::new(Shared {
+        let shared = Arc::new_cyclic(|this| Shared {
             state: Mutex::with_rank(LockRank::DEVICE, State::new(fifo, variant)),
             fifo,
             variant,
@@ -902,6 +966,14 @@ impl Stm32SpiH7 {
             cs,
             ticks: AtomicU64::new(0),
             next_event: AtomicU64::new(NO_EVENT),
+            next_frame: AtomicU64::new(NO_EVENT),
+            quiet: AtomicBool::new(true),
+            listened: AtomicBool::new(true),
+            crowded: Arc::new(AtomicBool::new(false)),
+            delivery: AtomicU8::new(DELIVERY_UNKNOWN),
+            per_edge: AtomicBool::new(false),
+            this: Weak::clone(this),
+            miso_sources: Mutex::with_rank(LockRank::WIRE, Vec::new()),
             miso: AtomicBool::new(true),
             irq_level: AtomicBool::new(false),
             rx_level: AtomicBool::new(false),
@@ -968,6 +1040,28 @@ impl Stm32SpiH7 {
     pub fn advance_to(&self, target: u64) {
         self.shared.advance_to(target);
     }
+
+    /// Keep a wired link at one scheduler event per edge even where the
+    /// wiring would let a frame be one (`on`), or let the wiring decide again
+    /// (`!on`).
+    ///
+    /// What a test comparing the two deliveries flips; a machine never needs
+    /// to, because the two are the same to everything on the board (module
+    /// docs, *Frame-level delivery on a wired link*). Derived, so not in a
+    /// snapshot.
+    pub fn deliver_per_edge(&self, on: bool) {
+        self.shared.per_edge.store(on, Ordering::Relaxed);
+        self.shared.redecide();
+    }
+
+    /// Whether a wired frame is currently one scheduler event rather than one
+    /// per edge: the wiring lets nothing see an edge, and no other runnable
+    /// takes turns on the crystal this round.
+    #[must_use]
+    pub fn frame_level(&self) -> bool {
+        self.shared.decide();
+        self.shared.frames_whole()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -988,22 +1082,141 @@ enum Out {
 impl Shared {
     fn publish(&self, state: &State) {
         self.ticks.store(state.ticks, Ordering::Relaxed);
-        self.next_event
-            .store(self.next_event(state), Ordering::Relaxed);
+        let (edge, frame) = self.next_events(state);
+        self.next_event.store(edge, Ordering::Relaxed);
+        self.next_frame.store(frame, Ordering::Relaxed);
+        self.quiet.store(
+            state.ier & state.ier_mask() == 0 && state.cfg1 & (CFG1_RXDMAEN | CFG1_TXDMAEN) == 0,
+            Ordering::Relaxed,
+        );
     }
 
-    fn next_event(&self, state: &State) -> u64 {
+    /// The tick the next thing happens on, or [`NO_EVENT`], as `(edge,
+    /// frame)`: a wired frame's next edge and its end, which
+    /// [`Shared::scheduled_event`] chooses between. A transactional frame
+    /// has no edges in time, so both are its end.
+    fn next_events(&self, state: &State) -> (u64, u64) {
         let floor = state.ticks.saturating_add(1);
-        if state.busy {
-            return match self.link {
-                Link::Transactional => state.end_tick().max(floor),
-                Link::Wired => state
-                    .started
-                    .saturating_add((u64::from(state.edges) + 1) * state.half())
-                    .max(floor),
-            };
+        if !state.busy {
+            let next = if state.could_begin() { floor } else { NO_EVENT };
+            return (next, next);
         }
-        if state.could_begin() { floor } else { NO_EVENT }
+        match self.link {
+            Link::Transactional => {
+                let end = state.end_tick().max(floor);
+                (end, end)
+            }
+            Link::Wired => {
+                let half = state.half();
+                let edge = state
+                    .started
+                    .saturating_add((u64::from(state.edges) + 1) * half)
+                    .max(floor);
+                let end = state
+                    .started
+                    .saturating_add(2 * u64::from(state.bits()) * half)
+                    .max(floor);
+                (edge, end)
+            }
+        }
+    }
+
+    /// Whether this round may let a wired frame's edges fall due unwatched:
+    /// the wiring allows it and no other runnable takes turns on the crystal
+    /// (module docs, *Frame-level delivery on a wired link*).
+    fn frames_whole(&self) -> bool {
+        self.delivery.load(Ordering::Relaxed) == DELIVERY_FRAMES
+            && !self.crowded.load(Ordering::Relaxed)
+    }
+
+    /// The next event the scheduler is to bound a round with: the frame's
+    /// end when its edges may fall due unwatched, the next edge otherwise —
+    /// and none at all where nothing but a register read hears the end
+    /// (module docs, *A frame nobody hears is no event*).
+    fn scheduled_event(&self) -> u64 {
+        if self.frames_whole() {
+            if !self.listened.load(Ordering::Relaxed) && self.quiet.load(Ordering::Relaxed) {
+                return NO_EVENT;
+            }
+            self.next_frame.load(Ordering::Relaxed)
+        } else {
+            self.next_event.load(Ordering::Relaxed)
+        }
+    }
+
+    /// Where a read of the block may next answer differently: the event the
+    /// round is bounded by, or — where a frame's end is no event — that end.
+    fn read_change(&self) -> u64 {
+        if self.frames_whole() {
+            self.next_frame.load(Ordering::Relaxed)
+        } else {
+            self.next_event.load(Ordering::Relaxed)
+        }
+    }
+
+    /// Decide again how frames are delivered, and republish the event.
+    fn redecide(&self) {
+        self.delivery.store(DELIVERY_UNKNOWN, Ordering::Relaxed);
+        self.decide();
+        let state = self.state.lock();
+        self.publish(&state);
+    }
+
+    /// Decide how a wired frame's edges reach the nets, if that is not
+    /// decided yet. Called with no lock of ours held.
+    ///
+    /// Frame-level when [`frame_peers`] passes the nets this peripheral
+    /// drives and listens on, and it has not been told to keep to edges; the
+    /// parts it then clocks are told to catch it up before acting on a pin it
+    /// does not drive. A transactional link has no edges and decides nothing.
+    fn decide(&self) {
+        if self.delivery.load(Ordering::Relaxed) != DELIVERY_UNKNOWN {
+            return;
+        }
+        let peers = if self.link == Link::Wired && !self.per_edge.load(Ordering::Relaxed) {
+            let (sck, mosi, nss) = {
+                let pins = self.pins.lock();
+                (pins.sck.clone(), pins.mosi.clone(), pins.nss.clone())
+            };
+            let outputs: Vec<&crate::core::wire::Wire> = [&sck, &mosi, &nss]
+                .into_iter()
+                .filter_map(|port| port.as_ref().map(|p| &**p.wire()))
+                .collect();
+            let miso_sources = self.miso_sources.lock().clone();
+            let own_miso = |sink: &dyn WireSink, line: u32| {
+                line == pin::MISO_LINE
+                    && sink
+                        .as_any()
+                        .and_then(|a| a.downcast_ref::<InputSink>())
+                        .is_some_and(|input| core::ptr::eq(&*input.shared, self))
+            };
+            frame_peers(
+                MasterNets {
+                    outputs: &outputs,
+                    miso_sources: &miso_sources,
+                },
+                &own_miso,
+            )
+        } else {
+            None
+        };
+        let upstream: Weak<dyn SpiUpstream> = self.this.clone();
+        let delivery = match &peers {
+            Some(peers) => {
+                for part in peers {
+                    part.set_upstream(Some(Weak::clone(&upstream)));
+                }
+                DELIVERY_FRAMES
+            }
+            None => DELIVERY_EDGES,
+        };
+        // Before the delivery, which is what the lock-free question reads
+        // first.
+        self.listened.store(
+            self.link != Link::Wired || peers.as_ref().is_none_or(|p| !p.is_empty()),
+            Ordering::Relaxed,
+        );
+        self.delivery.store(delivery, Ordering::Relaxed);
     }
 
     /// Bring the peripheral up to date before an access (`stm32.spi`'s rule:
@@ -1817,6 +2030,16 @@ impl WireSink for InputSink {
         self.shared.emit_all(out);
         self.shared.publish_lines(false);
     }
+
+    fn as_any(&self) -> Option<&dyn core::any::Any> {
+        Some(self)
+    }
+}
+
+impl SpiUpstream for Shared {
+    fn catch_up(&self) {
+        self.catch_up_now();
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1973,6 +2196,12 @@ impl Device for Stm32SpiH7 {
             pin::NSS_IN => pin::NSS_IN_LINE,
             _ => return None,
         };
+        if line == pin::MISO_LINE {
+            self.shared.miso_sources.lock().extend_from_slice(sources);
+            self.shared
+                .delivery
+                .store(DELIVERY_UNKNOWN, Ordering::Relaxed);
+        }
         let sink = Arc::new(InputSink {
             shared: Arc::clone(&self.shared),
             line,
@@ -2011,13 +2240,25 @@ impl Device for Stm32SpiH7 {
             };
             *slot = Some(source);
         }
+        if matches!(port, pin::SCK | pin::MOSI | pin::NSS) {
+            // A new net: what can see an edge is a question to ask again.
+            self.shared
+                .delivery
+                .store(DELIVERY_UNKNOWN, Ordering::Relaxed);
+        }
         self.shared.announce_all();
         Ok(())
     }
 
     fn announce(&self, port: &str) {
-        // The realize sweep runs once the whole graph is built, which is when
-        // the controllers behind the request lines can be found.
+        // The realize sweep runs once the whole graph is built, so whatever
+        // was decided from a part of it is decided again — now, and not at
+        // the next catch-up: the scheduler reads the event before that, and
+        // a board restored from a snapshot must be asked the same question
+        // the saved one was.
+        self.shared.redecide();
+        // It is also when the controllers behind the request lines can be
+        // found.
         #[cfg(feature = "dev-stm32-dma")]
         if port == pin::DMA_RX || port == pin::DMA_TX {
             self.shared.claim_on_demand();
@@ -2040,14 +2281,29 @@ impl Device for Stm32SpiH7 {
     }
 
     fn next_event_tick(&self) -> Option<u64> {
-        match self.shared.next_event.load(Ordering::Relaxed) {
+        match self.shared.scheduled_event() {
+            NO_EVENT => None,
+            tick => Some(tick),
+        }
+    }
+
+    /// The frame's end where that is no event: the FIFOs, the packet flags
+    /// and `CTSIZE` move there, so `SR` is steady only until then (module
+    /// docs, *A frame nobody hears is no event*).
+    fn next_read_change_tick(&self) -> Option<u64> {
+        match self.shared.read_change() {
             NO_EVENT => None,
             tick => Some(tick),
         }
     }
 
     fn attach_lazy(&self, handle: LazyHandle) {
+        // So that an access can be placed where its maker stands
+        // (`Shared::sync`).
         handle.read_at_readers();
+        // So that a frame is one event only on a round nothing else takes
+        // turns in (`Shared::scheduled_event`).
+        handle.mirror_crowded(Arc::clone(&self.shared.crowded));
         *self.shared.lazy.lock() = Some(handle);
     }
 }

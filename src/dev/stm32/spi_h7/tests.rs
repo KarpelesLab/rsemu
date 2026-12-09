@@ -503,6 +503,48 @@ fn a_wired_frame_reaches_the_pins() {
     assert_eq!(b[0], 0xff, "MISO idles high");
 }
 
+/// With nothing on its nets nothing can watch an edge, so a wired frame is
+/// delivered whole (module docs, *Frame-level delivery on a wired link*);
+/// with no `IER` or DMA enable either, its end is no event at all, only
+/// where `SR` next reads differently (*A frame nobody hears is no event*).
+/// An interrupt enable makes the end the one event, and a block kept to one
+/// event per edge has its first edge a tick in.
+#[test]
+fn a_wired_frame_nothing_watches_is_one_event() {
+    for ier in [0, IER_EOTIE] {
+        let spi = Stm32SpiH7::with_bus(Link::Wired, None, ChipSelect(0), 16);
+        assert!(spi.frame_level(), "nothing on the nets");
+        let regs = match spi.region("regs").expect("the block").kind() {
+            RegionKind::Io(ops) => Arc::clone(ops),
+            _ => unreachable!("MMIO"),
+        };
+        let w = |o: u64, v: u32| regs.write(o, &v.to_le_bytes(), MemAttrs::DEFAULT).unwrap();
+        let sr = || {
+            let mut b = [0u8; 4];
+            regs.read(SR, &mut b, MemAttrs::DEFAULT).unwrap();
+            u32::from_le_bytes(b)
+        };
+        w(CFG2, CFG2_MASTER | CFG2_SSOE);
+        w(IER, ier);
+        w(CR2, 1);
+        w(CR1, CR1_SPE);
+        regs.write(TXDR, &[0x5a], MemAttrs::DEFAULT).unwrap();
+        w(CR1, CR1_SPE | CR1_CSTART);
+        // Eight bits at /2: sixteen edges a tick apart, the last at 16.
+        assert_eq!(Device::next_read_change_tick(&spi), Some(16));
+        let event = Device::next_event_tick(&spi);
+        assert_eq!(event, (ier != 0).then_some(16), "IER {ier:#x}");
+        spi.deliver_per_edge(true);
+        assert!(!spi.frame_level());
+        assert_eq!(Device::next_event_tick(&spi), Some(1), "the first edge");
+        spi.deliver_per_edge(false);
+        spi.advance_to(15);
+        assert_eq!(sr() & SR_EOT, 0, "IER {ier:#x}: a tick to go");
+        spi.advance_to(16);
+        assert_ne!(sr() & SR_EOT, 0, "IER {ier:#x}: done at the end");
+    }
+}
+
 fn snapshot(spi: &Stm32SpiH7) -> Vec<u8> {
     let mut shape = MachineShape::new();
     shape.add_device("spi", CLASS.name).expect("a fresh shape");
