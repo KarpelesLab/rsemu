@@ -428,6 +428,21 @@ fn the_mbc3_clock_counts_its_own_crystals_ticks() {
     assert_eq!((rtc.minutes, rtc.seconds), (1, 30));
 }
 
+/// The scheduler asks a lazy device for its next event with its own slot held
+/// at `LockRank::LEAF`, so the answer must not take the `DEVICE`-ranked bank
+/// lock. It did, and `rsemu run gameboy` on any MBC3 with a clock panicked
+/// with a lock-order violation during the build's own reset.
+#[test]
+fn the_clocks_next_event_is_answered_under_a_leaf_lock() {
+    let cart = banked_cart(4, 0x10, 0x02);
+    Device::advance_to(&cart, RTC_HZ / 4);
+    let slot = crate::core::sync::Mutex::new(());
+    let held = slot.lock();
+    let next = Device::next_event_tick(&cart);
+    drop(held);
+    assert_eq!(next, Some(RTC_HZ), "the next whole second");
+}
+
 #[test]
 fn a_halted_clock_does_not_run() {
     let cart = banked_cart(4, 0x10, 0x02);

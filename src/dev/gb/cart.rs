@@ -512,6 +512,14 @@ struct Shared {
     /// Republished on every advance; the scheduler reads it with its slot held
     /// at [`LockRank::LEAF`] and so it must not be behind a lock.
     tick: AtomicU64,
+    /// Ticks of the RTC crystal not yet accounted to a whole second.
+    ///
+    /// An atomic beside `tick` rather than a field of [`Banks`], for the same
+    /// reason: [`next_event_tick`](Shared::next_event_tick) needs it and is
+    /// asked with the scheduler's slot held at [`LockRank::LEAF`], where taking
+    /// the `DEVICE`-ranked bank lock is a lock-order violation. It is only
+    /// *written* with that lock held, so writers stay ordered by it.
+    rtc_residual: AtomicU64,
 }
 
 /// The mapper's registers, and the RTC.
@@ -532,8 +540,6 @@ struct Banks {
     rtc: Rtc,
     /// The copy the program reads.
     rtc_latched: Rtc,
-    /// Ticks of the RTC crystal not yet accounted to a whole second.
-    rtc_residual: u64,
 }
 
 impl Default for Banks {
@@ -557,7 +563,6 @@ impl Default for Banks {
             latch_state: 0,
             rtc: Rtc::default(),
             rtc_latched: Rtc::default(),
-            rtc_residual: 0,
         }
     }
 }
@@ -654,16 +659,16 @@ impl Shared {
         {
             let mut banks = self.banks.lock();
             if self.cart.kind.rtc && !banks.rtc.halted() {
-                let total = banks.rtc_residual + elapsed;
+                let total = self.rtc_residual.load(Ordering::Relaxed) + elapsed;
                 let seconds = total / RTC_HZ;
-                banks.rtc_residual = total % RTC_HZ;
+                self.rtc_residual.store(total % RTC_HZ, Ordering::Relaxed);
                 // Integer division and a residual accumulator: no floating point
                 // anywhere in the time path (CLAUDE.md, Determinism).
                 for _ in 0..seconds.min(u64::from(u32::MAX)) {
                     banks.rtc.tick_second();
                 }
             } else {
-                banks.rtc_residual = 0;
+                self.rtc_residual.store(0, Ordering::Relaxed);
             }
         }
         self.tick.store(tick, Ordering::Relaxed);
@@ -674,7 +679,7 @@ impl Shared {
         if !self.cart.kind.rtc {
             return None;
         }
-        let residual = self.banks.lock().rtc_residual;
+        let residual = self.rtc_residual.load(Ordering::Relaxed);
         Some(self.tick.load(Ordering::Relaxed) + (RTC_HZ - residual).max(1))
     }
 }
@@ -736,7 +741,13 @@ impl BatteryTrailer for RtcTrailer {
             ]);
         }
         out.push(0);
-        out.extend_from_slice(&banks.rtc_residual.to_le_bytes());
+        out.extend_from_slice(
+            &self
+                .shared
+                .rtc_residual
+                .load(Ordering::Relaxed)
+                .to_le_bytes(),
+        );
         out
     }
 
@@ -751,7 +762,7 @@ impl BatteryTrailer for RtcTrailer {
             let mut banks = self.shared.banks.lock();
             banks.rtc = Rtc::default();
             banks.rtc_latched = Rtc::default();
-            banks.rtc_residual = 0;
+            self.shared.rtc_residual.store(0, Ordering::Relaxed);
             return Ok(());
         }
         if bytes[..4] != RTC_TRAILER_MAGIC {
@@ -781,7 +792,7 @@ impl BatteryTrailer for RtcTrailer {
         let mut banks = self.shared.banks.lock();
         banks.rtc = decode(5);
         banks.rtc_latched = decode(10);
-        banks.rtc_residual = residual;
+        self.shared.rtc_residual.store(residual, Ordering::Relaxed);
         Ok(())
     }
 }
@@ -824,6 +835,7 @@ impl GbCart {
             ram_enabled: AtomicBool::new(ram_enabled),
             lazy: Mutex::new(None),
             tick: AtomicU64::new(0),
+            rtc_residual: AtomicU64::new(0),
         });
         shared.republish(&Banks::default());
         let battery = if !shared.cart.kind.battery {
@@ -1107,7 +1119,7 @@ impl MemOps for RamWindow {
             // A write reaches the live clock *and* the latched copy: the program
             // that just set the time expects to read it back.
             banks.rtc_latched.write(select, *value);
-            banks.rtc_residual = 0;
+            self.shared.rtc_residual.store(0, Ordering::Relaxed);
             return Ok(());
         }
         let Some(ram) = &self.shared.ram else {
@@ -1180,7 +1192,8 @@ impl Device for GbCart {
         if battery {
             banks.rtc = kept.rtc;
             banks.rtc_latched = kept.rtc;
-            banks.rtc_residual = kept.rtc_residual;
+        } else {
+            self.shared.rtc_residual.store(0, Ordering::Relaxed);
         }
         self.shared.ram_enabled.store(
             self.shared.cart.kind.ram_always_enabled(),
@@ -1207,7 +1220,7 @@ impl Device for GbCart {
         w.write_u8(banks.latch_state)?;
         w.write_bool(self.shared.ram_enabled.load(Ordering::Relaxed))?;
         w.write_u64(self.shared.tick.load(Ordering::Relaxed))?;
-        w.write_u64(banks.rtc_residual)?;
+        w.write_u64(self.shared.rtc_residual.load(Ordering::Relaxed))?;
         for rtc in [banks.rtc, banks.rtc_latched] {
             w.write_u8(rtc.seconds)?;
             w.write_u8(rtc.minutes)?;
@@ -1240,7 +1253,7 @@ impl Device for GbCart {
         };
         let ram_enabled = r.read_bool()?;
         let tick = r.read_u64()?;
-        banks.rtc_residual = r.read_u64()?;
+        let residual = r.read_u64()?;
         for slot in [false, true] {
             let rtc = Rtc {
                 seconds: r.read_u8()?,
@@ -1275,7 +1288,10 @@ impl Device for GbCart {
         );
         self.shared.tick.store(tick, Ordering::Relaxed);
         self.shared.republish(&banks);
-        *self.shared.banks.lock() = banks;
+        let mut held = self.shared.banks.lock();
+        *held = banks;
+        self.shared.rtc_residual.store(residual, Ordering::Relaxed);
+        drop(held);
         Ok(())
     }
 
