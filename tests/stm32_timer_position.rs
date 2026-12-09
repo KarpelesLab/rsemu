@@ -1094,10 +1094,13 @@ fn in_slices(board: &Board, dma: Dma, image: Vec<u8>, quantum_ns: u64, slice_ns:
         quantum_ns,
         slice_ns,
         ThreadingMode::Deterministic,
+        0,
     )
 }
 
-/// [`in_slices`] with the rounds run under `mode`.
+/// [`in_slices`] with the rounds run under `mode`, on a pool of `workers`
+/// (which only [`ThreadingMode::Parallel`] reads: with none, a dispatched
+/// round runs its jobs inline, one after another, on the host thread).
 fn in_slices_under(
     board: &Board,
     dma: Dma,
@@ -1105,6 +1108,7 @@ fn in_slices_under(
     quantum_ns: u64,
     slice_ns: u64,
     mode: ThreadingMode,
+    workers: usize,
 ) -> Run {
     const MICROS: u64 = 3_000;
     let entry = catalog::machine(board.name).expect("this build ships the board");
@@ -1113,15 +1117,14 @@ fn in_slices_under(
     options.realize.scheduler.quantum = GlobalTime::from_nanos(quantum_ns);
     options.realize.threading = Some(mode);
     if mode == ThreadingMode::Parallel {
-        // Workers, so that the core and the DMA controller really execute
-        // at once: with none, a dispatched round runs its jobs inline.
-        options.realize.scheduler.workers = 2;
+        options.realize.scheduler.workers = workers;
     }
     let registry = catalog::registry().expect("a registry");
     let mut m = rsemu::machine::build(entry.name, entry.source, &registry, &options)
         .unwrap_or_else(|e| panic!("{} does not realize: {e}", board.name));
     let label = format!(
-        "{}, {dma:?}, {mode:?}, quantum {quantum_ns} ns, slices of {slice_ns} ns",
+        "{}, {dma:?}, {mode:?} with {workers} workers, quantum {quantum_ns} ns, slices of \
+         {slice_ns} ns",
         board.name
     );
     let mut samples = Vec::new();
@@ -1156,11 +1159,13 @@ fn in_slices_under(
     if mode == ThreadingMode::Parallel {
         // The case this run claims to be: rounds dispatched to workers, in
         // which the core and the controller may be in their `run` calls at
-        // once. Whether two calls overlapped in a given round is the host's
-        // to decide, so that is not what is asserted.
-        assert!(
-            m.scheduler().pool().is_some_and(|p| p.workers() > 0),
-            "{label}: the rounds were dispatched to workers"
+        // once, or with none, run inline. Whether two calls overlapped in a
+        // given round is the host's to decide, so that is not what is
+        // asserted.
+        assert_eq!(
+            m.scheduler().pool().map_or(0, |p| p.workers()),
+            workers,
+            "{label}: the pool the rounds were dispatched to"
         );
     }
     let stored = [0, 4, 8].map(|off| word(&m, RESULTS + off));
@@ -1413,6 +1418,16 @@ fn a_timer_triggered_by_another_counts_from_the_write_with_a_stream_waiting() {
 /// (`LazyHandle::input_tick`) and applied when the timer's catch-up passes
 /// it. Each run is held to the arithmetic at every slice and to the
 /// deterministic core-alone control by how late the handler runs.
+///
+/// And with no workers, where a dispatched round runs its jobs inline on
+/// the host thread, one after another. The same program reads the same
+/// counters, slice for slice, in deterministic rounds, in dispatched ones
+/// with workers and in dispatched ones without. Inline, stm32f407's handler
+/// read `TIM2_CNT` two counts early (26 against 28): the timer, on the
+/// crystal the core shares with the stream, was armed along the cursor of a
+/// runnable alone on another crystal, and the timer's link took that view
+/// for the core's and kept answering its accesses from a cursor that was
+/// not moving.
 #[test]
 fn gate_and_trigger_edges_land_on_their_writes_in_dispatched_rounds() {
     for board in one_to_one() {
@@ -1431,27 +1446,37 @@ fn gate_and_trigger_edges_land_on_their_writes_in_dispatched_rounds() {
         let control = lateness(&alone, gap);
         let mut runs = Vec::new();
         for (quantum, slice) in [(5_000, 5_000), (1_000_000, 5_000), (1_000_000, 3_000_000)] {
-            let image = slices_program(board, Dma::Waiting, burn, gate, start);
-            let run = in_slices_under(
-                board,
-                Dma::Waiting,
-                image,
-                quantum,
-                slice,
-                ThreadingMode::Parallel,
-            );
-            let gap = gate.map(|_| run.gate());
-            let late = lateness(&run, gap);
-            assert_eq!(
-                late, control,
-                "{}: the handler as late after its update as in {}",
-                run.label, alone.label
-            );
-            let start = runs
-                .first()
-                .map_or_else(|| run.start(), |(r, _): &(Run, _)| r.start());
-            check_samples(&run, start, gap);
-            runs.push((run, late));
+            // The first run's label and samples, for the others to match.
+            let mut same: Option<(String, Vec<Sample>)> = None;
+            for (mode, workers) in [
+                (ThreadingMode::Deterministic, 0),
+                (ThreadingMode::Parallel, 2),
+                (ThreadingMode::Parallel, 0),
+            ] {
+                let image = slices_program(board, Dma::Waiting, burn, gate, start);
+                let run =
+                    in_slices_under(board, Dma::Waiting, image, quantum, slice, mode, workers);
+                let gap = gate.map(|_| run.gate());
+                let late = lateness(&run, gap);
+                assert_eq!(
+                    late, control,
+                    "{}: the handler as late after its update as in {}",
+                    run.label, alone.label
+                );
+                let start = runs
+                    .first()
+                    .map_or_else(|| run.start(), |(r, _): &(Run, _)| r.start());
+                check_samples(&run, start, gap);
+                match &same {
+                    Some((label, samples)) => assert_eq!(
+                        &run.samples, samples,
+                        "{}: the counters read as in {label}",
+                        run.label
+                    ),
+                    None => same = Some((run.label.clone(), run.samples.clone())),
+                }
+                runs.push((run, late));
+            }
         }
         same_program(board, &runs);
     }
