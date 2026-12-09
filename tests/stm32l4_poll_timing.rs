@@ -683,10 +683,17 @@ fn the_usb_clock_gate_stops_frames_at_the_instruction_that_moved_it() {
                     // at once and the block may not be moved to an edge.
                     // Whether two `run` calls overlapped in a given round is
                     // the host's to decide, so that is not what is asserted.
-                    assert!(
-                        m.scheduler().pool().is_some_and(|p| p.workers() > 0),
-                        "the rounds were dispatched to workers: {what}"
-                    );
+                    // A build without `std` has the `single` backend, whose
+                    // pool has no threads: its dispatched rounds run inline,
+                    // which takes the same recording path.
+                    let pool = m.scheduler().pool().expect("a dispatching mode has a pool");
+                    assert_eq!(pool.requested_workers(), 2, "the pool asked for: {what}");
+                    if cfg!(feature = "std") {
+                        assert!(
+                            pool.workers() > 0,
+                            "the rounds were dispatched to workers: {what}"
+                        );
+                    }
                 }
                 assert_eq!(rd(&m, RESULT + 12), 1, "the program finished: {what}");
                 assert_eq!(hfnum(rd(&m, RESULT)), (0, 975), "before the gap: {what}");
