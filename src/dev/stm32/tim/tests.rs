@@ -1956,6 +1956,83 @@ fn a_gated_timer_reads_as_zero_and_drops_writes() {
     assert_eq!(peek(&tim, OFF_CR1) & CR1_CEN, CR1_CEN);
 }
 
+/// A PWM on channel 1 at a 20-tick period, `CCR1` = 10, flags cleared.
+fn pwm_at_twenty(tim: &Tim) {
+    poke(tim, OFF_ARR, 19);
+    configure_channel(tim, 0, OCM_PWM1, 10, true);
+    poke(tim, OFF_EGR, EGR_UG);
+    poke(tim, OFF_SR, 0);
+    start(tim);
+}
+
+#[test]
+fn a_counter_that_moves_only_its_registers_ends_no_round() {
+    // rsemu#219: a PWM on a pin nothing is wired to, with its interrupts
+    // off, changes nothing a round needs to stop for.
+    let tim = general();
+    pwm_at_twenty(&tim);
+    assert_eq!(
+        Device::next_event_tick(&tim),
+        None,
+        "no event for the scheduler"
+    );
+    assert_eq!(
+        tim.next_event(),
+        Some(10),
+        "but the match is still a change"
+    );
+    assert_eq!(Device::next_read_change_tick(&tim), Some(10), "a read sees");
+
+    // An enabled interrupt makes every update and match an event, set flag
+    // or not: a core asleep behind the timer is woken at it.
+    poke(&tim, OFF_DIER, DIER_UIE);
+    assert_eq!(Device::next_event_tick(&tim), Some(10));
+    tim.advance_to(25);
+    assert_eq!(peek(&tim, OFF_SR) & SR_UIF, SR_UIF);
+    assert_eq!(Device::next_event_tick(&tim), Some(30));
+    poke(&tim, OFF_DIER, 0);
+    assert_eq!(Device::next_event_tick(&tim), None);
+
+    // So is a DMA request.
+    poke(&tim, OFF_DIER, DIER_UDE);
+    assert_eq!(Device::next_event_tick(&tim), Some(30));
+    poke(&tim, OFF_DIER, 0);
+
+    // So is the pin, once a board wires it.
+    let _ch1 = wire(&tim, "ch1", 77);
+    assert_eq!(Device::next_event_tick(&tim), Some(30));
+    // Unless the channel's output is off.
+    poke(&tim, OFF_CCER, 0);
+    assert_eq!(Device::next_event_tick(&tim), None);
+}
+
+#[test]
+fn a_catch_up_across_many_periods_lands_where_the_walk_does() {
+    // The long catch-up an unwatched PWM now gets skips whole cycles once
+    // it has seen one come back to its start: it must leave the registers
+    // exactly as stepping every period would.
+    for (target, preload) in [(1_000_003, true), (777_777, false), (39, true)] {
+        let long = general();
+        let walked = general();
+        for tim in [&long, &walked] {
+            pwm_at_twenty(tim);
+            configure_channel(tim, 1, OCM_TOGGLE, 7, preload);
+            poke(tim, OFF_PSC, 2);
+            poke(tim, OFF_EGR, EGR_UG);
+        }
+        long.advance_to(target);
+        let mut at = 0;
+        while at < target {
+            at = (at + 13).min(target);
+            walked.advance_to(at);
+        }
+        let long_regs = *long.shared.regs.read();
+        let walked_regs = *walked.shared.regs.read();
+        assert_eq!(long_regs, walked_regs, "to {target}");
+        assert_eq!(long.next_event(), walked.next_event());
+    }
+}
+
 #[test]
 fn a_gated_counter_stands_still_and_resumes_where_it_stopped() {
     // The half a register model would get wrong: no `CK_INT`, no edge to

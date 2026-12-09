@@ -524,3 +524,42 @@ fn the_m7_runs_double_precision_without_a_usage_fault() {
         assert_eq!(rd(&m, axi + 16), 0, "{board}: FPSCR, nothing raised");
     }
 }
+
+/// TIM3 (`D2_APB1PERIPH_BASE` + 0x400) and its clock gate, `RCC_APB1LENR`
+/// bit 1 (`TIM3EN`).
+const TIM3: u64 = 0x4000_0400;
+const RCC_APB1LENR: u64 = RCC + 0xe8;
+
+#[test]
+fn a_pwm_on_an_unwired_pin_with_its_interrupts_off_ends_no_rounds() {
+    // Foundation Passport's firmware leaves TIM3 running PWM on channel 4
+    // at a 20-tick period, `DIER` = 0, with nothing wired to the pin: every
+    // compare match and every overflow ended a scheduler round, one every
+    // ten core cycles (rsemu#219). Nothing outside the registers changes at
+    // either, so neither is an event, and the counter is still exact when
+    // read.
+    for board in boards() {
+        let mut m = boot(board);
+        run_us(&mut m, 10);
+        set(&m, RCC_APB1LENR, 1 << 1);
+        wr(&m, TIM3 + 0x2c, 19); // ARR
+        wr(&m, TIM3 + 0x40, 10); // CCR4
+        wr(&m, TIM3 + 0x1c, (0b110 << 12) | (1 << 11)); // CCMR2: OC4M = PWM1, OC4PE
+        wr(&m, TIM3 + 0x20, 1 << 12); // CCER: CC4E
+        wr(&m, TIM3 + 0x14, 1); // EGR: UG
+        wr(&m, TIM3, 1); // CR1: CEN
+        let until = GlobalTime::from_nanos(m.now().as_nanos() + 1_000_000);
+        let mut rounds = 0;
+        while m.now() < until {
+            m.run_quantum().expect("it runs");
+            rounds += 1;
+        }
+        // 64 MHz out of reset: 3 200 periods in the millisecond, two edges
+        // each.
+        assert!(rounds < 100, "{board}: {rounds} rounds in a millisecond");
+        // UIF and CC4IF, set by the periods that went by unwatched.
+        assert_eq!(rd(&m, TIM3 + 0x10) & 0x11, 0x11, "{board}: SR");
+        let cnt = rd(&m, TIM3 + 0x24);
+        assert!(cnt <= 19, "{board}: CNT {cnt} stays within ARR");
+    }
+}

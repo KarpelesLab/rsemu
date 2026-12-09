@@ -127,7 +127,7 @@
 //!
 //! **Lazily advanced** (`ROADMAP.md` §4.2) on its own clock domain, one tick of
 //! which is one `CK_INT` cycle. Nothing here reads a host clock or sleeps:
-//! [`Tim::next_event_tick`] reports the exact tick at which the next thing a
+//! [`Tim::next_event`] reports the exact tick at which the next thing a
 //! program can observe happens — the next overflow, the next underflow, the
 //! next compare match — and the scheduler will not let anything run past it.
 //! So an interrupt lands on the cycle it is due on rather than at the end of a
@@ -141,6 +141,16 @@
 //! There is no floating point and no wall clock anywhere in this file, and the
 //! prescaler's phase (`psc_counter`) is part of the snapshot, so a restore
 //! resumes mid-division rather than rounding to the next counter clock.
+//!
+//! An overflow or a match that changes nothing **outside** the registers is
+//! no event: interrupts and DMA requests off, no `TRGO`
+//! pulse, and no level moving on a pin the board wired. Its flags and `CNT`
+//! are read through a catch-up like any other register, so the scheduler is
+//! not stopped for it, and the catch-up crosses whole periods in one step
+//! once it has seen one come back to where it began. A PWM on an unconnected
+//! pin at a 20-tick period ended a round every ten core cycles before this
+//! (rsemu#219). [`Tim::next_event`] still names every change, which is where
+//! a read next answers differently (`Device::next_read_change_tick`).
 //!
 //! # Where an access happens
 //!
@@ -424,6 +434,13 @@ const DIER_UDE: u32 = 1 << 8;
 const DIER_CC1DE: u32 = 1 << 9;
 /// `DIER.TDE` — trigger DMA request enable.
 const DIER_TDE: u32 = 1 << 14;
+
+/// Channel 1's `ch1` in [`Shared::wired`]; channel n + 1's is bit n.
+const WIRED_CH: u32 = 1 << 0;
+/// The first complementary output's bit in [`Shared::wired`].
+const WIRED_CHN: u32 = 1 << 4;
+/// `trgo`'s bit in [`Shared::wired`].
+const WIRED_TRGO: u32 = 1 << 8;
 
 /// A basic timer has `UIE` and `UDE` and nothing else.
 const DIER_MASK_BASIC: u32 = 0x0101;
@@ -1192,8 +1209,19 @@ struct Shared {
     /// The scheduler asks a lazily-advanced device where it is with its slot
     /// held at [`LockRank::LEAF`], so this may not be behind a lock.
     tick: AtomicU64,
-    /// The tick of the next observable change, or [`u64::MAX`] for none.
+    /// The tick of the next change outside the registers — a level on a
+    /// connected pin, an interrupt, a request, a pulse — or [`u64::MAX`] for
+    /// none: what the scheduler stops a round at ([`Shared::visible`]).
     next_event: AtomicU64,
+    /// The tick of the next change of any kind, the registers' included, or
+    /// [`u64::MAX`] for none: what [`Shared::glide`] may not step over, and
+    /// where a read may next answer differently
+    /// ([`Device::next_read_change_tick`]).
+    next_change: AtomicU64,
+    /// Which outputs a board has wired, [`WIRED_CH`] and friends: whether a
+    /// level the counter moves can reach anybody. Written by `connect`, which
+    /// is construction, and never cleared.
+    wired: AtomicU32,
     /// How deep the current `TRGO` cascade is — see [`MAX_TRGO_DEPTH`].
     depth: AtomicU32,
     /// `RCC_xxENR`'s `TIMxEN` and `RCC_xxRSTR`'s `TIMxRST`, as a board's wires
@@ -1916,7 +1944,7 @@ impl Shared {
     fn glide(&self, regs: &mut Regs, target: u64) -> bool {
         let now = self.tick.load(Ordering::Relaxed);
         if target <= now
-            || target >= self.next_event.load(Ordering::Relaxed)
+            || target >= self.next_change.load(Ordering::Relaxed)
             || self.settled.load(Ordering::Relaxed) != self.regs.epoch()
         {
             return false;
@@ -1965,7 +1993,7 @@ impl Shared {
         );
         assert_eq!(
             self.compute_next_event(after, target),
-            self.next_event.load(Ordering::Relaxed),
+            self.next_change.load(Ordering::Relaxed),
             "the next event moved between {now} and {target}"
         );
         // `WIRE` nests under `DEVICE`, and `settled` is only written with
@@ -1980,7 +2008,48 @@ impl Shared {
     }
 
     /// Run the counter from `now` to `target`, and return `target`.
+    ///
+    /// A span many periods long — a catch-up across a stretch where nothing
+    /// outside the registers moved ([`Shared::visible`]) — is not walked
+    /// period by period. One cycle ([`Shared::cycle_ticks`]) is run the long
+    /// way first, and if it brings the registers back exactly where they
+    /// started, the counter is a pure function of the registers and the
+    /// ticks, so every further whole cycle would too and is skipped. Only
+    /// the remainder is walked. The registers come out bit for bit as the
+    /// walk would leave them; the walk just does not take O(periods).
     fn run_counter(&self, regs: &mut Regs, from: u64, target: u64) -> u64 {
+        let mut now = from;
+        if let Some(cycle) = self.cycle_ticks(regs)
+            && target.saturating_sub(now) / 3 > cycle
+        {
+            let start = *regs;
+            now = self.walk_counter(regs, now, now + cycle);
+            if *regs == start {
+                now += (target - now) / cycle * cycle;
+            }
+        }
+        self.walk_counter(regs, now, target)
+    }
+
+    /// How many ticks after which a free-running counter is back where it
+    /// started, flags and outputs included, if the registers stay as they
+    /// are: two update periods (a toggling output takes two to come back),
+    /// each `RCR + 1` over/underflows long. `None` for a counter that is not
+    /// running, or a cycle too long to be worth the attempt.
+    fn cycle_ticks(&self, regs: &Regs) -> Option<u64> {
+        if !self.counting(regs) {
+            return None;
+        }
+        let per = u64::from(regs.psc_shadow) + 1;
+        let arr = u64::from(regs.arr_shadow);
+        let wrap = if regs.cms() != 0 { 2 * arr } else { arr + 1 };
+        wrap.checked_mul(per)?
+            .checked_mul(u64::from(regs.rcr) + 1)?
+            .checked_mul(2)
+    }
+
+    /// [`Shared::run_counter`]'s walk: one boundary at a time.
+    fn walk_counter(&self, regs: &mut Regs, from: u64, target: u64) -> u64 {
         let mut now = from;
         while now < target {
             if !self.counting(regs) {
@@ -2028,8 +2097,72 @@ impl Shared {
     }
 
     fn publish(&self, regs: &Regs, now: u64) {
-        self.next_event
-            .store(self.compute_next_event(regs, now), Ordering::Relaxed);
+        let change = self.compute_next_event(regs, now);
+        self.next_change.store(change, Ordering::Relaxed);
+        let event = if change != u64::MAX && self.armed(regs) && !self.visible(regs) {
+            // Only the registers move with the counter, and a read catches
+            // them up by itself: the scheduler is told of the filters alone.
+            self.next_filter_deadline(regs).max(now + 1)
+        } else {
+            change
+        };
+        self.next_event.store(event, Ordering::Relaxed);
+    }
+
+    /// Whether running the counter as the registers stand can change anything
+    /// but the registers: a level on a pin somebody wired, an interrupt line,
+    /// a DMA request, a `TRGO` pulse.
+    ///
+    /// Not when it can't, and then an overflow or a compare match is no
+    /// event: the flags it sets are read through a catch-up like `CNT` is,
+    /// and the scheduler need not end a round on it. A timer generating PWM
+    /// on a pin the board leaves unconnected, with its interrupts off, is
+    /// the case (rsemu#219: one at a 20-tick period ended a round every ten
+    /// core cycles). Anything that makes it visible again — a `DIER`,
+    /// `CCER` or `CR2` write — is a register write, which republishes.
+    fn visible(&self, regs: &Regs) -> bool {
+        // Any interrupt or DMA request enabled keeps every update and match an
+        // event, even one whose flag is already set and so moves no line:
+        // a core asleep in `WFI` behind such a timer is woken at its next
+        // event when the handler has not run yet, and a core coupled to a
+        // DMA stream on its crystal relies on that wake
+        // (`tests/stm32_timer_position.rs`).
+        if regs.dier & 0x7fff != 0 {
+            return true;
+        }
+        let wired = self.wired.load(Ordering::Relaxed);
+        match regs.mms() {
+            MMS_RESET => {}
+            // Pulses counted into the registers whether or not anyone listens.
+            MMS_UPDATE | MMS_COMPARE_PULSE => return true,
+            // `CNT_EN` moves only when a one-pulse timer stops itself.
+            MMS_ENABLE => {
+                if wired & WIRED_TRGO != 0 && regs.cr1 & CR1_OPM != 0 {
+                    return true;
+                }
+            }
+            _ => {
+                if wired & WIRED_TRGO != 0 {
+                    return true;
+                }
+            }
+        }
+        let moe = self.moe(regs);
+        for i in 0..self.cfg.channels {
+            let nibble = regs.ccer_nibble(i);
+            let pin = wired & (WIRED_CH << i) != 0 && nibble & CCER_CCE != 0;
+            let pin_n = wired & (WIRED_CHN << i) != 0 && nibble & CCER_CCNE != 0;
+            if !(pin || pin_n) || !moe || regs.is_input(i) {
+                continue;
+            }
+            if !matches!(
+                regs.ocm(i),
+                OCM_FROZEN | OCM_FORCE_INACTIVE | OCM_FORCE_ACTIVE
+            ) {
+                return true;
+            }
+        }
+        false
     }
 
     // -- outputs -------------------------------------------------------------
@@ -2311,11 +2444,21 @@ impl Shared {
 
     /// The absolute tick of the next event, as the scheduler is told it.
     fn next_event_tick(&self) -> Option<u64> {
+        self.gated(&self.next_event)
+    }
+
+    /// The absolute tick a read may next answer differently at: the next
+    /// change of any kind ([`Shared::publish`]).
+    fn next_change_tick(&self) -> Option<u64> {
+        self.gated(&self.next_change)
+    }
+
+    fn gated(&self, at: &AtomicU64) -> Option<u64> {
         if !self.gate.clocked() {
             // Gated: see [`Tim::next_event`].
             return None;
         }
-        match self.next_event.load(Ordering::Relaxed) {
+        match at.load(Ordering::Relaxed) {
             u64::MAX => None,
             at => Some(at),
         }
@@ -2781,6 +2924,8 @@ impl Tim {
             lazy: LazyLink::new(),
             tick: AtomicU64::new(0),
             next_event: AtomicU64::new(u64::MAX),
+            next_change: AtomicU64::new(u64::MAX),
+            wired: AtomicU32::new(0),
             depth: AtomicU32::new(0),
             gate: ClockGate::new(),
         });
@@ -2832,9 +2977,15 @@ impl Tim {
     /// cleared, because it was computed from a counter that is not moving
     /// (`Shared::armed`) and is therefore still the right one the moment the
     /// clock returns.
+    ///
+    /// Any change, the registers' included: a period's end sets `UIF` even
+    /// with nobody listening. What the scheduler is told is narrower — only
+    /// a change that reaches outside the registers ends a round (see
+    /// [`Device::next_event_tick`] here) — and this is where a read may next
+    /// answer differently.
     #[must_use]
     pub fn next_event(&self) -> Option<u64> {
-        self.shared.next_event_tick()
+        self.shared.next_change_tick()
     }
 
     /// Advance to `target` ticks of this device's clock domain.
@@ -3037,6 +3188,7 @@ impl Device for Tim {
 
     fn connect(&self, port: &str, source: WireSource) -> Result<()> {
         let cfg = self.shared.cfg;
+        let mut wired = 0;
         {
             let mut links = self.shared.links.lock();
             // A pin is about to exist that no drive has reached.
@@ -3067,12 +3219,19 @@ impl Device for Tim {
                 IRQ_TRG_PIN => links.irq_trg = Some(source),
                 TRGO_PIN if matches!(cfg.variant, Variant::Basic) || cfg.channels > 0 => {
                     links.trgo = Some(source);
+                    wired |= WIRED_TRGO;
                 }
                 DMA_UP_PIN => links.dma_up = Some(source),
                 DMA_TRG_PIN if cfg.channels > 0 => links.dma_trg = Some(source),
                 _ => match (channel_pin(port), dma_pin(port)) {
-                    (Some((i, false)), _) if i < cfg.channels => links.ch[i] = Some(source),
-                    (Some((i, true)), _) if i < cfg.complementary() => links.chn[i] = Some(source),
+                    (Some((i, false)), _) if i < cfg.channels => {
+                        links.ch[i] = Some(source);
+                        wired |= WIRED_CH << i;
+                    }
+                    (Some((i, true)), _) if i < cfg.complementary() => {
+                        links.chn[i] = Some(source);
+                        wired |= WIRED_CHN << i;
+                    }
                     (_, Some(bit)) if bit.trailing_zeros() as usize <= cfg.channels => {
                         links.dma_ch[bit.trailing_zeros() as usize - 1] = Some(source);
                     }
@@ -3088,6 +3247,14 @@ impl Device for Tim {
                     }
                 },
             }
+        }
+        if wired != 0 {
+            // A level the counter moves may now reach somebody: what the
+            // scheduler is told of changes with it ([`Shared::visible`]).
+            self.shared.wired.fetch_or(wired, Ordering::Relaxed);
+            let regs = self.shared.regs.read();
+            self.shared
+                .publish(&regs, self.shared.tick.load(Ordering::Relaxed));
         }
         // Whole: the pin just connected has never been driven.
         self.shared.redrive();
@@ -3141,7 +3308,13 @@ impl Device for Tim {
         Tim::advance_to(self, tick);
     }
 
+    /// Narrower than [`Tim::next_event`]: a counter that moves nothing but
+    /// its own registers has no event here (`Shared::visible`).
     fn next_event_tick(&self) -> Option<u64> {
+        self.shared.next_event_tick()
+    }
+
+    fn next_read_change_tick(&self) -> Option<u64> {
         Tim::next_event(self)
     }
 
