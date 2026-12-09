@@ -19,6 +19,7 @@ use rsemu::core::HostObjects;
 use rsemu::core::clock::GlobalTime;
 use rsemu::core::record::Recorder;
 use rsemu::core::sched::ThreadingMode;
+use rsemu::core::sync::{Global, GlobalGuard, LockRank};
 use rsemu::host::chardev::{CharDevice, CharPort, ports};
 use rsemu::host::terminal::Terminal;
 use rsemu::machine::{Catalog, Machine, catalog};
@@ -265,6 +266,27 @@ RUN OPTIONS:
                         guest's own console is not attached to it -- one
                         keyboard, one reader; use --capture to watch what the
                         guest writes. Needs a build with `monitor`
+    --nvram <file>      Keep the cartridge's battery save in <file>. A
+                        cartridge with a battery (a SNES game's SRAM, an NES
+                        board's $6000 RAM, a Game Boy MBC's RAM and clock)
+                        keeps its save between runs: by default in
+                        <cartridge>.sav beside the image bound to `cart` (or
+                        `rom`), or <cartridge>.srm if only that exists. It is
+                        read after the build and before the first instruction,
+                        and written back when the run ends -- a Ctrl-C
+                        included -- and every five seconds while it runs, only
+                        if the game changed it. A file that does not fit the
+                        cartridge is refused before the run, so it is never
+                        overwritten. A Game Boy clock is saved after the RAM in
+                        rsemu's own layout (docs/platforms/game-boy.md) and
+                        counts only emulated time
+    --save-dir <dir>    Keep the default battery save in <dir> instead of
+                        beside the cartridge image
+    --no-nvram          Neither read nor write a battery save: the cartridge
+                        starts with a blank battery. --record-input and
+                        --replay-input imply it unless --nvram names a file,
+                        because a save is media the input log does not carry;
+                        a replay never writes one back
     -q, --quiet         Print less. A headless run prints only its summary --
                         virtual time reached, clock ticks, the state hash --
                         and not the description of the machine before it. A
@@ -588,6 +610,13 @@ struct RunArgs {
     record_input: Option<String>,
     /// Where to read one from, if `--replay-input` was given.
     replay_input: Option<String>,
+    /// `--nvram <file>`: the battery save, named outright.
+    nvram: Option<String>,
+    /// `--save-dir <dir>`: where the default battery save goes instead of
+    /// beside the cartridge.
+    save_dir: Option<String>,
+    /// `--no-nvram`: keep no battery save at all.
+    no_nvram: bool,
 }
 
 fn run(args: &[String]) -> ExitCode {
@@ -968,6 +997,15 @@ fn run(args: &[String]) -> ExitCode {
     // that list read for a different reason.
     if let Some(threshold) = parsed.spin {
         machine.arm_spin_detector(threshold);
+    }
+
+    // The cartridge's battery save, read in now: after the build and the reset
+    // it performs, before the first instruction, which is the one moment
+    // `core::nvram` calls sound. A file that does not fit is a refusal here
+    // rather than a run that ends by overwriting it.
+    if let Err(e) = open_battery(&machine, &parsed) {
+        eprintln!("rsemu: {e}");
+        return ExitCode::from(2);
     }
 
     if !parsed.quiet {
@@ -1381,6 +1419,12 @@ fn check_writable(flag: &str, path: &str) -> Result<(), String> {
 /// generation, and what a deterministic run hashes to is not something a host
 /// signal is allowed to change.
 fn interrupted(machine: &Machine) -> bool {
+    // Every loop asks this once per slice, which makes it the one cadence they
+    // all share; the battery save rides on it. A failure is said and the run
+    // goes on — the write at exit will try again and report again.
+    if let Some(Err(e)) = battery().as_mut().map(rsemu::host::nvram::Keeper::tick) {
+        eprintln!("rsemu: {e}");
+    }
     let Some(signal) = rsemu::host::signal::caught() else {
         return false;
     };
@@ -1402,6 +1446,73 @@ fn interrupted(machine: &Machine) -> bool {
     true
 }
 
+/// The run's battery saves, once [`open_battery`] has found any.
+///
+/// A static rather than a value threaded through the loops, because it has to
+/// be reached from [`finish`] and [`interrupted`], which every one of the five
+/// loops already calls with nothing but the machine. A `Global`, as every
+/// static lock in the crate is, at the machine's rank: a flush reads the
+/// cartridge, which takes the device's own lock beneath this one.
+static BATTERY: Global<Option<rsemu::host::nvram::Keeper>> =
+    Global::with_rank(LockRank::MACHINE, None);
+
+/// [`BATTERY`], held.
+fn battery() -> GlobalGuard<'static, Option<rsemu::host::nvram::Keeper>> {
+    BATTERY.lock()
+}
+
+/// Read the machine's battery saves in, if it has any and the flags keep them.
+///
+/// `--record-input` and `--replay-input` keep none unless `--nvram` names one:
+/// a save is media the log does not carry, so a recording that started from
+/// whatever file happened to be beside the image would replay against
+/// whatever it had been overwritten with. A replay never writes back.
+fn open_battery(machine: &Machine, args: &RunArgs) -> Result<(), String> {
+    use rsemu::host::nvram::{Keeper, Place};
+    if args.no_nvram || machine.battery_rams().is_empty() {
+        return Ok(());
+    }
+    let recorded = args.record_input.is_some() || args.replay_input.is_some();
+    let place = if let Some(file) = &args.nvram {
+        Place::File(file.into())
+    } else if recorded {
+        return Ok(());
+    } else if let Some((_, image)) = ["cart", "rom"]
+        .iter()
+        .find_map(|slot| args.media.iter().find(|(s, _)| s == slot))
+    {
+        Place::Beside {
+            image: image.into(),
+            dir: args.save_dir.as_ref().map(Into::into),
+        }
+    } else {
+        eprintln!(
+            "rsemu: warning: this cartridge has a battery, but no image file to name its save \
+             after; it starts blank and is not kept. Name one with --nvram <file>"
+        );
+        return Ok(());
+    };
+    let (keeper, opened) = Keeper::open(machine, &place, args.replay_input.is_none())?;
+    if !args.quiet {
+        for o in &opened {
+            match o.loaded {
+                Some(n) => eprintln!(
+                    "  battery {}: {} ({n} bytes loaded)",
+                    o.device,
+                    o.path.display()
+                ),
+                None => eprintln!(
+                    "  battery {}: {} (none yet; written once the game saves)",
+                    o.device,
+                    o.path.display()
+                ),
+            }
+        }
+    }
+    *battery() = Some(keeper);
+    Ok(())
+}
+
 /// End a run: push what the guest wrote out to the host, and report.
 ///
 /// **Every way out of a run goes through here**, including the failing ones. A
@@ -1420,6 +1531,15 @@ fn interrupted(machine: &Machine) -> bool {
 /// did not do what the user asked: the bytes are not on disk.
 fn finish(machine: &Machine, status: ExitCode) -> ExitCode {
     report_spin(machine);
+    // The battery save is the same promise as a drive, made to a cartridge: a
+    // game that saved expects to find it next time, Ctrl-C or not.
+    let status = match battery().as_mut().map(rsemu::host::nvram::Keeper::flush) {
+        Some(Err(e)) => {
+            eprintln!("rsemu: writing the battery save at exit: {e}");
+            ExitCode::FAILURE
+        }
+        _ => status,
+    };
     match machine.flush() {
         Ok(()) => status,
         Err(e) => {
@@ -3133,6 +3253,9 @@ fn parse_run(args: &[String]) -> Result<RunArgs, String> {
         scale: 1,
         record_input: None,
         replay_input: None,
+        nvram: None,
+        save_dir: None,
+        no_nvram: false,
     };
     let mut i = 0;
     while i < args.len() {
@@ -3218,6 +3341,9 @@ fn parse_run(args: &[String]) -> Result<RunArgs, String> {
             "--gdb" => return Err(String::from("--gdb needs a build with the `gdb` feature")),
             "--record-input" => out.record_input = Some(value(arg)?),
             "--replay-input" => out.replay_input = Some(value(arg)?),
+            "--nvram" => out.nvram = Some(value(arg)?),
+            "--save-dir" => out.save_dir = Some(value(arg)?),
+            "--no-nvram" => out.no_nvram = true,
             "--console" => out.console = Some(value(arg)?),
             "--headless" => out.headless = true,
             "--capture" => {
@@ -3301,6 +3427,18 @@ fn parse_run(args: &[String]) -> Result<RunArgs, String> {
     if out.machine.is_empty() {
         return Err(String::from(
             "run needs a machine; `rsemu machines` lists this build's catalog",
+        ));
+    }
+    // One place for the save, said one way: a person who typed two of these
+    // would otherwise have to guess which won.
+    if out.no_nvram && (out.nvram.is_some() || out.save_dir.is_some()) {
+        return Err(String::from(
+            "--no-nvram keeps no battery save, so --nvram and --save-dir have nothing to name",
+        ));
+    }
+    if out.nvram.is_some() && out.save_dir.is_some() {
+        return Err(String::from(
+            "--nvram names the battery save's file outright, so --save-dir has nothing to add",
         ));
     }
     // `--accel` decides the threading mode, because the two are one decision

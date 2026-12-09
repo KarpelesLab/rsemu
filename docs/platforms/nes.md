@@ -75,6 +75,19 @@ for exactly them (`ROADMAP.md` §4.2):
   **Never introduce a "dots per CPU cycle" constant** — derive from the
   dividers, or PAL is wrong the moment someone writes `3`.
 
+## Battery saves
+
+An iNES cartridge with the battery flag keeps its `$6000-$7FFF` work RAM
+between runs. `rsemu run nes-ntsc --cart game.nes` reads `game.sav` beside the
+image (or `game.srm`, if only that exists) after the build and before the
+first instruction, and writes it back when the run ends — a Ctrl-C included —
+and every five seconds while it runs, once the game has changed it. The file
+is the raw RAM image other tools keep. `--nvram <file>` names the file,
+`--save-dir <dir>` moves it, `--no-nvram` keeps none; a file of the wrong size
+is refused before the run and never overwritten. `--record-input` and
+`--replay-input` keep none unless `--nvram` names one, and a replay never
+writes it back. NROM (mapper 0) is the one board rsemu models so far.
+
 ## Validation
 
 `nestest` trace comparison, blargg's test ROMs, and AccuracyCoin. Licences and

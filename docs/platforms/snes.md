@@ -15,6 +15,22 @@ at 256 or 512 wide and 224, 239, 448 or 478 tall; `--record-audio` writes
 the S-DSP's 32 kHz stereo, resampled. Keys: the arrows, `Z` B, `X` A, `A` Y,
 `S` X, `Q` L, `W` R, Return Start, Shift Select.
 
+### Battery saves
+
+A cartridge whose header declares a battery keeps its SRAM between runs.
+`rsemu run` reads `game.sav` beside `game.sfc` (or `game.srm`, if only that
+exists) after building the machine and before the first instruction, and
+writes it back when the run ends — a Ctrl-C included — and every five
+seconds while it runs, but only once the game has changed it, so a game that
+never saves leaves no file. The file is the raw SRAM image, the same bytes
+other tools keep. `--nvram <file>` names the file outright, `--save-dir
+<dir>` moves the default one, and `--no-nvram` starts with a blank battery
+and keeps nothing. A file of the wrong size is refused before the run and
+never overwritten. `--record-input` and `--replay-input` keep no save unless
+`--nvram` names one, and a replay never writes it back: the save is media,
+which an input log does not carry. The browser page keeps the same bytes in
+IndexedDB. A battery survives every reset, power-on included.
+
 ## The board
 
 | Part | Class | Doc |
@@ -91,5 +107,5 @@ snes9x, Mesen, ares and every other emulator were **not** consulted
   the hardware does, and DMA's clock alignment is folded into fixed overheads.
 - **The two crystals do not drift.** Each is exact and nominal; real consoles'
   APU clocks run a little fast and vary.
-- **Battery SRAM is kept in snapshots, not in a `.srm` file**: a save survives
-  a snapshot, not a fresh `rsemu run`.
+- **The S-RTC clock chip** (above) is not there, so nothing beyond SRAM is in
+  a battery save.
