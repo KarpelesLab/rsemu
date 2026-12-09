@@ -106,11 +106,14 @@ export class BatteryKeeper {
       for (const r of rams) {
         const bytes = record.rams?.[r.name];
         if (!bytes) continue;
-        if (bytes.length !== r.len) {
+        // The core decides what fits: the whole save, or (for a cartridge
+        // whose save carries a clock after its RAM) the RAM alone.
+        try {
+          emu.nvramWrite(r.index, bytes);
+        } catch {
           refused.push(r.name);
           continue;
         }
-        emu.nvramWrite(r.index, bytes);
         restored.push(r.name);
       }
     }
@@ -206,13 +209,16 @@ export class BatteryKeeper {
   importFile(bytes) {
     const [first] = this.emu?.nvrams() ?? [];
     if (!first) throw new Error("this machine has no battery-backed RAM");
-    if (bytes.length !== first.len) {
+    // The core refuses a size that is not this cartridge's: its RAM, or its
+    // RAM plus the trailer (an MBC3's clock) it saves after it.
+    try {
+      this.emu.nvramWrite(first.index, bytes);
+    } catch (e) {
       throw new Error(
-        `that file is ${bytes.length} bytes and this cartridge's battery RAM is ${first.len}, ` +
-          `so it is a save for some other cartridge`,
+        `that file is ${bytes.length} bytes and this cartridge's battery save is ${first.len}, ` +
+          `so it is a save for some other cartridge (${e.message})`,
       );
     }
-    this.emu.nvramWrite(first.index, bytes);
     return this.persist(this.read());
   }
 

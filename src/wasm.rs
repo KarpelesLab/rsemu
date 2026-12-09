@@ -1606,7 +1606,8 @@ pub extern "C" fn rsemu_nvram_name(index: u32) -> usize {
     })
 }
 
-/// How many bytes battery-backed RAM `index` holds, or `0` if there is no such
+/// How many bytes battery-backed save `index` is — the RAM, plus any trailer
+/// the device keeps after it (an MBC3's clock) — or `0` if there is no such
 /// RAM. Never `0` for one that exists.
 #[unsafe(no_mangle)]
 pub extern "C" fn rsemu_nvram_len(index: u32) -> usize {
@@ -1645,7 +1646,9 @@ pub extern "C" fn rsemu_nvram_read(index: u32) -> usize {
 
 /// Replace battery-backed RAM `index` with the first `len` bytes of the input
 /// buffer. Returns `1`, or `0` with [`rsemu_error`] — and changes nothing — if
-/// there is no such RAM or `len` is not exactly its size.
+/// there is no such RAM or `len` is neither the whole save
+/// ([`rsemu_nvram_len`]) nor, for a save that carries a trailer such as an
+/// MBC3's clock, the RAM alone (which leaves the trailer as it stands).
 ///
 /// Exact, rather than truncating or padding: a save of another size is a save
 /// for another cartridge, and the page's keying is meant to make that
