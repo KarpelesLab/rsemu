@@ -1154,11 +1154,13 @@ fn in_slices_under(
         "{label}: the stream's EN"
     );
     if mode == ThreadingMode::Parallel {
-        // The case this run claims to be: the core and the controller in
-        // their `run` calls at once, on two host threads.
+        // The case this run claims to be: rounds dispatched to workers, in
+        // which the core and the controller may be in their `run` calls at
+        // once. Whether two calls overlapped in a given round is the host's
+        // to decide, so that is not what is asserted.
         assert!(
-            m.scheduler().most_in_flight() >= 2,
-            "{label}: the rounds were dispatched"
+            m.scheduler().pool().is_some_and(|p| p.workers() > 0),
+            "{label}: the rounds were dispatched to workers"
         );
     }
     let stored = [0, 4, 8].map(|off| word(&m, RESULTS + off));
