@@ -1579,7 +1579,11 @@ USART DMAMUX/clock, ULPI, OPTIGA pin, v7-M JIT, scheduler clock-change and
 timer fixes, the KVM backend through `oscall`, and the 1.95 MSRV.
 
 * **Versions.** `rsemu-float`, `-core`, `-ir` and `-bus`, already published
-  at 0.1.0, are at **0.1.1**; the other 40 are at **0.1.0**.
+  at 0.1.0, are at **0.1.1**, and so is `rsemu-cpu-arm`; the other 39 are at
+  **0.1.0**. `rsemu-cpu-arm` 0.1.0 excluded `src/v7m/liftdiff.rs` from its
+  package although `test-support` declares it (rsemu-dev-stm32's firewall
+  tests run through it); 0.1.1 ships it, and its semver check was off for
+  that one release because the broken 0.1.0 could not serve as a baseline.
   `rsemu-cpu-arm` and `rsemu-dev-stm32` ask for `rsemu-core = "0.1.1"`, whose
   API (the space's aliasing and forwarding passages) they use.
 * **Order as executed**: `crates.toml`'s, as a topological order over normal
