@@ -155,3 +155,31 @@ fn a_forced_map_wins() {
     assert_eq!(image.header().map, MapMode::HiRom);
     assert_eq!(MapMode::HiRom.name(), "hirom");
 }
+
+#[test]
+fn battery_sram_is_published_for_a_front_end_and_plain_sram_is_not() {
+    // Type 2 is ROM+RAM+battery: the SRAM is the player's save.
+    let cart = SnesCart::new(Image::parse(&marked(MapMode::LoRom, 0x8_0000, 2, 1), None).unwrap());
+    let export = Device::export(&cart, ExportId::BATTERY_RAM).expect("a battery save");
+    let ram = BatteryRam::from_export(&export).expect("carries a BatteryRam");
+    assert_eq!(ram.len(), 2 * 1024);
+    write(&cart, 0x70_0005, 0x3C).unwrap();
+    assert_eq!(ram.read().unwrap()[5], 0x3C, "the cells the guest wrote");
+    let mut image = vec![0u8; 2 * 1024];
+    image[0x123] = 0xC3;
+    ram.write(&image).unwrap();
+    assert_eq!(
+        read(&cart, 0x70_0123).unwrap(),
+        0xC3,
+        "and the guest sees a written save"
+    );
+    assert!(Device::export(&cart, ExportId::ENTROPY_METER).is_none());
+
+    // Type 1 is ROM+RAM with no battery: a power cycle clears it, so it is no
+    // save and nothing is published.
+    let plain = SnesCart::new(Image::parse(&marked(MapMode::LoRom, 0x8_0000, 1, 1), None).unwrap());
+    assert!(Device::export(&plain, ExportId::BATTERY_RAM).is_none());
+    // Nor for a cartridge with no RAM at all.
+    let bare = SnesCart::new(Image::parse(&marked(MapMode::LoRom, 0x8_0000, 0, 0), None).unwrap());
+    assert!(Device::export(&bare, ExportId::BATTERY_RAM).is_none());
+}

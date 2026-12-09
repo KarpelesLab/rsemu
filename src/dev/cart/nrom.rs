@@ -58,8 +58,11 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::core::device::{Device, DeviceClass, PropertySpec, RealizeCtx, ResetKind};
+use crate::core::device::{
+    Device, DeviceClass, Export, ExportId, PropertySpec, RealizeCtx, ResetKind,
+};
 use crate::core::error::{Error, Result};
+use crate::core::nvram::BatteryRam;
 use crate::core::props::{Props, ValueKind};
 use crate::core::space::{AddressSpace, Mapping, MappingId, RamStore, Region, RegionRef, RomWrite};
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
@@ -136,6 +139,9 @@ pub struct Nrom {
     chr_window: RegionRef,
     /// `$6000-$7FFF`, if the board has any work RAM.
     work_ram_window: Option<RegionRef>,
+    /// That work RAM as a front end keeps it between runs, when the header's
+    /// battery bit says it survives a power cycle ([`ExportId::BATTERY_RAM`]).
+    battery: Option<Arc<BatteryRam>>,
     /// The extra 2 KiB a four-screen board carries. Genuinely cartridge state.
     vram: Option<Arc<RamStore>>,
     /// That same VRAM as a mappable region, so a machine file can place it.
@@ -209,6 +215,11 @@ impl Nrom {
             }
         };
 
+        let battery = cart
+            .work_ram()
+            .filter(|_| cart.battery())
+            .and_then(|ram| BatteryRam::new(Arc::clone(ram)));
+
         let vram = if cart.mirroring().needs_cartridge_vram() {
             Some(Arc::new(RamStore::new(CIRAM_LEN)))
         } else {
@@ -230,6 +241,7 @@ impl Nrom {
             prg_window,
             chr_window,
             work_ram_window,
+            battery,
             vram,
             vram_region,
             ciram,
@@ -540,6 +552,10 @@ impl Device for Nrom {
             "nametables" => Some(Arc::clone(&self.nametables)),
             _ => None,
         }
+    }
+
+    fn export(&self, which: ExportId) -> Option<Export> {
+        self.battery.as_ref()?.answer(which)
     }
 
     fn reset(&self, kind: ResetKind) {

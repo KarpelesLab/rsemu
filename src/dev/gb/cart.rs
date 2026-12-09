@@ -58,8 +58,11 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
-use crate::core::device::{Device, DeviceClass, PropertySpec, RealizeCtx, ResetKind};
+use crate::core::device::{
+    Device, DeviceClass, Export, ExportId, PropertySpec, RealizeCtx, ResetKind,
+};
 use crate::core::error::{BusError, Error, Result};
+use crate::core::nvram::BatteryRam;
 use crate::core::props::{Props, ValueKind};
 use crate::core::sched::{AccessKind, LazyHandle};
 use crate::core::space::{
@@ -646,6 +649,12 @@ pub struct GbCart {
     shared: Arc<Shared>,
     rom_region: RegionRef,
     ram_region: RegionRef,
+    /// The external RAM as a front end keeps it between runs, when the
+    /// cartridge type says a battery backs it ([`ExportId::BATTERY_RAM`]).
+    /// The RAM only: an MBC3's clock registers are not in it, because the
+    /// `.sav` layout other tools append them in is a convention, not the
+    /// cartridge's.
+    battery: Option<Arc<BatteryRam>>,
 }
 
 impl fmt::Debug for GbCart {
@@ -662,6 +671,10 @@ impl GbCart {
     pub fn new(cart: Cartridge) -> GbCart {
         let rom = Arc::new(RomStore::new(cart.bytes.to_vec()));
         let ram = (cart.ram_len > 0).then(|| Arc::new(RamStore::new(cart.ram_len)));
+        let battery = ram
+            .as_ref()
+            .filter(|_| cart.kind.battery)
+            .and_then(|r| BatteryRam::new(Arc::clone(r)));
         let ram_enabled = cart.kind.ram_always_enabled();
         let shared = Arc::new(Shared {
             cart,
@@ -694,6 +707,7 @@ impl GbCart {
             shared,
             rom_region,
             ram_region,
+            battery,
         }
     }
 
@@ -996,6 +1010,10 @@ impl Device for GbCart {
             RAM_REGION => Some(Arc::clone(&self.ram_region)),
             _ => None,
         }
+    }
+
+    fn export(&self, which: ExportId) -> Option<Export> {
+        self.battery.as_ref()?.answer(which)
     }
 
     fn reset(&self, kind: ResetKind) {

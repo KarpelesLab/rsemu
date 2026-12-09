@@ -245,6 +245,25 @@ fn a_cartridge_with_ram_and_no_controller_has_nothing_to_enable_it_with() {
 }
 
 #[test]
+fn battery_ram_is_published_for_a_front_end_and_plain_ram_is_not() {
+    use crate::core::device::ExportId;
+    use crate::core::nvram::BatteryRam;
+    let cart = banked_cart(4, 0x03, 0x02); // MBC1+RAM+battery, 8 KiB
+    let export = Device::export(&cart, ExportId::BATTERY_RAM).expect("a battery save");
+    let ram = BatteryRam::from_export(&export).expect("carries a BatteryRam");
+    assert_eq!(ram.len(), 8 * 1024);
+    cart.poke_ram(0x42, 0x99);
+    assert_eq!(ram.read().expect("readable")[0x42], 0x99);
+    let mut save = vec![0u8; 8 * 1024];
+    save[7] = 0x77;
+    ram.write(&save).expect("same size");
+    assert_eq!(cart.peek_ram(7), Some(0x77));
+
+    // $02 is MBC1+RAM with no battery.
+    assert!(Device::export(&banked_cart(4, 0x02, 0x02), ExportId::BATTERY_RAM).is_none());
+}
+
+#[test]
 fn the_mbc3_clock_counts_its_own_crystals_ticks() {
     // $10 is MBC3 with RAM, a battery and the timer.
     let cart = banked_cart(4, 0x10, 0x02);

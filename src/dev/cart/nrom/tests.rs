@@ -431,6 +431,24 @@ fn a_cold_reset_clears_volatile_ram_but_not_a_battery() {
     assert_eq!(work.read_u8(0).expect("in range"), 0x00);
 }
 
+#[test]
+fn battery_work_ram_is_published_for_a_front_end() {
+    let nrom = board(1, 0, 0x02);
+    let export = Device::export(&nrom, ExportId::BATTERY_RAM).expect("a battery save");
+    let ram = BatteryRam::from_export(&export).expect("carries a BatteryRam");
+    let work = nrom.cartridge().work_ram().expect("work ram").clone();
+    assert_eq!(ram.len(), work.len());
+    work.write_u8(0x10, 0x5a).expect("in range");
+    assert_eq!(ram.read().expect("readable")[0x10], 0x5a);
+    let mut save = vec![0u8; work.len() as usize];
+    save[0x1fff] = 0xa5;
+    ram.write(&save).expect("same size");
+    assert_eq!(work.read_u8(0x1fff).expect("in range"), 0xa5);
+
+    // Work RAM a power cycle clears is not a save.
+    assert!(Device::export(&board(1, 0, 0x00), ExportId::BATTERY_RAM).is_none());
+}
+
 fn snapshot(nrom: &Nrom) -> Vec<u8> {
     let mut shape = MachineShape::new();
     shape.add_device("cart", CLASS_NAME).expect("unique path");

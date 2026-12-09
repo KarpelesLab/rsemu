@@ -57,8 +57,11 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
-use crate::core::device::{Device, DeviceClass, PropertySpec, RealizeCtx, ResetKind};
+use crate::core::device::{
+    Device, DeviceClass, Export, ExportId, PropertySpec, RealizeCtx, ResetKind,
+};
 use crate::core::error::{BusError, Error, Result};
+use crate::core::nvram::BatteryRam;
 use crate::core::props::{Props, ValueKind};
 use crate::core::space::{
     AccessConstraints, MemAttrs, MemOps, MemResult, RamStore, Region as MmioRegion, RegionRef,
@@ -407,6 +410,9 @@ fn decode(map: MapMode, addr: u32, rom_len: u64, sram_len: u64) -> Target {
 pub struct SnesCart {
     image: Image,
     sram: Option<Arc<RamStore>>,
+    /// The same SRAM as a front end keeps it between runs, when the type byte
+    /// says there is a battery behind it ([`ExportId::BATTERY_RAM`]).
+    battery: Option<Arc<BatteryRam>>,
     bus: Arc<Bus>,
     region: RegionRef,
 }
@@ -493,9 +499,14 @@ impl SnesCart {
             BUS_SIZE,
             Arc::clone(&bus) as Arc<dyn MemOps>,
         ));
+        let battery = sram
+            .as_ref()
+            .filter(|_| image.header.battery)
+            .and_then(|s| BatteryRam::new(Arc::clone(s)));
         SnesCart {
             image,
             sram,
+            battery,
             bus,
             region,
         }
@@ -581,6 +592,10 @@ impl Device for SnesCart {
 
     fn region(&self, name: &str) -> Option<RegionRef> {
         matches!(name, "" | BUS_REGION).then(|| Arc::clone(&self.region))
+    }
+
+    fn export(&self, which: ExportId) -> Option<Export> {
+        self.battery.as_ref()?.answer(which)
     }
 
     fn reset(&self, kind: ResetKind) {
