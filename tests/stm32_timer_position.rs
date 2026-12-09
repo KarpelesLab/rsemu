@@ -71,6 +71,9 @@ const RESULTS: u32 = 0x2000_0100;
 /// Where the DMA stream would put a word, if it were ever asked for one.
 const DMA_BUFFER: u32 = 0x2000_1000;
 const TIM2: u32 = 0x4000_0000;
+/// `stm32f407`'s TIM1 (RM0090 Table 1), whose `TRGO` that board wires to
+/// `TIM2`'s `ITR0`.
+const TIM1: u32 = 0x4001_0000;
 const SYSTICK: u32 = 0xe000_e010;
 const NVIC_ISER0: u32 = 0xe000_e100;
 const WWDG: u32 = 0x4000_2c00;
@@ -83,6 +86,8 @@ const TIM2_VECTOR: usize = 16 + 28;
 
 // TIMx register offsets.
 const CR1: u16 = 0x00;
+const CR2: u16 = 0x04;
+const SMCR: u16 = 0x08;
 const DIER: u16 = 0x0c;
 const SR: u16 = 0x10;
 const EGR: u16 = 0x14;
@@ -944,7 +949,20 @@ fn tally_handler() -> Vec<u16> {
 ///
 /// Each of the three writes is the instruction after a `SYST_CVR` read, so
 /// the cycles between two readings are the cycles between their writes.
-fn slices_program(board: &Board, dma: Dma, burn: u32, gate: Option<(u32, u32)>) -> Vec<u8> {
+///
+/// With [`Start::Trigger`] the `CEN` write goes to `TIM1` instead, whose
+/// `TRGO` starts `TIM2`, and there is no gate.
+fn slices_program(
+    board: &Board,
+    dma: Dma,
+    burn: u32,
+    gate: Option<(u32, u32)>,
+    start: Start,
+) -> Vec<u8> {
+    assert!(
+        gate.is_none() || start == Start::Cen,
+        "r7 is one or the other"
+    );
     image(&tally_handler(), |code| {
         prologue(code, board, dma, 0, PERIOD - 1);
         interrupts(code, 1 << 0);
@@ -953,11 +971,22 @@ fn slices_program(board: &Board, dma: Dma, burn: u32, gate: Option<(u32, u32)>) 
         code.code(&[0x4637]); // mov r7, r6
         code.movs(2, 1);
         code.code(&[0x4397]); // bics r7, r2
+        let starter = match start {
+            Start::Cen => 0,
+            Start::Trigger => {
+                // TIM2_SMCR: TS = 000 (ITR0), SMS = 110 (trigger mode).
+                code.poke(0, SMCR, 0b110);
+                // TIM1_CR2: MMS = 001, TRGO is CNT_EN.
+                code.mov32(7, TIM1);
+                code.poke(7, CR2, 0b001 << 4);
+                7
+            }
+        };
         code.burn(burn);
         code.movs(2, 1);
         code.mov32(3, RESULTS);
         code.ldr(4, 1, 8);
-        code.str(2, 0, CR1);
+        code.str(2, starter, CR1);
         code.str(4, 3, 0);
         if let Some((off, on)) = gate {
             code.burn(off);
@@ -978,6 +1007,19 @@ fn slices_program(board: &Board, dma: Dma, burn: u32, gate: Option<(u32, u32)>) 
         // four, so -6 bytes is 0x7fd).
         code.code(&[0xbf30, 0xe7fd]);
     })
+}
+
+/// What starts `TIM2` counting in [`slices_program`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Start {
+    /// The core writes `TIM2_CR1.CEN`.
+    Cen,
+    /// The core writes `TIM1_CR1.CEN`, with `TIM1_CR2.MMS = 001` (`TRGO` is
+    /// the counter enable, `CNT_EN`) and `TIM2` a slave in trigger mode on
+    /// `ITR0` (`SMCR.SMS = 110`: the counter starts at a rising edge of
+    /// `TRGI`); RM0090 §17.4.2, §18.4.2 and §18.4.3. `TRGO` reaches `TIM2`
+    /// on a wire, not as an access.
+    Trigger,
 }
 
 /// What an embedder sees between two `run_for` calls.
@@ -1199,13 +1241,13 @@ fn same_program(board: &Board, runs: &[(Run, (u64, u32))]) {
 fn a_timer_started_by_a_write_counts_from_it_in_short_slices() {
     for board in one_to_one() {
         let burn = board.round() * 3 / 8;
-        let image = slices_program(board, Dma::Off, burn, None);
+        let image = slices_program(board, Dma::Off, burn, None, Start::Cen);
         let alone = in_slices(board, Dma::Off, image, 5_000, 5_000);
         check_samples(&alone, alone.start(), None);
         let control = lateness(&alone, None);
         let mut runs = Vec::new();
         for (quantum, slice) in [(5_000, 5_000), (1_000_000, 5_000), (1_000_000, 3_000_000)] {
-            let image = slices_program(board, Dma::Waiting, burn, None);
+            let image = slices_program(board, Dma::Waiting, burn, None, Start::Cen);
             let run = in_slices(board, Dma::Waiting, image, quantum, slice);
             let late = lateness(&run, None);
             assert_eq!(
@@ -1231,10 +1273,8 @@ fn a_timer_started_by_a_write_counts_from_it_in_short_slices() {
 /// five-microsecond quantum, in the same slices at a millisecond one, and
 /// in one call.
 ///
-/// No stream is enabled, so the core has its crystal to itself. The gate
-/// reaches the timer through a wire from `st.rcc`, which carries no
-/// requester: on a shared crystal the timer cannot tell where the write
-/// that moved it was made, and takes the edge where the round began.
+/// No stream is enabled, so the core has its crystal to itself; the next
+/// test is the same with one.
 #[test]
 fn a_timer_without_its_clock_stands_still_and_goes_on() {
     // The F407 board wires no peripheral's clock gate but the USB cores'
@@ -1245,7 +1285,7 @@ fn a_timer_without_its_clock_stands_still_and_goes_on() {
         let gate = Some((board.round() / 48, board.round() / 20));
         let mut runs = Vec::new();
         for (quantum, slice) in [(5_000, 5_000), (1_000_000, 5_000), (1_000_000, 3_000_000)] {
-            let image = slices_program(board, Dma::Off, burn, gate);
+            let image = slices_program(board, Dma::Off, burn, gate, Start::Cen);
             let run = in_slices(board, Dma::Off, image, quantum, slice);
             let start = runs
                 .first()
@@ -1253,6 +1293,76 @@ fn a_timer_without_its_clock_stands_still_and_goes_on() {
             let gap = run.gate();
             check_samples(&run, start, Some(gap));
             let late = lateness(&run, Some(gap));
+            runs.push((run, late));
+        }
+        same_program(board, &runs);
+    }
+}
+
+/// The same timer with a DMA stream waiting: the clock gate's two edges
+/// reach the timer on a wire from `st.rcc`, which carries no requester, and
+/// on the crystal the stream makes a shared one they used to land where the
+/// round began (`LazyHandle::input_tick` now says where the `RCC` write
+/// stands). Each run is held to the arithmetic at every slice, and to the
+/// core-alone control by how late the handler runs after its update.
+#[test]
+fn a_timer_without_its_clock_stands_still_with_a_stream_waiting() {
+    for board in one_to_one().filter(|b| b.name != "stm32f407") {
+        let burn = board.round() * 3 / 8;
+        let gate = Some((board.round() / 48, board.round() / 20));
+        let image = slices_program(board, Dma::Off, burn, gate, Start::Cen);
+        let alone = in_slices(board, Dma::Off, image, 5_000, 5_000);
+        let gap = alone.gate();
+        check_samples(&alone, alone.start(), Some(gap));
+        let control = lateness(&alone, Some(gap));
+        let mut runs = Vec::new();
+        for (quantum, slice) in [(5_000, 5_000), (1_000_000, 5_000), (1_000_000, 3_000_000)] {
+            let image = slices_program(board, Dma::Waiting, burn, gate, Start::Cen);
+            let run = in_slices(board, Dma::Waiting, image, quantum, slice);
+            let gap = run.gate();
+            let late = lateness(&run, Some(gap));
+            assert_eq!(
+                late, control,
+                "{}: the handler as late after its update as in {}",
+                run.label, alone.label
+            );
+            let start = runs
+                .first()
+                .map_or_else(|| run.start(), |(r, _): &(Run, _)| r.start());
+            check_samples(&run, start, Some(gap));
+            runs.push((run, late));
+        }
+        same_program(board, &runs);
+    }
+}
+
+/// A timer started by another timer's `TRGO` on its `ITR0` counts from the
+/// write that started the master, with a DMA stream waiting as without one:
+/// the trigger reaches the slave on a wire, as the clock gate does, and
+/// used to land where the round began (`LazyHandle::input_tick`). Only
+/// `stm32f407` wires `TIM1`'s `TRGO` to `TIM2`.
+#[test]
+fn a_timer_triggered_by_another_counts_from_the_write_with_a_stream_waiting() {
+    for board in one_to_one().filter(|b| b.name == "stm32f407") {
+        let burn = board.round() * 3 / 8;
+        let image = slices_program(board, Dma::Off, burn, None, Start::Trigger);
+        let alone = in_slices(board, Dma::Off, image, 5_000, 5_000);
+        check_samples(&alone, alone.start(), None);
+        let control = lateness(&alone, None);
+        let mut runs = Vec::new();
+        for (quantum, slice) in [(5_000, 5_000), (1_000_000, 5_000), (1_000_000, 3_000_000)] {
+            let image = slices_program(board, Dma::Waiting, burn, None, Start::Trigger);
+            let run = in_slices(board, Dma::Waiting, image, quantum, slice);
+            let late = lateness(&run, None);
+            assert_eq!(
+                late, control,
+                "{}: the handler as late after its update as in {}",
+                run.label, alone.label
+            );
+            let start = runs
+                .first()
+                .map_or_else(|| run.start(), |(r, _): &(Run, _)| r.start());
+            check_samples(&run, start, None);
             runs.push((run, late));
         }
         same_program(board, &runs);

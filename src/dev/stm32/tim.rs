@@ -222,8 +222,9 @@
 //! in a burst of the ticks it missed. The timer is brought to each edge of
 //! the pin before the level changes ([`Gated::gate_enable`]), so the count
 //! stops and resumes on the cycle of the `RCC` write — on a crystal the core
-//! has to itself. On one it shares, the edge lands where the round began:
-//! a wire carries no requester to place it by.
+//! shares as well: a wire carries no requester, and the edge is placed by
+//! [`LazyHandle::input_tick`] instead, as an edge on `ti`, `etr` or `itr`
+//! is.
 //!
 //! # Sources
 //!
@@ -1643,8 +1644,9 @@ impl Shared {
     /// A pin's net has delivered a new level.
     fn input_changed(&self, which: Input, level: bool) {
         // Catch the counter up first: a capture latches `CNT` as it is at the
-        // instant of the edge, not as it was when the last quantum ended.
-        self.sync_marked();
+        // instant of the edge, not as it was when the last quantum ended —
+        // and a trigger starts the count there.
+        self.sync_input();
         {
             let mut regs = self.regs.write();
             let now = self.tick.load(Ordering::Relaxed);
@@ -2440,6 +2442,36 @@ impl Shared {
     /// settle at — a wire's sink: the catch-up and its note in one.
     fn sync_marked(&self) {
         self.lazy.sync_marked(self.tick.load(Ordering::Relaxed));
+    }
+
+    /// [`Shared::sync_marked`] for a level a wire has just delivered, and
+    /// then the timer brought to where that level was driven
+    /// ([`LazyHandle::input_tick`]) when catch-up stopped short of it.
+    ///
+    /// On a crystal the writer has to itself catch-up already put the timer
+    /// there and this adds nothing. On one it shares with another runnable
+    /// — a DMA stream enabled — catch-up leaves the timer where the round
+    /// began, and an edge applied from there (`TIMxEN` from `st.rcc`,
+    /// another timer's `TRGO` on `itr`) stopped or started the count up to
+    /// a round early. The wire carries no requester, so this is the one
+    /// way to place it: the scheduler names the runnable inside its `run`
+    /// call. Going there is the concession the module's *Where an access
+    /// happens* makes for a guest access, for the same reason.
+    ///
+    /// Not when the timer is out of its slot ([`LazyLink::target`] is
+    /// `None`): its own catch-up is running further up the stack — a `TRGO`
+    /// ring coming back to it — and it is answered where it stands, as an
+    /// access would be.
+    fn sync_input(&self) {
+        self.sync_marked();
+        if self.lazy.target().is_none() {
+            return;
+        }
+        let Some(handle) = self.lazy.handle() else {
+            return;
+        };
+        let at = handle.input_tick();
+        drop(self.place(None, at));
     }
 
     /// The absolute tick of the next event, as the scheduler is told it.
@@ -3370,12 +3402,11 @@ impl Gated for Shared {
     /// the core that wrote `RCC_xxENR` would not look at the timer's event
     /// again before the end of its round.
     ///
-    /// Where the edge falls is where catch-up takes the timer: the writing
-    /// core's position when the core has its crystal to itself. On a
-    /// crystal it shares (a DMA stream enabled) that is where the round
-    /// began, as for an input on `itr`: the level arrives on a wire, which
-    /// carries no requester, so there is nobody to ask
-    /// [`LazyLink::accessor_tick`] about.
+    /// The edge falls where the writing core stands: catch-up takes the
+    /// timer there when the core has its crystal to itself, and on a crystal
+    /// it shares (a DMA stream enabled) [`Shared::sync_input`] does, from
+    /// [`LazyHandle::input_tick`] — the level arrives on a wire, which
+    /// carries no requester to ask [`LazyLink::accessor_tick`] about.
     fn gate_enable(&self, high: bool) {
         if self.gate.clocked() == high {
             // Not an edge — a board's first drive of a pin it drew, or RCC
@@ -3383,7 +3414,7 @@ impl Gated for Shared {
             self.gate.set_enable(high);
             return;
         }
-        self.sync_marked();
+        self.sync_input();
         {
             // `quiet`: the pins are functions of registers this leaves
             // alone ([`Shared::levels`]), so a drive has nothing to do.
