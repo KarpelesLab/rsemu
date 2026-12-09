@@ -95,7 +95,12 @@
 //!
 //! Every lazily advanced device that asks the gate how to advance is also
 //! caught up *before* either level moves ([`Gated::gate_edge`]): the ticks
-//! before the edge go by the level they had.
+//! before the edge go by the level they had. [`tim`](super::tim) does it in
+//! [`Gated::gate_enable`] and [`Gated::gate_reset_level`] instead, which say
+//! which level moved and to what: in a dispatched round it records the edge
+//! for its catch-up to reach rather than moving to the writer, and so reads
+//! the levels at its own tick from what it holds, while the gate's pins hold
+//! the latest.
 //!
 //! # Why the level is not serialized
 //!
@@ -203,6 +208,13 @@ impl ClockGate {
     fn take_reset(&self, high: bool) -> bool {
         !self.in_reset.swap(high, Ordering::Relaxed) && high
     }
+
+    /// Record `reset`'s level and nothing else — for a device that overrides
+    /// [`Gated::gate_reset_level`] and resets itself when it reaches the
+    /// edge.
+    pub fn set_reset(&self, high: bool) {
+        self.in_reset.store(high, Ordering::Relaxed);
+    }
 }
 
 /// A device whose register block is gated by [`ClockGate`].
@@ -231,6 +243,20 @@ pub trait Gated: Send + Sync {
     /// next event moved.
     fn gate_enable(&self, high: bool) {
         self.clock_gate().set_enable(high);
+    }
+
+    /// `RCC_xxRSTR`'s bit was driven to `high`: record it, and on its rising
+    /// edge reset the block ([`gate_reset`](Gated::gate_reset)).
+    ///
+    /// Called with no lock held, for every level the wire delivers. The
+    /// default is all a register block needs. A device that places the edge
+    /// itself — `st.tim` records one that arrives ahead of it and resets
+    /// when its catch-up reaches the tick — overrides it, records the level
+    /// with [`ClockGate::set_reset`], and sees the falling edge too.
+    fn gate_reset_level(&self, high: bool) {
+        if self.clock_gate().take_reset(high) {
+            self.gate_reset();
+        }
     }
 
     /// One of the two levels is about to change — `enable` either way, or
@@ -299,11 +325,7 @@ impl WireSink for GatePin {
         }
         match self.which {
             Input::Enable => owner.gate_enable(high),
-            Input::Reset => {
-                if owner.clock_gate().take_reset(high) {
-                    owner.gate_reset();
-                }
-            }
+            Input::Reset => owner.gate_reset_level(high),
         }
     }
 }

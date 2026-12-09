@@ -60,6 +60,7 @@
 ))]
 
 use rsemu::core::clock::GlobalTime;
+use rsemu::core::sched::ThreadingMode;
 use rsemu::core::space::MemAttrs;
 use rsemu::core::value::Width;
 use rsemu::machine::{Machine, catalog};
@@ -1086,16 +1087,41 @@ impl Run {
 /// does: `run_for(slice_ns)` again and again, looking at the board between
 /// calls, until three milliseconds have passed.
 fn in_slices(board: &Board, dma: Dma, image: Vec<u8>, quantum_ns: u64, slice_ns: u64) -> Run {
+    in_slices_under(
+        board,
+        dma,
+        image,
+        quantum_ns,
+        slice_ns,
+        ThreadingMode::Deterministic,
+    )
+}
+
+/// [`in_slices`] with the rounds run under `mode`.
+fn in_slices_under(
+    board: &Board,
+    dma: Dma,
+    image: Vec<u8>,
+    quantum_ns: u64,
+    slice_ns: u64,
+    mode: ThreadingMode,
+) -> Run {
     const MICROS: u64 = 3_000;
     let entry = catalog::machine(board.name).expect("this build ships the board");
     let mut options = catalog::build_options().expect("the catalog agrees with itself");
     options.realize.media.insert("firmware", image);
     options.realize.scheduler.quantum = GlobalTime::from_nanos(quantum_ns);
+    options.realize.threading = Some(mode);
+    if mode == ThreadingMode::Parallel {
+        // Workers, so that the core and the DMA controller really execute
+        // at once: with none, a dispatched round runs its jobs inline.
+        options.realize.scheduler.workers = 2;
+    }
     let registry = catalog::registry().expect("a registry");
     let mut m = rsemu::machine::build(entry.name, entry.source, &registry, &options)
         .unwrap_or_else(|e| panic!("{} does not realize: {e}", board.name));
     let label = format!(
-        "{}, {dma:?}, quantum {quantum_ns} ns, slices of {slice_ns} ns",
+        "{}, {dma:?}, {mode:?}, quantum {quantum_ns} ns, slices of {slice_ns} ns",
         board.name
     );
     let mut samples = Vec::new();
@@ -1127,6 +1153,14 @@ fn in_slices(board: &Board, dma: Dma, image: Vec<u8>, quantum_ns: u64, slice_ns:
         u32::from(dma == Dma::Waiting),
         "{label}: the stream's EN"
     );
+    if mode == ThreadingMode::Parallel {
+        // The case this run claims to be: the core and the controller in
+        // their `run` calls at once, on two host threads.
+        assert!(
+            m.scheduler().most_in_flight() >= 2,
+            "{label}: the rounds were dispatched"
+        );
+    }
     let stored = [0, 4, 8].map(|off| word(&m, RESULTS + off));
     Run {
         label,
@@ -1363,6 +1397,58 @@ fn a_timer_triggered_by_another_counts_from_the_write_with_a_stream_waiting() {
                 .first()
                 .map_or_else(|| run.start(), |(r, _): &(Run, _)| r.start());
             check_samples(&run, start, None);
+            runs.push((run, late));
+        }
+        same_program(board, &runs);
+    }
+}
+
+/// The clock gate's two edges and the trigger, with a stream waiting, in
+/// **dispatched** rounds ([`ThreadingMode::Parallel`]): the core and the
+/// DMA controller execute at once, so the timer may not be carried to where
+/// the `RCC` or `TIM1` write stands — the controller could be executing the
+/// start of the round at that instant. The edge is recorded at that tick
+/// (`LazyHandle::input_tick`) and applied when the timer's catch-up passes
+/// it. Each run is held to the arithmetic at every slice and to the
+/// deterministic core-alone control by how late the handler runs.
+#[test]
+fn gate_and_trigger_edges_land_on_their_writes_in_dispatched_rounds() {
+    for board in one_to_one() {
+        let burn = board.round() * 3 / 8;
+        // The F407 board draws no clock gate for TIM2, but it is the one
+        // that wires TIM1's TRGO to TIM2's ITR0.
+        let (gate, start) = if board.name == "stm32f407" {
+            (None, Start::Trigger)
+        } else {
+            (Some((board.round() / 48, board.round() / 20)), Start::Cen)
+        };
+        let image = slices_program(board, Dma::Off, burn, gate, start);
+        let alone = in_slices(board, Dma::Off, image, 5_000, 5_000);
+        let gap = gate.map(|_| alone.gate());
+        check_samples(&alone, alone.start(), gap);
+        let control = lateness(&alone, gap);
+        let mut runs = Vec::new();
+        for (quantum, slice) in [(5_000, 5_000), (1_000_000, 5_000), (1_000_000, 3_000_000)] {
+            let image = slices_program(board, Dma::Waiting, burn, gate, start);
+            let run = in_slices_under(
+                board,
+                Dma::Waiting,
+                image,
+                quantum,
+                slice,
+                ThreadingMode::Parallel,
+            );
+            let gap = gate.map(|_| run.gate());
+            let late = lateness(&run, gap);
+            assert_eq!(
+                late, control,
+                "{}: the handler as late after its update as in {}",
+                run.label, alone.label
+            );
+            let start = runs
+                .first()
+                .map_or_else(|| run.start(), |(r, _): &(Run, _)| r.start());
+            check_samples(&run, start, gap);
             runs.push((run, late));
         }
         same_program(board, &runs);

@@ -226,6 +226,14 @@
 //! [`LazyHandle::input_tick`] instead, as an edge on `ti`, `etr` or `itr`
 //! is.
 //!
+//! In a dispatched round the timer is not taken there — the DMA controller
+//! on the same crystal may be executing the start of the round at that
+//! instant — and the edge is **recorded** at that tick instead, then applied
+//! when the timer's own catch-up reaches it, which comes out exactly as
+//! though it had been taken there (`Shared::take_input`). A recorded edge
+//! is part of the snapshot: the core may stand a little ahead of its
+//! crystal when a round closes.
+//!
 //! # Sources
 //!
 //! ST **RM0090** rev 21: §16 ("Advanced-control timers TIM1 and TIM8"), §17
@@ -253,7 +261,7 @@ use crate::core::props::{Props, ValueKind};
 use crate::core::sched::{LazyHandle, LazyLink};
 use crate::core::space::{AccessConstraints, MemAttrs, MemOps, MemResult, Region, RegionRef};
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
-use crate::core::sync::{AtomicU32, AtomicU64, LockRank, Mutex, MutexGuard, Ordering};
+use crate::core::sync::{AtomicU8, AtomicU32, AtomicU64, LockRank, Mutex, MutexGuard, Ordering};
 use crate::core::value::{Endian, Width};
 use crate::core::wire::{FanIn, Level, Resolve, WireId, WireSink, WireSource};
 use crate::dev::stm32::gate::{self, ClockGate, Gated};
@@ -267,7 +275,9 @@ const CLASS_NAME: &str = "st.tim";
 ///
 /// Version 2 added the input side: the filters' raw and pending levels, the
 /// capture prescalers, `ITRx`, `TRGI`, `OR1`/`OR2` and `DMAR`'s burst index.
-const STATE_VERSION: u32 = 2;
+/// Version 3 added the input edges recorded and not yet reached
+/// ([`DeferredEdges`]).
+const STATE_VERSION: u32 = 3;
 
 /// How many bytes the register block occupies: `CR1` through `OR2`.
 ///
@@ -870,6 +880,159 @@ struct Regs {
     /// pulses, so losing one loses a count. A caller that advances straight
     /// across several periods must still deliver every one of them.
     trgo_pulses: u32,
+
+    /// Input edges driven at ticks the timer has not reached yet.
+    deferred: DeferredEdges,
+}
+
+/// Which input a [`Deferred`] edge is on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Edge {
+    /// One of the timer's own input pins.
+    Pin(Input),
+    /// `RCC_xxENR`'s `TIMxEN` ([`gate`]).
+    Enable,
+    /// `RCC_xxRSTR`'s `TIMxRST`.
+    Reset,
+}
+
+impl Edge {
+    /// The number a snapshot knows this input by.
+    fn code(self) -> u32 {
+        match self {
+            Edge::Pin(pin) => pin.line(),
+            Edge::Enable => EDGE_ENABLE,
+            Edge::Reset => EDGE_RESET,
+        }
+    }
+
+    /// [`Edge::code`] read back, if it names an input.
+    fn from_code(code: u32) -> Option<Edge> {
+        let ti = MAX_CHANNELS as u32;
+        let itr = ti + 1;
+        match code {
+            c if c < ti => Some(Edge::Pin(Input::Ti(c as usize))),
+            c if c == ti => Some(Edge::Pin(Input::Etr)),
+            c if c >= itr && c < itr + ITR_INPUTS as u32 => {
+                Some(Edge::Pin(Input::Itr((c - itr) as usize)))
+            }
+            EDGE_ENABLE => Some(Edge::Enable),
+            EDGE_RESET => Some(Edge::Reset),
+            _ => None,
+        }
+    }
+}
+
+/// [`Edge::Enable`]'s snapshot code: past every pin's [`Input::line`].
+const EDGE_ENABLE: u32 = 0x100;
+/// [`Edge::Reset`]'s snapshot code.
+const EDGE_RESET: u32 = 0x101;
+
+/// An input level that reached the timer ahead of it, kept until the
+/// timer's catch-up reaches the tick it was driven at
+/// ([`Shared::take_input`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Deferred {
+    /// The tick of this device's domain the level was driven at.
+    at: u64,
+    /// Which input.
+    edge: Edge,
+    /// The level it was driven to.
+    high: bool,
+}
+
+/// An empty slot of [`DeferredEdges`]: one value, so that two queues holding
+/// the same edges compare equal.
+const NO_EDGE: Deferred = Deferred {
+    at: u64::MAX,
+    edge: Edge::Enable,
+    high: false,
+};
+
+/// How many recorded edges [`DeferredEdges`] holds. A round in which more
+/// reach the timer ahead of it than this is one in which the guest toggles
+/// an input many times without reading the timer; [`Shared::take_input`]
+/// says what happens then.
+const DEFERRED_EDGES: usize = 8;
+
+/// The input edges that reached the timer at a tick it has not been caught
+/// up to, in the order they were driven, ticks never decreasing.
+///
+/// In a dispatched round the core and the DMA controller on its crystal
+/// execute at once, so a level the core drives — `TIMxEN` through `st.rcc`,
+/// `TRGO` from another timer — may not carry the timer to the core's
+/// position: the controller could meet it there from the start of the
+/// round. The edge is kept here instead, and [`Shared::advance_regs`] applies
+/// it when the catch-up reaches its tick, which is one of the instants
+/// [`Shared::compute_next_event`] reports.
+///
+/// Part of the snapshot: the core may stand a little ahead of its crystal
+/// when a round closes, and an edge it drove there is still ahead of the
+/// timer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DeferredEdges {
+    len: usize,
+    edges: [Deferred; DEFERRED_EDGES],
+}
+
+impl DeferredEdges {
+    /// None held.
+    const EMPTY: DeferredEdges = DeferredEdges {
+        len: 0,
+        edges: [NO_EDGE; DEFERRED_EDGES],
+    };
+
+    /// The edges, earliest first.
+    fn held(&self) -> &[Deferred] {
+        &self.edges[..self.len]
+    }
+
+    /// The tick the earliest falls on, or [`u64::MAX`] for none.
+    fn head(&self) -> u64 {
+        self.held().first().map_or(u64::MAX, |e| e.at)
+    }
+
+    /// The tick the latest falls on, or 0 for none: where a new one may go
+    /// at the earliest, so that edges are applied in the order they came.
+    fn last_at(&self) -> u64 {
+        self.held().last().map_or(0, |e| e.at)
+    }
+
+    /// Keep `edge`, which falls no earlier than [`DeferredEdges::last_at`].
+    /// False, and nothing kept, when every slot is taken.
+    fn push(&mut self, edge: Deferred) -> bool {
+        if self.len == DEFERRED_EDGES {
+            return false;
+        }
+        debug_assert!(edge.at >= self.last_at());
+        self.edges[self.len] = edge;
+        self.len += 1;
+        true
+    }
+
+    /// The earliest, if it falls on or before `now`, taken out.
+    fn pop_due(&mut self, now: u64) -> Option<Deferred> {
+        let first = *self.held().first()?;
+        if first.at > now {
+            return None;
+        }
+        self.edges.copy_within(1..self.len, 0);
+        self.len -= 1;
+        self.edges[self.len] = NO_EDGE;
+        Some(first)
+    }
+
+    /// Every edge, earliest first, taken out.
+    fn take_all(&mut self) -> DeferredEdges {
+        core::mem::replace(self, DeferredEdges::EMPTY)
+    }
+
+    /// The level `edge` has *now*, at the timer's own tick, if an edge of
+    /// it is held: the opposite of the first held one's, since only an edge
+    /// that changes the level is kept for the clock gate.
+    fn level_before(&self, edge: Edge) -> Option<bool> {
+        self.held().iter().find(|e| e.edge == edge).map(|e| !e.high)
+    }
 }
 
 impl Regs {
@@ -917,6 +1080,7 @@ impl Regs {
             dma_index: 0,
             dma_pending: 0,
             trgo_pulses: 0,
+            deferred: DeferredEdges::EMPTY,
         }
     }
 
@@ -1226,9 +1390,34 @@ struct Shared {
     /// How deep the current `TRGO` cascade is — see [`MAX_TRGO_DEPTH`].
     depth: AtomicU32,
     /// `RCC_xxENR`'s `TIMxEN` and `RCC_xxRSTR`'s `TIMxRST`, as a board's wires
-    /// deliver them.
+    /// last delivered them — which is ahead of the timer while an edge of
+    /// either is held in [`Regs::deferred`] ([`Shared::clocked_at`]).
     gate: ClockGate,
+    /// [`DeferredEdges::head`] as [`Shared::publish`] last saw it: where the
+    /// scheduler is to come back for a recorded edge, and whether an access
+    /// to a block the gate says is shut must catch the timer up before it
+    /// can say so. Derived state, never serialized.
+    deferred_at: AtomicU64,
+    /// What a held `TIMxEN` edge makes of the clock at the timer's own tick,
+    /// as [`Shared::publish`] last saw it: [`DEFER_NONE`], [`DEFER_UNCLOCKED`]
+    /// or [`DEFER_CLOCKED`]. For [`Shared::gated`], which takes no lock.
+    /// Derived state, never serialized.
+    deferred_clock: AtomicU8,
+    /// The [`thread_token`](crate::core::sync::thread_token) of the host
+    /// thread running this timer's own catch-up ([`Tim::advance_to`]), or 0.
+    /// An input arriving on that thread came back round a `TRGO` ring from
+    /// the catch-up itself, and is taken where the timer stands.
+    advancing: AtomicU64,
 }
+
+/// [`Shared::deferred_clock`]: no `TIMxEN` edge held, the gate says.
+const DEFER_NONE: u8 = 0;
+/// [`Shared::deferred_clock`]: a rising `TIMxEN` edge is held, so the timer
+/// has no clock until it.
+const DEFER_UNCLOCKED: u8 = 1;
+/// [`Shared::deferred_clock`]: a falling one is held, so it has a clock
+/// until then.
+const DEFER_CLOCKED: u8 = 2;
 
 impl fmt::Debug for Shared {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1257,7 +1446,27 @@ impl Shared {
     /// `TIMxEN` is clear has no `CK_INT` edge to count ([`gate`](super::gate)),
     /// so nothing here counts one either.
     fn counting(&self, regs: &Regs) -> bool {
-        self.gate.clocked() && self.armed(regs)
+        self.clocked_at(regs) && self.armed(regs)
+    }
+
+    /// Whether the timer has `CK_INT` at its own tick: what the gate's
+    /// `enable` pin says, unless an edge of it is held for a tick the timer
+    /// has not reached ([`Regs::deferred`]), in which case the level before
+    /// that edge.
+    fn clocked_at(&self, regs: &Regs) -> bool {
+        regs.deferred
+            .level_before(Edge::Enable)
+            .unwrap_or_else(|| self.gate.clocked())
+    }
+
+    /// Whether the register block answers at the timer's own tick: clocked,
+    /// and `TIMxRST` not standing — each as [`Shared::clocked_at`] reads it.
+    fn block_live(&self, regs: &Regs) -> bool {
+        let in_reset = regs
+            .deferred
+            .level_before(Edge::Reset)
+            .unwrap_or_else(|| self.gate.in_reset());
+        self.clocked_at(regs) && !in_reset
     }
 
     /// [`Shared::counting`] without the clock gate: whether the counter *would*
@@ -1415,7 +1624,7 @@ impl Shared {
         // feeds is still on `CK_INT`, so an external edge arriving with
         // `TIMxEN` clear moves nothing (`gate`). [`Shared::counting`] cannot
         // say this, because it is false in external clock mode by definition.
-        if !self.gate.clocked() || regs.cr1 & CR1_CEN == 0 || regs.arr_shadow == 0 {
+        if !self.clocked_at(regs) || regs.cr1 & CR1_CEN == 0 || regs.arr_shadow == 0 {
             return;
         }
         regs.psc_count += 1;
@@ -1643,33 +1852,160 @@ impl Shared {
 
     /// A pin's net has delivered a new level.
     fn input_changed(&self, which: Input, level: bool) {
-        // Catch the counter up first: a capture latches `CNT` as it is at the
-        // instant of the edge, not as it was when the last quantum ended —
-        // and a trigger starts the count there.
-        self.sync_input();
-        {
-            let mut regs = self.regs.write();
-            let now = self.tick.load(Ordering::Relaxed);
-            match which {
-                Input::Ti(i) => {
-                    if i < self.cfg.channels {
-                        regs.ti_raw[i] = level;
-                        self.refeed_ti(&mut regs, now);
-                    }
-                }
-                Input::Etr => {
-                    regs.etr_raw = level;
-                    self.refeed_etr(&mut regs, now);
-                }
-                Input::Itr(i) => {
-                    let prev = regs.trgi;
-                    regs.itr[i] = level;
-                    self.settle_trigger(&mut regs, prev);
+        self.take_input(Edge::Pin(which), level);
+    }
+
+    /// Apply a level `edge` was driven to, at `now`, the timer's own tick.
+    ///
+    /// Touches nothing but `regs`: [`Shared::advance_regs`] calls it for a
+    /// recorded edge in the middle of its arithmetic. `TIMxEN` changes
+    /// nothing here — its level at the timer's tick is read from the gate
+    /// and the edges still held ([`Shared::clocked_at`]), and the caller has
+    /// either set the gate or taken the edge out of [`Regs::deferred`].
+    fn apply_edge(&self, regs: &mut Regs, edge: Edge, high: bool, now: u64) {
+        match edge {
+            Edge::Pin(Input::Ti(i)) => {
+                if i < self.cfg.channels {
+                    regs.ti_raw[i] = high;
+                    self.refeed_ti(regs, now);
                 }
             }
-            self.publish(&regs, now);
+            Edge::Pin(Input::Etr) => {
+                regs.etr_raw = high;
+                self.refeed_etr(regs, now);
+            }
+            Edge::Pin(Input::Itr(i)) => {
+                let prev = regs.trgi;
+                regs.itr[i] = high;
+                self.settle_trigger(regs, prev);
+            }
+            Edge::Enable => {}
+            Edge::Reset => {
+                if high {
+                    self.reset_regs(regs);
+                }
+            }
         }
-        self.drive();
+    }
+
+    /// Apply every recorded edge that falls on or before `now`, in order.
+    fn apply_due(&self, regs: &mut Regs, now: u64) {
+        while let Some(edge) = regs.deferred.pop_due(now) {
+            self.apply_edge(regs, edge.edge, edge.high, now);
+        }
+    }
+
+    /// `TIMxRST`'s rising edge, on `regs`: the reset values, less what is
+    /// not the timer's to reset.
+    fn reset_regs(&self, regs: &mut Regs) {
+        // A reset clears the filters and the selector, but it does not
+        // change what the *nets* are driving: those levels belong to
+        // whatever is on the other end of the wire. Nor does it unsay an
+        // edge driven after it.
+        let raw_ti = regs.ti_raw;
+        let raw_etr = regs.etr_raw;
+        let itr = regs.itr;
+        let deferred = regs.deferred;
+        *regs = Regs::reset(&self.cfg);
+        regs.ti_raw = raw_ti;
+        regs.etr_raw = raw_etr;
+        regs.itr = itr;
+        regs.deferred = deferred;
+    }
+
+    /// A level arriving on an input — a pin, `TIMxEN`, `TIMxRST` — applied
+    /// at the tick it was driven at.
+    ///
+    /// The timer is caught up first, which also notes it as reached
+    /// ([`Shared::sync_marked`]): a capture latches `CNT` as it is at the
+    /// edge, a trigger starts the count there, and the ticks before a gate
+    /// edge are counted by the level they had. Where the edge was driven is
+    /// [`LazyHandle::input_tick`]: the wire carries no requester, and the
+    /// scheduler names the runnable inside its `run` call. When that is
+    /// ahead of where catch-up left the timer — the core shares its
+    /// crystal with a DMA stream enabled, and the timer stands where the
+    /// round began — there are two ways to place it.
+    ///
+    /// * In a deterministic round ([`LazyLink::target`] answers) the timer
+    ///   is taken there, as a guest access is taken to
+    ///   [`LazyLink::accessor_tick`] (the module's *Where an access
+    ///   happens*): nothing else is executing.
+    /// * In a dispatched round the DMA controller may be executing the
+    ///   start of the round at this instant, and taking the timer to the
+    ///   core would carry it past the controller. So the edge is **recorded**
+    ///   at that tick ([`Regs::deferred`]) and applied when the timer's
+    ///   catch-up reaches it ([`Shared::advance_regs`]): the arithmetic
+    ///   comes out as though the timer had been there, and the timer has
+    ///   not moved. The recorded tick is one of the instants the scheduler
+    ///   is told of, so the edge is reached by the round's close at the
+    ///   latest, and the core that drove it is told its event moved
+    ///   ([`LazyHandle::event_moved`]), as `Device::quiet_between_events`
+    ///   requires.
+    ///
+    /// Edges are applied in the order they arrive: one is never recorded
+    /// before an edge already held. If every slot is taken the held edges
+    /// and this one are applied where the timer stands — what every edge
+    /// in a dispatched round did before edges were recorded.
+    ///
+    /// Not placed at all when the edge comes back round a `TRGO` ring from
+    /// this timer's own catch-up ([`Shared::advancing`]): it is taken where
+    /// the timer stands, as an access would be.
+    fn take_input(&self, edge: Edge, high: bool) {
+        self.sync_marked();
+        let handle = self.lazy.handle();
+        let ring = self.advancing.load(Ordering::Relaxed) == crate::core::sync::thread_token();
+        let mut ahead = None;
+        if let Some(handle) = &handle
+            && !ring
+        {
+            let at = handle.input_tick();
+            if self.lazy.target().is_some() {
+                drop(self.place(None, at));
+            } else {
+                ahead = Some(at);
+            }
+        }
+        self.land_edge(edge, high, ahead, handle);
+    }
+
+    /// The rest of [`Shared::take_input`], once the timer is caught up:
+    /// apply the edge where the timer stands, or record it at `ahead` when
+    /// that is further on, and say so — a drive for an edge applied, the
+    /// note to the scheduler ([`LazyHandle::event_moved`]) through `handle`
+    /// for one recorded.
+    fn land_edge(&self, edge: Edge, high: bool, ahead: Option<u64>, handle: Option<LazyHandle>) {
+        let kept = {
+            let mut regs = self.regs.quiet();
+            let now = self.tick.load(Ordering::Relaxed);
+            // The gate's pins hold the latest level; while an edge is held,
+            // the level at the timer's tick is read from the edge instead.
+            match edge {
+                Edge::Enable => self.gate.set_enable(high),
+                Edge::Reset => self.gate.set_reset(high),
+                Edge::Pin(_) => {}
+            }
+            let at = ahead.unwrap_or(now).max(regs.deferred.last_at());
+            let kept = at > now && regs.deferred.push(Deferred { at, edge, high });
+            if !kept {
+                self.regs.changed();
+                if at > now {
+                    // Every slot taken: the held edges go now, in order.
+                    for held in regs.deferred.take_all().held() {
+                        self.apply_edge(&mut regs, held.edge, held.high, now);
+                    }
+                }
+                self.apply_edge(&mut regs, edge, high, now);
+            }
+            self.publish(&regs, now);
+            kept
+        };
+        if kept {
+            if let Some(handle) = handle {
+                handle.event_moved();
+            }
+        } else {
+            self.drive();
+        }
     }
 
     /// How many counter clocks until the next thing a program can observe.
@@ -1892,13 +2228,21 @@ impl Shared {
     /// `target` and return the tick reached. It touches nothing but `regs`.
     fn advance_regs(&self, regs: &mut Regs, mut now: u64, target: u64) -> u64 {
         self.settle_filters(regs, now);
+        self.apply_due(regs, now);
         while now < target {
             // A filter's hold time is an instant in its own right: an input
             // edge accepted mid-span may capture `CNT`, clock the counter or
-            // reset it, so the counter may not be run past one.
-            let bound = self.next_filter_deadline(regs).max(now + 1).min(target);
+            // reset it, so the counter may not be run past one. A recorded
+            // edge ([`Regs::deferred`]) is another, for the same reasons and
+            // because a gate edge changes whether there is a clock to count.
+            let bound = self
+                .next_filter_deadline(regs)
+                .min(regs.deferred.head())
+                .max(now + 1)
+                .min(target);
             now = self.run_counter(regs, now, bound);
             self.settle_filters(regs, now);
+            self.apply_due(regs, now);
         }
         now
     }
@@ -1952,7 +2296,7 @@ impl Shared {
             return false;
         }
         let armed = self.armed(regs);
-        if armed && !self.gate.clocked() {
+        if armed && !self.clocked_at(regs) {
             return false;
         }
         #[cfg(debug_assertions)]
@@ -2086,7 +2430,11 @@ impl Shared {
         // A pending filter sample is an event even when the counter is stopped
         // or clocked from a pin: accepting it can start, clock or reset the
         // counter, and nothing else will wake the device to do it.
-        let filters = self.next_filter_deadline(regs).max(now + 1);
+        // A recorded input edge is one too, and for the same reason.
+        let filters = self
+            .next_filter_deadline(regs)
+            .max(now + 1)
+            .min(regs.deferred.head());
         if !self.armed(regs) {
             return filters;
         }
@@ -2103,12 +2451,23 @@ impl Shared {
         self.next_change.store(change, Ordering::Relaxed);
         let event = if change != u64::MAX && self.armed(regs) && !self.visible(regs) {
             // Only the registers move with the counter, and a read catches
-            // them up by itself: the scheduler is told of the filters alone.
-            self.next_filter_deadline(regs).max(now + 1)
+            // them up by itself: the scheduler is told of the filters and
+            // the recorded edges alone.
+            self.next_filter_deadline(regs)
+                .max(now + 1)
+                .min(regs.deferred.head())
         } else {
             change
         };
         self.next_event.store(event, Ordering::Relaxed);
+        self.deferred_at
+            .store(regs.deferred.head(), Ordering::Relaxed);
+        let clock = match regs.deferred.level_before(Edge::Enable) {
+            None => DEFER_NONE,
+            Some(false) => DEFER_UNCLOCKED,
+            Some(true) => DEFER_CLOCKED,
+        };
+        self.deferred_clock.store(clock, Ordering::Relaxed);
     }
 
     /// Whether running the counter as the registers stand can change anything
@@ -2444,36 +2803,6 @@ impl Shared {
         self.lazy.sync_marked(self.tick.load(Ordering::Relaxed));
     }
 
-    /// [`Shared::sync_marked`] for a level a wire has just delivered, and
-    /// then the timer brought to where that level was driven
-    /// ([`LazyHandle::input_tick`]) when catch-up stopped short of it.
-    ///
-    /// On a crystal the writer has to itself catch-up already put the timer
-    /// there and this adds nothing. On one it shares with another runnable
-    /// — a DMA stream enabled — catch-up leaves the timer where the round
-    /// began, and an edge applied from there (`TIMxEN` from `st.rcc`,
-    /// another timer's `TRGO` on `itr`) stopped or started the count up to
-    /// a round early. The wire carries no requester, so this is the one
-    /// way to place it: the scheduler names the runnable inside its `run`
-    /// call. Going there is the concession the module's *Where an access
-    /// happens* makes for a guest access, for the same reason.
-    ///
-    /// Not when the timer is out of its slot ([`LazyLink::target`] is
-    /// `None`): its own catch-up is running further up the stack — a `TRGO`
-    /// ring coming back to it — and it is answered where it stands, as an
-    /// access would be.
-    fn sync_input(&self) {
-        self.sync_marked();
-        if self.lazy.target().is_none() {
-            return;
-        }
-        let Some(handle) = self.lazy.handle() else {
-            return;
-        };
-        let at = handle.input_tick();
-        drop(self.place(None, at));
-    }
-
     /// The absolute tick of the next event, as the scheduler is told it.
     fn next_event_tick(&self) -> Option<u64> {
         self.gated(&self.next_event)
@@ -2486,14 +2815,19 @@ impl Shared {
     }
 
     fn gated(&self, at: &AtomicU64) -> Option<u64> {
-        if !self.gate.clocked() {
-            // Gated: see [`Tim::next_event`].
-            return None;
-        }
-        match at.load(Ordering::Relaxed) {
-            u64::MAX => None,
-            at => Some(at),
-        }
+        let clocked = match self.deferred_clock.load(Ordering::Relaxed) {
+            DEFER_UNCLOCKED => false,
+            DEFER_CLOCKED => true,
+            _ => self.gate.clocked(),
+        };
+        // Gated: see [`Tim::next_event`]. A recorded edge is still due —
+        // it is what gives the clock back.
+        let at = if clocked {
+            at.load(Ordering::Relaxed)
+        } else {
+            self.deferred_at.load(Ordering::Relaxed)
+        };
+        (at != u64::MAX).then_some(at)
     }
 
     // -- registers -----------------------------------------------------------
@@ -2960,6 +3294,9 @@ impl Tim {
             wired: AtomicU32::new(0),
             depth: AtomicU32::new(0),
             gate: ClockGate::new(),
+            deferred_at: AtomicU64::new(u64::MAX),
+            deferred_clock: AtomicU8::new(DEFER_NONE),
+            advancing: AtomicU64::new(0),
         });
         {
             let regs = shared.regs.read();
@@ -3030,9 +3367,15 @@ impl Tim {
             self.shared.regs.changed();
             self.shared.advance_locked(&mut regs, target);
         }
+        // An input that comes back round a `TRGO` ring from the drive below
+        // is this catch-up's own, and is taken where the timer stands
+        // (`Shared::take_input`).
+        let token = crate::core::sync::thread_token();
+        let outer = self.shared.advancing.swap(token, Ordering::Relaxed);
         // The re-entrancy contract: the lock is released before anything
         // outward happens (`ROADMAP.md` §4.4).
         self.shared.drive();
+        self.shared.advancing.store(outer, Ordering::Relaxed);
     }
 
     /// Advance by `ticks` more.
@@ -3127,7 +3470,16 @@ impl Device for Tim {
         // The domain position. The next-event tick is derived from the rest and
         // is recomputed by `load`, so it is not written (`CLAUDE.md`: derived
         // state is never serialized).
-        w.write_u64(self.shared.tick.load(Ordering::Relaxed))
+        w.write_u64(self.shared.tick.load(Ordering::Relaxed))?;
+        // The edges recorded ahead of it (version 3).
+        let held = regs.deferred.held();
+        w.write_u32(held.len() as u32)?;
+        for edge in held {
+            w.write_u64(edge.at)?;
+            w.write_u32(edge.edge.code())?;
+            w.write_bool(edge.high)?;
+        }
+        Ok(())
     }
 
     fn load(&self, r: &mut ChunkReader<'_>) -> Result<()> {
@@ -3182,6 +3534,32 @@ impl Device for Tim {
             }
         }
         let tick = r.read_u64()?;
+        let held = r.read_u32()? as usize;
+        if held > DEFERRED_EDGES {
+            return Err(Error::State(format!(
+                "snapshot has {held} timer input edges recorded, more than the {DEFERRED_EDGES} kept"
+            )));
+        }
+        for _ in 0..held {
+            let at = r.read_u64()?;
+            let code = r.read_u32()?;
+            let high = r.read_bool()?;
+            let Some(edge) = Edge::from_code(code) else {
+                return Err(Error::State(format!(
+                    "snapshot has a timer input edge on input {code:#x}, which is none"
+                )));
+            };
+            // Ahead of the timer and in order: what the scheduler is told is
+            // an instant it has not reached, and edges go in the order they
+            // came.
+            if at <= tick || at < regs.deferred.last_at() {
+                return Err(Error::State(format!(
+                    "snapshot has a timer input edge recorded at tick {at}, out of order \
+                     or not ahead of the timer at {tick}"
+                )));
+            }
+            regs.deferred.push(Deferred { at, edge, high });
+        }
         // A snapshot is a file somebody can be handed, so the two fields the
         // counter does unguarded arithmetic on are checked before they are
         // believed. The prescaler's phase is always below its division
@@ -3374,27 +3752,24 @@ impl Gated for Shared {
         &self.gate
     }
 
-    /// Either level about to move, caught up and noted where the writer
-    /// stands, as [`Gated::gate_enable`] below explains for `TIMxEN`: a
-    /// reset moves the next event too, and the write that pulled `TIMxRST`
-    /// was to `st.rcc` (`Device::quiet_between_events`).
-    fn gate_edge(&self) {
-        self.sync_input();
-    }
-
+    /// The whole block back to its reset values, at once: what a bus reset
+    /// does (`Device::reset`). `TIMxRST` takes [`Gated::gate_reset_level`]
+    /// instead, which places its edge.
     fn gate_reset(&self) {
         {
             let mut regs = self.regs.write();
-            let raw_ti = regs.ti_raw;
-            let raw_etr = regs.etr_raw;
-            let itr = regs.itr;
-            *regs = Regs::reset(&self.cfg);
-            // A reset clears the filters and the selector, but it does not
-            // change what the *nets* are driving: those levels belong to
-            // whatever is on the other end of the wire.
-            regs.ti_raw = raw_ti;
-            regs.etr_raw = raw_etr;
-            regs.itr = itr;
+            // An edge still held was driven before the reset; the level it
+            // left on the net is what the pin holds after it. `TIMxEN` and
+            // `TIMxRST` are already the gate's.
+            for held in regs.deferred.take_all().held() {
+                match held.edge {
+                    Edge::Pin(Input::Ti(i)) => regs.ti_raw[i] = held.high,
+                    Edge::Pin(Input::Etr) => regs.etr_raw = held.high,
+                    Edge::Pin(Input::Itr(i)) => regs.itr[i] = held.high,
+                    Edge::Enable | Edge::Reset => {}
+                }
+            }
+            self.reset_regs(&mut regs);
             // The tick is the clock domain's position, not this device's state,
             // and `Machine::reset` does not rewind domains — rewinding it here
             // would ask the next catch-up to replay every cycle since power-on.
@@ -3404,6 +3779,18 @@ impl Gated for Shared {
         // The contract says no lock is held here, which is what the outputs
         // this drops back to their idle levels need (`ROADMAP.md` §4.4).
         self.drive();
+    }
+
+    /// `TIMxRST` driven to `high`: on an edge, the timer is taken to it and
+    /// its rising edge resets the block there ([`Shared::reset_regs`]), or
+    /// it is recorded for the timer's catch-up to reach
+    /// ([`Shared::take_input`]). The falling edge is recorded too, because
+    /// the block is deaf until it.
+    fn gate_reset_level(&self, high: bool) {
+        if self.gate.in_reset() == high {
+            return;
+        }
+        self.take_input(Edge::Reset, high);
     }
 
     /// `TIMxEN` moved: the counter has (or loses) `CK_INT` from here on.
@@ -3426,9 +3813,11 @@ impl Gated for Shared {
     ///
     /// The edge falls where the writing core stands: catch-up takes the
     /// timer there when the core has its crystal to itself, and on a crystal
-    /// it shares (a DMA stream enabled) [`Shared::sync_input`] does, from
+    /// it shares (a DMA stream enabled) [`Shared::take_input`] places it from
     /// [`LazyHandle::input_tick`] — the level arrives on a wire, which
-    /// carries no requester to ask [`LazyLink::accessor_tick`] about.
+    /// carries no requester to ask [`LazyLink::accessor_tick`] about. All of
+    /// it happens here rather than in [`Gated::gate_edge`], which says
+    /// nothing of which pin moved or to what.
     fn gate_enable(&self, high: bool) {
         if self.gate.clocked() == high {
             // Not an edge — a board's first drive of a pin it drew, or RCC
@@ -3436,30 +3825,29 @@ impl Gated for Shared {
             self.gate.set_enable(high);
             return;
         }
-        self.sync_input();
-        {
-            // `quiet`: the pins are functions of registers this leaves
-            // alone ([`Shared::levels`]), so a drive has nothing to do.
-            let regs = self.regs.quiet();
-            self.gate.set_enable(high);
-            self.publish(&regs, self.tick.load(Ordering::Relaxed));
-        }
+        self.take_input(Edge::Enable, high);
     }
 }
 
 impl Shared {
     /// [`MemOps::read`], less the note that ends it.
     fn read_access(&self, offset: u64, dst: &mut [u8], attrs: MemAttrs) -> MemResult {
-        if !self.gate.live() {
-            // No `TIMxEN`, or `TIMxRST` standing: the block is not readable and
-            // zero is what the bus returns, for a debug read as much as for a
-            // guest one ([`gate`](super::gate)). Nothing is synced first — an
-            // unclocked timer has nothing to catch up on.
+        // No `TIMxEN`, or `TIMxRST` standing: the block is not readable and
+        // zero is what the bus returns, for a debug read as much as for a
+        // guest one ([`gate`](super::gate)).
+        let unreadable = |dst: &mut [u8]| {
             if !matches!(dst.len(), 2 | 4) {
                 return Err(BusError::BadAccess);
             }
             dst.fill(0);
-            return Ok(());
+            Ok(())
+        };
+        if !self.gate.live() && self.deferred_at.load(Ordering::Relaxed) == u64::MAX {
+            // Nothing is synced first — an unclocked timer has nothing to
+            // catch up on. With an edge recorded the gate's pins are ahead
+            // of the timer, and it is caught up to say what holds at the
+            // access.
+            return unreadable(dst);
         }
         let open = self.sync(attrs);
         let reg = self.cfg.internal(offset & !3);
@@ -3467,6 +3855,10 @@ impl Shared {
         let (value, changed) = {
             // Counted below, when the read turns out to change something.
             let mut regs = open.unwrap_or_else(|| self.regs.quiet());
+            if !self.block_live(&regs) {
+                drop(regs);
+                return unreadable(dst);
+            }
             if reg == OFF_DMAR && !basic {
                 // A debug read may look through the window without moving the
                 // burst index along, which is the whole of invariant 5 here.
@@ -3522,19 +3914,26 @@ impl Shared {
         if attrs.debug {
             return Err(BusError::BadAccess);
         }
-        if !self.gate.live() {
-            // Not effective: an access to an unclocked block is lost, so this
-            // one starts no counter and moves no shadow.
+        // Not effective: an access to an unclocked block is lost, so this
+        // one starts no counter and moves no shadow.
+        let lost = |src: &[u8]| {
             if !matches!(src.len(), 2 | 4) {
                 return Err(BusError::BadAccess);
             }
-            return Ok(());
+            Ok(())
+        };
+        if !self.gate.live() && self.deferred_at.load(Ordering::Relaxed) == u64::MAX {
+            return lost(src);
         }
         // Let go of and taken again: a write counts ([`RegsCell::write`]).
         drop(self.sync(attrs));
         let reg = self.cfg.internal(offset & !3);
         {
             let mut regs = self.regs.write();
+            if !self.block_live(&regs) {
+                drop(regs);
+                return lost(src);
+            }
             let value = match src.len() {
                 2 => {
                     let current = self.read_register(&regs, reg);

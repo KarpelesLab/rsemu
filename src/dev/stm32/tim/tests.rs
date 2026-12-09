@@ -2959,3 +2959,228 @@ fn a_c0_snapshot_round_trips_to_identical_state() {
     let after = *restored.shared.regs.read();
     assert_eq!(after, before);
 }
+
+// ---------------------------------------------------------------------------
+// Edges recorded ahead of the timer (`Shared::take_input`)
+// ---------------------------------------------------------------------------
+
+/// Record `edge` at `at`, as an edge driven from a dispatched round's core
+/// standing there is recorded, without moving the timer.
+fn record(tim: &Tim, edge: Edge, high: bool, at: u64) {
+    tim.shared.land_edge(edge, high, Some(at), None);
+}
+
+/// A 32-bit timer with its `enable` wire drawn and high, an update
+/// interrupt enabled, counting from tick 0 at `CK_INT / 3`.
+fn gated_counter(id: u64) -> (Tim, WireSource) {
+    let tim = general32();
+    let enable = draw_enable(&tim, id);
+    enable.set(Level::High);
+    poke(&tim, OFF_ARR, 999);
+    poke(&tim, OFF_PSC, 2);
+    poke(&tim, OFF_EGR, EGR_UG);
+    poke(&tim, OFF_SR, 0);
+    poke(&tim, OFF_DIER, DIER_UIE);
+    start(&tim);
+    (tim, enable)
+}
+
+/// Save `tim` into a snapshot's bytes.
+fn snapshot(tim: &Tim) -> Vec<u8> {
+    let mut shape = MachineShape::new();
+    shape.add_device("tim2", CLASS_NAME).unwrap();
+    let mut w = StateWriter::new(shape);
+    {
+        let mut chunk = w.chunk("tim2", CLASS_NAME, STATE_VERSION).unwrap();
+        Device::save(tim, &mut chunk).unwrap();
+    }
+    w.to_vec().unwrap()
+}
+
+/// Load `bytes` into `tim`.
+fn restore(tim: &Tim, bytes: &[u8]) -> Result<()> {
+    let reader = StateReader::new(bytes)?;
+    let chunk = reader.load("tim2", CLASS_NAME, STATE_VERSION, &Migrations::new())?;
+    Device::load(tim, &mut chunk.reader())
+}
+
+#[test]
+fn a_gate_edge_recorded_ahead_lands_where_one_taken_there_does() {
+    // One timer is taken to each edge of `TIMxEN` and given it there, as a
+    // deterministic round does; the other is left where it stands and told
+    // of both edges at once, as a dispatched round on a shared crystal does.
+    // Caught up past them, the two are the same timer.
+    let (taken, enable) = gated_counter(910);
+    taken.advance_to(100);
+    enable.set(Level::Low);
+    taken.advance_to(350);
+    enable.set(Level::High);
+    taken.advance_to(5_000);
+
+    let (recorded, _enable) = gated_counter(911);
+    record(&recorded, Edge::Enable, false, 100);
+    assert_eq!(recorded.current_tick(), 0, "recording moves nothing");
+    assert_eq!(
+        Device::next_event_tick(&recorded),
+        Some(100),
+        "and the scheduler is told to come back for it"
+    );
+    record(&recorded, Edge::Enable, true, 350);
+    assert_eq!(
+        peek_debug(&recorded, OFF_ARR),
+        999,
+        "the gate's pin went low and high, but where the timer stands it is clocked"
+    );
+    recorded.advance_to(200);
+    assert_eq!(recorded.counter(), 33, "the clock went at 100: 100 / 3");
+    assert_eq!(
+        peek_debug(&recorded, OFF_ARR),
+        0,
+        "and the block reads as zero"
+    );
+    assert_eq!(Device::next_event_tick(&recorded), Some(350));
+    recorded.advance_to(5_000);
+
+    let recorded_regs = *recorded.shared.regs.read();
+    let taken_regs = *taken.shared.regs.read();
+    assert_eq!(recorded_regs, taken_regs);
+    assert_eq!(recorded.current_tick(), taken.current_tick());
+    assert_eq!(recorded.next_event(), taken.next_event());
+    // 4 750 ticks clocked, at three a count, and one update at 1 000 counts.
+    assert_eq!(recorded.counter(), 4_750 / 3 - 1_000);
+    assert_eq!(peek(&recorded, OFF_SR) & SR_UIF, SR_UIF);
+}
+
+#[test]
+fn a_trigger_recorded_ahead_starts_the_count_at_its_tick() {
+    // RM0090 §18.3.14, trigger mode: "The counter starts at a rising edge of
+    // the trigger TRGI". Recorded at tick 77, it starts there.
+    let slave = || {
+        let tim = general32();
+        poke(&tim, OFF_ARR, 0xffff);
+        poke(&tim, OFF_SMCR, SMS_TRIGGER);
+        tim
+    };
+    let taken = slave();
+    let itr0 = drive_input(&taken, "itr0", 912);
+    taken.advance_to(77);
+    itr0.set(Level::High);
+    taken.advance_to(500);
+
+    let recorded = slave();
+    record(&recorded, Edge::Pin(Input::Itr(0)), true, 77);
+    assert_eq!(peek_debug(&recorded, OFF_CR1) & CR1_CEN, 0, "not yet");
+    recorded.advance_to(500);
+    assert_eq!(recorded.counter(), 500 - 77);
+    let recorded_regs = *recorded.shared.regs.read();
+    let taken_regs = *taken.shared.regs.read();
+    assert_eq!(recorded_regs, taken_regs);
+}
+
+#[test]
+fn a_reset_recorded_ahead_resets_at_its_tick_and_is_deaf_until_let_go() {
+    let (taken, _enable) = gated_counter(913);
+    let reset = drive_input(&taken, gate::RESET_PIN, 914);
+    taken.advance_to(200);
+    reset.set(Level::High);
+    taken.advance_to(260);
+    reset.set(Level::Low);
+    taken.advance_to(900);
+
+    let (recorded, _enable) = gated_counter(915);
+    record(&recorded, Edge::Reset, true, 200);
+    record(&recorded, Edge::Reset, false, 260);
+    recorded.advance_to(199);
+    assert_eq!(recorded.counter(), 66, "running until the reset");
+    recorded.advance_to(230);
+    assert_eq!(peek_debug(&recorded, OFF_DIER), 0, "held in reset: deaf");
+    assert_eq!(recorded.shared.regs.read().dier, 0, "and reset");
+    recorded.advance_to(900);
+    assert!(!recorded.shared.gate.in_reset());
+    let recorded_regs = *recorded.shared.regs.read();
+    let taken_regs = *taken.shared.regs.read();
+    assert_eq!(recorded_regs, taken_regs);
+}
+
+#[test]
+fn edges_recorded_ahead_round_trip_through_a_snapshot() {
+    let (saved, _enable) = gated_counter(916);
+    saved.advance_to(40);
+    record(&saved, Edge::Enable, false, 100);
+    record(&saved, Edge::Pin(Input::Ti(1)), true, 120);
+    record(&saved, Edge::Enable, true, 350);
+    let bytes = snapshot(&saved);
+
+    // The gate's pins are the RCC's to restore, which it does by driving
+    // them again after its own load: here, before this one.
+    let (restored, _enable) = gated_counter(917);
+    restore(&restored, &bytes).expect("it loads");
+    assert_eq!(snapshot(&restored), bytes, "the chunk round-trips exactly");
+    let restored_regs = *restored.shared.regs.read();
+    let saved_regs = *saved.shared.regs.read();
+    assert_eq!(restored_regs, saved_regs);
+    assert_eq!(restored.current_tick(), saved.current_tick());
+    assert_eq!(restored.next_event(), saved.next_event());
+    assert_eq!(
+        Device::next_event_tick(&restored),
+        Device::next_event_tick(&saved)
+    );
+
+    saved.advance_to(5_000);
+    restored.advance_to(5_000);
+    let restored_regs = *restored.shared.regs.read();
+    let saved_regs = *saved.shared.regs.read();
+    assert_eq!(restored_regs, saved_regs);
+    assert_eq!(restored.next_event(), saved.next_event());
+}
+
+#[test]
+fn a_snapshot_with_an_edge_not_ahead_of_the_timer_is_refused() {
+    let (saved, _enable) = gated_counter(918);
+    saved.advance_to(40);
+    record(&saved, Edge::Enable, false, 100);
+    let good = snapshot(&saved);
+    // The recorded tick is the last u64 in the chunk but for a code and a
+    // level: rewrite it to the timer's own tick, which is no instant ahead.
+    let at = 100u64.to_le_bytes();
+    let pos = good
+        .windows(8)
+        .rposition(|w| w == at)
+        .expect("the recorded tick is in the chunk");
+    let mut bad = good.clone();
+    bad[pos..pos + 8].copy_from_slice(&40u64.to_le_bytes());
+    assert!(restore(&general32(), &bad).is_err());
+    assert!(restore(&general32(), &good).is_ok());
+}
+
+#[test]
+fn a_full_record_applies_every_held_edge_where_the_timer_stands() {
+    let tim = general();
+    configure_capture(&tim, 0, 0, 0, 0);
+    for i in 0..DEFERRED_EDGES as u64 {
+        record(&tim, Edge::Pin(Input::Ti(0)), i % 2 == 0, 10 + i);
+    }
+    assert_eq!(tim.shared.regs.read().deferred.held().len(), DEFERRED_EDGES);
+    record(&tim, Edge::Pin(Input::Ti(0)), false, 100);
+    let regs = *tim.shared.regs.read();
+    assert!(
+        regs.deferred.held().is_empty(),
+        "nothing dropped, nothing held"
+    );
+    assert!(!regs.ti_raw[0], "the last level is the pin's");
+    assert_eq!(tim.current_tick(), 0, "and the timer did not move");
+    assert_eq!(regs.sr & SR_CC1IF, SR_CC1IF, "the rises captured");
+}
+
+#[test]
+fn a_bus_reset_keeps_the_levels_recorded_edges_left_on_the_nets() {
+    let tim = general();
+    record(&tim, Edge::Pin(Input::Ti(2)), true, 50);
+    record(&tim, Edge::Pin(Input::Itr(1)), true, 60);
+    Device::reset(&tim, ResetKind::Cold);
+    let regs = *tim.shared.regs.read();
+    assert!(regs.deferred.held().is_empty());
+    assert!(regs.ti_raw[2]);
+    assert!(regs.itr[1]);
+    assert_eq!(Device::next_event_tick(&tim), None);
+}
