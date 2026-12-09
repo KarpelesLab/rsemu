@@ -443,12 +443,19 @@ const DOEPINT_MASK: u32 = DOEPINT_XFRC
 const DTSIZ_XFRSIZ_MASK: u32 = 0x7_ffff;
 /// Endpoint zero's narrower transfer size.
 const DTSIZ0_XFRSIZ_MASK: u32 = 0x7f;
-/// Packet count, bits 28:19 — one bit on endpoint zero.
+/// Packet count, bits 28:19 — narrower on endpoint zero, and not the same
+/// width in each direction there.
 const DTSIZ_PKTCNT_SHIFT: u32 = 19;
 /// The packet-count field's width.
 const DTSIZ_PKTCNT_MASK: u32 = 0x3ff;
-/// Endpoint zero's one-bit packet count.
-const DTSIZ0_PKTCNT_MASK: u32 = 0x1;
+/// `DIEPTSIZ0.PKTCNT`, bits 20:19: an `IN` transfer on endpoint zero may be up
+/// to three packets, so up to 127 bytes in one transfer. RM0351 Rev 11
+/// §47.15.48 gives `PKTCNT[1:0]` beside the 7-bit `XFRSIZ`; RM0432, RM0090
+/// and RM0433 lay `DIEPTSIZ0` out the same way.
+const DIEPTSIZ0_PKTCNT_MASK: u32 = 0x3;
+/// `DOEPTSIZ0.PKTCNT`, bit 19 alone (RM0351 §47.15.53, bits 28:20 reserved):
+/// an `OUT` transfer on endpoint zero is one packet.
+const DOEPTSIZ0_PKTCNT_MASK: u32 = 0x1;
 /// `DOEPTSIZ0.STUPCNT`, bits 30:29: how many back-to-back setup packets the
 /// endpoint will take.
 const DTSIZ0_STUPCNT_SHIFT: u32 = 29;
@@ -820,24 +827,31 @@ fn xfrsiz(endpoint: usize, tsiz: u32) -> u32 {
     }
 }
 
-/// `PKTCNT`, whose field is one bit on endpoint zero.
-fn pktcnt(endpoint: usize, tsiz: u32) -> u32 {
-    let mask = if endpoint == 0 {
-        DTSIZ0_PKTCNT_MASK
-    } else {
-        DTSIZ_PKTCNT_MASK
-    };
-    (tsiz >> DTSIZ_PKTCNT_SHIFT) & mask
+/// The `PKTCNT` field's mask for one endpoint and direction: two bits on
+/// endpoint zero's `IN` side, one on its `OUT` side, ten elsewhere.
+fn pktcnt_mask(endpoint: usize, dir_in: bool) -> u32 {
+    match (endpoint, dir_in) {
+        (0, true) => DIEPTSIZ0_PKTCNT_MASK,
+        (0, false) => DOEPTSIZ0_PKTCNT_MASK,
+        _ => DTSIZ_PKTCNT_MASK,
+    }
+}
+
+/// `PKTCNT`, whose field is narrower on endpoint zero; `dir_in` picks
+/// `DIEPTSIZn` over `DOEPTSIZn`.
+fn pktcnt(endpoint: usize, dir_in: bool, tsiz: u32) -> u32 {
+    (tsiz >> DTSIZ_PKTCNT_SHIFT) & pktcnt_mask(endpoint, dir_in)
 }
 
 /// Rewrite `XFRSIZ` and `PKTCNT` in one go, honouring the narrower fields of
 /// endpoint zero.
-fn set_counts(endpoint: usize, tsiz: u32, bytes: u32, packets: u32) -> u32 {
-    let (xmask, pmask) = if endpoint == 0 {
-        (DTSIZ0_XFRSIZ_MASK, DTSIZ0_PKTCNT_MASK)
+fn set_counts(endpoint: usize, dir_in: bool, tsiz: u32, bytes: u32, packets: u32) -> u32 {
+    let xmask = if endpoint == 0 {
+        DTSIZ0_XFRSIZ_MASK
     } else {
-        (DTSIZ_XFRSIZ_MASK, DTSIZ_PKTCNT_MASK)
+        DTSIZ_XFRSIZ_MASK
     };
+    let pmask = pktcnt_mask(endpoint, dir_in);
     let cleared = tsiz & !(xmask | (pmask << DTSIZ_PKTCNT_SHIFT));
     cleared | (bytes & xmask) | ((packets & pmask) << DTSIZ_PKTCNT_SHIFT)
 }
@@ -1637,7 +1651,7 @@ fn check_in(core: &Dwc2, state: &State, endpoint: u8) -> core::result::Result<In
     if global_nak || ctl & EPCTL_NAKSTS != 0 || ctl & EPCTL_EPENA == 0 {
         return Err(Completion::nak());
     }
-    let packets = pktcnt(index, tsiz);
+    let packets = pktcnt(index, true, tsiz);
     if packets == 0 {
         return Err(Completion::nak());
     }
@@ -1691,7 +1705,7 @@ fn commit_in(state: &mut State, ready: &InReady, dma: bool) {
     }
     let left = remaining.saturating_sub(want as u32);
     let packets = packets.saturating_sub(1);
-    ep.tsiz = set_counts(index, ep.tsiz, left, packets);
+    ep.tsiz = set_counts(index, true, ep.tsiz, left, packets);
     if packets == 0 {
         ep.ctl &= !EPCTL_EPENA;
         ep.int |= DIEPINT_XFRC;
@@ -1840,7 +1854,7 @@ fn accept_out(core: &Dwc2, state: &mut State, endpoint: u8, src: &[u8]) -> Compl
     if global_nak || ctl & EPCTL_NAKSTS != 0 {
         return Completion::nak();
     }
-    let packets = pktcnt(index, tsiz);
+    let packets = pktcnt(index, false, tsiz);
     if packets == 0 {
         return Completion::nak();
     }
@@ -1879,7 +1893,7 @@ fn accept_out(core: &Dwc2, state: &mut State, endpoint: u8, src: &[u8]) -> Compl
     let ep = &mut state.dev.dout[index];
     let left = remaining.saturating_sub(taken as u32);
     let packets = packets.saturating_sub(1);
-    ep.tsiz = set_counts(index, ep.tsiz, left, packets);
+    ep.tsiz = set_counts(index, false, ep.tsiz, left, packets);
     // §5.8.3: a short packet ends the transfer whether or not the count ran
     // out, which is how a host tells a device it has finished.
     if packets == 0 || short {

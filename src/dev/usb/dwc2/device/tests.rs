@@ -446,11 +446,9 @@ fn a_reply_longer_than_a_packet_goes_out_a_packet_at_a_time() {
     );
     while g.pop().is_some() {}
 
-    // **`DIEPTSIZ0.PKTCNT` is one bit**, so the default pipe cannot be
-    // programmed for a multi-packet transfer the way endpoints one and up can:
-    // the firmware re-arms per packet. That is a real constraint of this
-    // register and the reason a gadget driver's `ep0` path looks different from
-    // the rest of it.
+    // A firmware may re-arm endpoint zero per packet, as ST's driver does —
+    // its `XFRSIZ` is only seven bits, so a long reply has to be split
+    // somewhere — and each re-arm is a one-packet transfer of its own.
     for chunk in DESCRIPTOR.chunks(8) {
         g.write(diep(0) + 0x10, (1 << 19) | chunk.len() as u32);
         g.write(diep(0), 0x3 | EPCTL_EPENA | EPCTL_CNAK);
@@ -463,6 +461,115 @@ fn a_reply_longer_than_a_packet_goes_out_a_packet_at_a_time() {
     g.arm_ep0_out();
     assert_eq!(xfer.step(&g.bus, DeviceAddress::DEFAULT, 8), Progress::Done);
     assert_eq!(xfer.data(), &DESCRIPTOR);
+}
+
+/// Endpoint zero answers a device-to-host request of `reply.len()` bytes,
+/// armed as **one** transfer of `packets` packets — the 1..=127 bytes
+/// `DIEPTSIZ0` can describe — with `DIEPCTL0.MPSIZ` = `mpsiz` (0 is 64 bytes a
+/// packet, 1 is 32). Returns the length of each data packet the host saw.
+fn ep0_in_in_one_transfer(reply: &[u8], packets: u32, mpsiz: u32) -> Vec<usize> {
+    let mps = 64 >> mpsiz;
+    let g = gadget();
+    g.bring_up();
+    g.plug_in();
+    g.arm_ep0_out();
+    let length = u16::try_from(reply.len()).expect("a short reply");
+    g.write(diep(0), mpsiz);
+    let mut xfer = ControlTransfer::device_to_host(host::get_descriptor(2, 0, length));
+    assert_eq!(
+        xfer.step(&g.bus, DeviceAddress::DEFAULT, mps),
+        Progress::Moved
+    );
+    while g.pop().is_some() {}
+
+    g.write(diep(0) + 0x10, (packets << 19) | reply.len() as u32);
+    g.write(diep(0), mpsiz | EPCTL_EPENA | EPCTL_CNAK);
+    g.push(0, reply);
+
+    let mut sizes = Vec::new();
+    for packet in 0..packets {
+        let before = xfer.data().len();
+        assert_eq!(
+            xfer.step(&g.bus, DeviceAddress::DEFAULT, mps),
+            Progress::Moved,
+            "packet {packet} of {packets} goes out rather than being NAKed"
+        );
+        sizes.push(xfer.data().len() - before);
+        let xfrc = g.read(diep(0) + 0x08) & DIEPINT_XFRC != 0;
+        assert_eq!(
+            xfrc,
+            packet + 1 == packets,
+            "DIEPINT0.XFRC only once the last packet has gone"
+        );
+        let left = packets - packet - 1;
+        assert_eq!(
+            (g.read(diep(0) + 0x10) >> 19) & 0x3,
+            left,
+            "DIEPTSIZ0.PKTCNT counts down"
+        );
+    }
+    assert_eq!(g.read(diep(0) + 0x10) & 0x7f, 0, "XFRSIZ reaches zero");
+    assert_eq!(g.read(diep(0)) & EPCTL_EPENA, 0, "the endpoint disarms");
+
+    g.arm_ep0_out();
+    assert_eq!(
+        xfer.step(&g.bus, DeviceAddress::DEFAULT, mps),
+        Progress::Done
+    );
+    assert_eq!(xfer.data(), reply);
+    sizes
+}
+
+#[test]
+fn an_ep0_in_transfer_of_two_packets_goes_out_whole() {
+    // RM0351 Rev 11 §47.15.48: `DIEPTSIZ0.PKTCNT` is bits 20:19. A 118-byte
+    // configuration descriptor sent as one transfer is `PKTCNT` = 2 — read as
+    // one bit, that is zero, and every `IN` was NAKed for good.
+    let reply: Vec<u8> = (0..118u8).collect();
+    assert_eq!(ep0_in_in_one_transfer(&reply, 2, 0), vec![64, 54]);
+}
+
+#[test]
+fn the_longest_ep0_in_transfer_goes_out_whole() {
+    // The most the 7-bit `XFRSIZ` can describe, 127 bytes, at 64 bytes a
+    // packet: one full packet and a short one.
+    let reply: Vec<u8> = (0..127u8).map(|b| b ^ 0x5a).collect();
+    assert_eq!(ep0_in_in_one_transfer(&reply, 2, 0), vec![64, 63]);
+}
+
+#[test]
+fn an_ep0_in_transfer_of_three_packets_goes_out_whole() {
+    // `PKTCNT` = 3, the top of its two bits. At 64 bytes a packet no 7-bit
+    // `XFRSIZ` needs three, so endpoint zero is at 32 (`MPSIZ` = 1): 80 bytes
+    // are two full packets and a short one.
+    let reply: Vec<u8> = (0..80u8).map(|b| b.wrapping_mul(7)).collect();
+    assert_eq!(ep0_in_in_one_transfer(&reply, 3, 1), vec![32, 32, 16]);
+}
+
+#[test]
+fn ep0_out_keeps_a_one_bit_packet_count() {
+    // RM0351 §47.15.53: `DOEPTSIZ0.PKTCNT` is bit 19 alone, bits 28:20
+    // reserved. A count of two written there reads to the core as zero, so
+    // the endpoint takes nothing.
+    let g = gadget();
+    g.bring_up();
+    g.plug_in();
+    g.write(doep(0) + 0x10, (2 << 19) | 64);
+    g.write(doep(0), EPCTL_EPENA | EPCTL_CNAK);
+    assert_eq!(
+        g.bus.write(DeviceAddress::DEFAULT, 0, &[0; 8]).status,
+        Status::Nak
+    );
+
+    // Bit 19 set alongside bit 20 is a count of one, and only bit 19 counts
+    // down: bit 20 is left as the firmware wrote it.
+    g.write(doep(0) + 0x10, (3 << 19) | 64);
+    assert_eq!(
+        g.bus.write(DeviceAddress::DEFAULT, 0, &[0; 8]).status,
+        Status::Ack
+    );
+    assert_eq!((g.read(doep(0) + 0x10) >> 19) & 0x3, 0b10);
+    assert_eq!(g.read(doep(0)) & EPCTL_EPENA, 0, "one packet ended it");
 }
 
 #[test]
