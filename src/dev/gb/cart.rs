@@ -1017,15 +1017,18 @@ impl Device for GbCart {
     }
 
     fn reset(&self, kind: ResetKind) {
+        let battery = self.shared.cart.kind.battery;
         let mut banks = self.shared.banks.lock();
-        let rtc = banks.rtc;
+        let kept = *banks;
         *banks = Banks::default();
-        // Battery-backed state survives a warm reset, and so does the clock —
-        // the whole point of the battery is that pulling the reset line does not
-        // reach it.
-        if kind != ResetKind::Cold && self.shared.cart.kind.battery {
-            banks.rtc = rtc;
-            banks.rtc_latched = rtc;
+        // A battery keeps the clock through every kind of reset, power-on
+        // included: the whole point of it is that the console's supply does
+        // not reach it (Pan Docs, *MBC3*). The crystal's part-second goes with
+        // it, so a power cycle is not a free half-second.
+        if battery {
+            banks.rtc = kept.rtc;
+            banks.rtc_latched = kept.rtc;
+            banks.rtc_residual = kept.rtc_residual;
         }
         self.shared.ram_enabled.store(
             self.shared.cart.kind.ram_always_enabled(),
@@ -1033,7 +1036,10 @@ impl Device for GbCart {
         );
         self.shared.republish(&banks);
         drop(banks);
+        // And the RAM, for the same reason. Without a battery a power cycle
+        // loses it; zeroed rather than left undefined, for determinism.
         if kind.is_power_on()
+            && !battery
             && let Some(ram) = &self.shared.ram
         {
             let _ = ram.fill(0, ram.len(), 0);

@@ -264,6 +264,41 @@ fn battery_ram_is_published_for_a_front_end_and_plain_ram_is_not() {
 }
 
 #[test]
+fn a_power_cycle_keeps_battery_ram_and_clears_plain_ram() {
+    // $03 is MBC1+RAM+battery, $02 the same without the battery.
+    for (kind, battery) in [(0x03, true), (0x02, false)] {
+        for reset in [ResetKind::Cold, ResetKind::Wake] {
+            let cart = banked_cart(4, kind, 0x02);
+            cart.poke_ram(0x123, 0xa5);
+            Device::reset(&cart, reset);
+            let expected = if battery { 0xa5 } else { 0x00 };
+            assert_eq!(
+                cart.peek_ram(0x123),
+                Some(expected),
+                "type ${kind:02x} after {reset:?}"
+            );
+        }
+        // A reset line never reaches the RAM, battery or not.
+        let cart = banked_cart(4, kind, 0x02);
+        cart.poke_ram(0x123, 0xa5);
+        Device::reset(&cart, ResetKind::Warm);
+        assert_eq!(cart.peek_ram(0x123), Some(0xa5));
+    }
+}
+
+#[test]
+fn a_power_cycle_keeps_the_battery_clock_and_its_part_second() {
+    let cart = banked_cart(4, 0x10, 0x02); // MBC3+timer+RAM+battery
+    Device::advance_to(&cart, RTC_HZ * 75 + RTC_HZ / 2);
+    Device::reset(&cart, ResetKind::Cold);
+    let rtc = cart.rtc().expect("a clock");
+    assert_eq!((rtc.minutes, rtc.seconds), (1, 15));
+    // The half second carried: another half makes the next one.
+    Device::advance_to(&cart, RTC_HZ * 76);
+    assert_eq!(cart.rtc().expect("a clock").seconds, 16);
+}
+
+#[test]
 fn the_mbc3_clock_counts_its_own_crystals_ticks() {
     // $10 is MBC3 with RAM, a battery and the timer.
     let cart = banked_cart(4, 0x10, 0x02);
