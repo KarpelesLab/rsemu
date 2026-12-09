@@ -10,21 +10,26 @@ rsemu's own monitors, one board's demonstration firmware, the Woz Monitor of
 1976, and rsemu's own legacy PC BIOS — so the first thing on the page is a row
 of buttons rather than a file picker, and a visitor is typing at a 1976 monitor,
 or watching a PC/AT post — and now typing at it, and booting a diskette on it —
-a few seconds after landing. The other three want a cartridge, which is the
-visitor's to supply.
+a few seconds after landing. The other four — NES, Game Boy, Master System and
+SNES — want a cartridge, which is the visitor's to supply, and they are played
+on the keyboard or on a gamepad.
 
 It is a **Vue 3 application built by Vite**, published to
-<https://karpeleslab.github.io/rsemu/> by `.github/workflows/pages.yml`.
+<https://rsemu.github.io/rsemu/> by `.github/workflows/pages.yml`. The source
+is at <https://github.com/rsemu/rsemu>.
 
 | Path | What it is |
 | --- | --- |
 | `index.html` | Vite's entry document: a mount point and one module script |
 | `src/main.js` | mounts the app |
 | `src/App.vue` | the chrome — picker, transport, media, save states, prose |
-| `src/session.js` | the frame loop, the canvas, the keyboard: **no Vue in here** |
+| `src/session.js` | the frame loop, the canvas, the keyboard, the gamepads: **no Vue in here** |
+| `src/settings.js` | the visitor's settings and controller maps, kept in `localStorage` |
+| `src/gamepad.js` | the Gamepad API, read once a frame and turned into a controller mask |
+| `src/slots.js` | the quick-save slots, kept in IndexedDB and keyed by cartridge |
 | `src/rsemu.js` | the entire JavaScript side of the wasm boundary — one class |
 | `src/jit.js` | the WebAssembly JIT's embedder: three imports, no semantics |
-| `src/components/` | `ScreenView`, `TerminalView`, `StatGrid`, `PadLegend` |
+| `src/components/` | `ScreenView`, `TerminalView`, `StatGrid`, `PadLegend`, `SettingsPanel`, `SaveSlots` |
 | `src/styles.css` | the design tokens and the handful of shared primitives |
 | `public/rsemu.wasm` | *not committed* — a cargo build product you copy in |
 | `check.mjs` | the same module and the same built site, verified headlessly |
@@ -106,7 +111,20 @@ Four layers, and it is what gates the Pages deploy:
    fake clock: two seconds of loop time, ~120 whole 256×240 blits, pause actually
    stopping the machine, step advancing exactly one frame, `Z` becoming
    controller bit `$80`, `FF00`↵ typed at RSMON coming back as a memory dump, and
-   the same at Wozmon through the page's own one-click path. The PC/AT gets a
+   the same at Wozmon through the page's own one-click path. The **SNES** boots
+   on a cartridge generated here whose NMI handler copies the automatic joypad
+   read into the backdrop colour, so the *picture is the pad*: each of six button
+   combinations — all twelve buttons among them — is pressed through
+   `rsemu_set_buttons` and read back off the framebuffer as the exact colour the
+   S-CPU's `$4218` would make, for NTSC and PAL. Its picture is checked at
+   256×224, its sound for two interleaved channels. The driver then plays it
+   with fake gamepads in the W3C standard layout: a pad's name reaches the page,
+   keyboard and gamepad press together and release independently, a second pad
+   is controller 2, unplugging one is noticed and lets go of what it held, F5
+   and F9 reach the page and never the pad, a remap skips a reserved key and
+   ignores a pad button already down, and a remapped key or button takes effect
+   without a reboot. The settings sanitiser and the cartridge digest are checked
+   on their own. The PC/AT gets a
    transcript of its own, read off the *picture*: after 240 frames the screen
    has three lines of ink on it and nothing below them, and the nine-by-sixteen
    block of pixels that is the `B` of `BIOS` on the banner is byte-identical to
@@ -160,12 +178,13 @@ the module it fetched, so this table describes the build rather than the page:
 | `nes-ntsc`, `nes-pal` | picture and sound, controller on the keyboard | **yes** — a `.nes` cartridge, read here and never uploaded |
 | `gameboy` | a 160×144 picture in the DMG's four shades, eight buttons | **yes** — a `.gb` |
 | `sms-ntsc`, `sms-pal` | a 256×192 mode-4 picture, two pads and the Pause switch | **yes** — a `.sms` |
+| `snes-ntsc`, `snes-pal` | a 256×224 picture (up to 512×478 in hi-res and interlace), stereo sound, two twelve-button pads | **yes** — a `.sfc` or `.smc` (a copier header is skipped) |
 | `apple1` | a console: RSMON, rsemu's own monitor | no |
 | `beneater-6502` | a serial console, and a choice of *two* monitors: RSMON, or the Woz Monitor of 1976 | no |
 | `spi-panel` | a picture with nothing uploaded: an RV32 board configures an ST7272A over SPI and paints a gradient | no |
 | `pc-at` | **firmware, running**: rsemu's own BIOS posts on the board's VGA at 720×400, and you can type at it and boot a diskette on it | no — the `bios` slot takes your own image if you have one, and the `floppy`, `hd0`, `hd1` and `vgabios` slots take one *as well* |
 
-The three that want a file sit in the same quadrant as each other and a
+The four that want a file sit in the same quadrant as each other and a
 different one from the rest: there is nothing to press until the visitor opens
 a cartridge, because rsemu ships none and never will (`ROADMAP.md` §1). The
 page says so — the picker puts the two quadrants in their own `<optgroup>`s,
@@ -173,7 +192,14 @@ page says so — the picker puts the two quadrants in their own `<optgroup>`s,
 `check.mjs` proves the path anyway by generating a cartridge of its own for
 each of them.
 
-The module is **3 098 724 bytes** (789 254 gzipped, so ≈771 KiB over the wire).
+The SNES is the newest and costs **+345 085 bytes** (4 463 465 → 4 808 550,
+`--release` and unstripped; +85 354 gzipped, so ≈1.17 MiB over the wire in
+all): a 65C816, an SPC700, the S-DSP and the S-PPU pair. `snes-pal` is free on
+top of it — the same classes on a different crystal. The figures below were
+measured before it and before several other rounds of growth, and are kept for
+the decisions they record rather than as the current size.
+
+The module was **3 098 724 bytes** (789 254 gzipped, so ≈771 KiB over the wire).
 The Game Boy and the Master System cost **406 KB** of that between them — two
 CPU cores (SM83 and Z80) and two video chips, which is most of a console each;
 measured as 1 416 362 bytes before and 1 822 234 after, both `--release` and
@@ -460,9 +486,64 @@ and `No bootable device.` comes back. No font table at either end.
   the machine**: rsemu still produces every sample and the page throws them
   away, and the state hash is identical either way — `check.mjs` asserts exactly
   that, headlessly.
+* **SNES** — picture, sound and two pads. The S-PPU's frame changes shape with
+  the mode a game is in — 256 or 512 wide, 224 or 239 lines, doubled when
+  interlaced — and the canvas follows it pixel for pixel, but the *layout* is
+  always one 256-wide TV picture (`baseSize` in `App.vue`), so the screen does
+  not jump to twice its size when a game switches into hi-res. Sound is the
+  S-DSP's 32 kHz stereo, resampled in Rust like every other chip's; the page
+  copies two interleaved channels into the `AudioBuffer`. The pad is the same
+  `rsemu_set_buttons` every console uses, with X, Y, L and R in bits
+  `0x100`–`0x800` above the eight the NES defined; `host::input`'s `Pads`
+  puts them in the pad's own B-first order.
+
+  It is the heaviest machine on the page: the generated test cartridge runs a
+  frame in about 13 ms under node's V8 on a desktop, against a 16.6 ms budget,
+  so a real game on a slow machine may run below full speed. The catch-up cap
+  then makes it run *slow* rather than stutter.
+* **Gamepads** — the Gamepad API, polled once per animation frame in
+  `session.js` (`src/gamepad.js` does the reading). Pads take controller ports
+  in the browser's index order: the first is controller 1 *together with* the
+  keyboard and the on-screen pad — each source is held separately and OR-ed, so
+  releasing a key never lets go of a pad button — and the second is controller
+  2; a Game Boy has one matrix, so there every pad is controller 1. The
+  default map is positional on the W3C standard layout (bottom face button is a
+  SNES's B, right is A, left Y, top X, bumpers and triggers L and R), the left
+  stick always steers the d-pad, and the controller panel names each connected
+  pad and its port. A browser exposes no pad until a button has been pressed
+  on it, and the panel says so.
+* **Settings** — a collapsed panel, persisted in `localStorage`
+  (`src/settings.js`): scale (fit the space, or a fixed ×1–×6 capped by it),
+  integer scaling, smoothing, the stats panel and an FPS overlay; per-family
+  keyboard and gamepad maps, remapped by clicking a binding and pressing the
+  key or button; and the sound panel's volume and mute. Maps are keyed by
+  `KeyboardEvent.code`, so they are positions rather than letters. A stored map
+  is sanitised on load — a button the pad has not got or a reserved key is
+  dropped — because storage outlives the code that wrote it.
 * **Save states** — `Save to a file` writes a file this tab produced;
   `Restore` reads one back into an identically configured machine. Nothing is
   uploaded, and a save state can also be dropped onto the page.
+
+  Beside them, **four quick-save slots per cartridge** in IndexedDB
+  (`src/slots.js`), each with its time and a thumbnail drawn from the frame
+  buffer. A slot is filed under the machine's catalog name plus a SHA-256 of
+  every image the boot bound (`builtin:<name>` for one the module carries), so
+  the same game under another file name finds its slots and a different game
+  sees none — which matters because two SNES cartridges with the same SRAM size
+  are "identically configured" as far as `rsemu_load` can tell, and a slot from
+  one would load into the other. Only this cartridge's slots are listed, and
+  `getSlot` refuses a record filed under any other key. **F5** saves the
+  highlighted slot, **F9** loads it, **F6**/**F7** move between them; function
+  keys, Tab and Escape are reserved, so no game map can take them, and while a
+  PC's picture has focus they are the guest's instead.
+
+  **Battery SRAM is not persisted on its own.** `snes.cart` keeps its SRAM in a
+  `RamStore` no export reaches — there is no route from a `dyn Device` to it,
+  by design (`core::device`'s `Export` doc) — so saving it separately would
+  need a new seam on the Rust side, which this page does not invent. A
+  snapshot carries it (the cartridge's `save` writes every SRAM byte), so a
+  quick slot or a state file keeps a game's battery save along with everything
+  else; what is missing is SRAM surviving a *fresh boot* without one.
 * **Step** is a *frame* step. `rsemu_run_frame` is the finest advance the ABI
   offers; there is no instruction- or cycle-step export, and the button says
   "Step frame" rather than implying one.
