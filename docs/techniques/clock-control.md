@@ -38,14 +38,39 @@ of the time model, and under `ThreadingMode::Parallel` a real data race.
    the tail of one (`close_round`, `close_round_slaved`), the tail of
    `Machine::run_quantum`/`advance_to` after lazily advanced devices have been
    caught up, and `Machine::reset`.
-2. **A request carries no timestamp**, several requests for one domain coalesce
-   to the last, and the batch is sorted by `DomainId` before it is applied. The
-   result is therefore a function of *what* was asked for and not of where in
-   the round it was asked, nor of the order two devices wrote their registers
-   in. That is the property the determinism gate needs: two runs that program
-   the same PLL at different cycles of the same round are in the same state
-   afterwards, tick counters and all. `where_in_a_round_the_write_happened_changes_nothing`
-   is the test.
+2. **A processor's request makes its own boundary, at the write.** The
+   scheduler builds its `ClockControl` with `ClockControl::ending_turns`: a
+   request made from inside a deterministic round ends the executing
+   processor's turn at the instruction that made it, exactly as a device's
+   new event does (`TickCursor::settle`), and the round closes there. The
+   change is applied with the processor's crystal standing at that
+   instruction's boundary — brought up to it if an idle runnable sharing the
+   crystal left it a tick short — and runs at the new rate from the next
+   instruction. That is the hardware's answer: RM0090 §7.3.3 has a prescaler
+   dividing by its new factor 1 to 16 AHB cycles after the write, `SWS`
+   follows `SW` once the switch has synchronised, and a PLL is selected only
+   after the guest has seen it lock. Before this rule a request waited for the
+   *next* boundary, wherever an unrelated device happened to put it: an
+   unwatched PWM timer ending rounds every ten cycles made Foundation
+   Passport's clock changes land at once, and the same firmware without it
+   ran up to a millisecond at the old rate (rsemu#219).
+
+   When the round's end falls *inside* the writing instruction — another
+   device's event lands among its cycles — the round closes a few cycles short
+   of the write, and the change is held for the write's own point
+   (`Scheduler::clock_hold`); the next round ends on it. A snapshot taken in
+   that gap carries the held requests in the scheduler chunk.
+
+   Requests made while no processor executes (from a round's close, a
+   device's own event, between rounds), under the dispatched threading modes,
+   or from a core that takes no stop view land at the next boundary as
+   before. A request carries no timestamp, several requests for one domain
+   coalesce to the last, and the batch is sorted by `DomainId` before it is
+   applied, so the result is a function of *what* was asked for and of the
+   instruction that asked, not of the order two devices wrote their registers
+   in. `where_a_re_rating_lands_does_not_depend_on_other_devices` (in
+   `core/sched/tests.rs`) and `tests/stm32_clock_change_instant.rs` are the
+   tests.
 3. **Counters are continuous.** `ClockForest::set_ratings` materializes every
    counter in each changed subtree *before* any rating moves, so ticks counted
    at the old rate stay counted at the old rate and counting continues at the
@@ -90,7 +115,7 @@ off an 8 MHz can reaches `A = 42`, a 336 MHz unit tick, and about 1700 years of
 * **It gates only on request.** An output whose source has stopped leaves its
   domain at the rate it had; nothing infers a stop from a rating. A controller
   that knows a domain has stopped says so with `ClockControl::request_gate`,
-  which, like a rate change, takes effect at the next scheduling boundary
+  which, like a rate change, takes effect at the boundary rule 2 gives it
   (`ClockForest::set_gated` underneath). The RP2350's `WAKE_EN`/`SLEEP_EN`
   gates and DORMANT are the worked example: a closed gate stops the block's
   domain, so the block itself never consults a gate on its hot path.
