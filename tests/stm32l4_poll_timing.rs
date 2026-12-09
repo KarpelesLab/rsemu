@@ -285,24 +285,29 @@ fn polled(m: &Machine) -> [u64; 3] {
 /// was answered from where the round began: a millisecond quantum showed it
 /// nineteen values.
 ///
-/// With a DMA channel enabled that is still what this board gives — the
-/// timer is on the crystal two runnables then share and its counter is read
-/// where the round began — so that case is not asserted here.
+/// The same with a DMA channel enabled, when the timer is on the crystal
+/// two runnables then share: a read is answered where the reading core
+/// stands (`st.tim`'s *Where an access happens*, `LazyLink::accessor_tick`),
+/// not where the round began, so the loop sees the same counts between the
+/// same reads as without one.
 #[test]
 fn a_loop_polling_a_running_timer_sees_every_count_at_any_quantum() {
     let mut seen = Vec::new();
-    for quantum in QUANTA_NS {
-        let mut m = boot(&poll_loop((TIM2 + 0x24) as u32, false), quantum, false);
-        wr(&m, RCC_APB1ENR1, rd(&m, RCC_APB1ENR1) | 1);
-        wr(&m, TIM2 + 0x28, 99); // PSC
-        wr(&m, TIM2 + 0x2C, 0xffff_ffff); // ARR: TIM2 is the 32-bit one
-        wr(&m, TIM2 + 0x14, 1); // EGR.UG, which is what loads the prescaler
-        wr(&m, TIM2, 1); // CEN
-        run_to(&mut m, 20);
-        let [reads, changes, value] = polled(&m);
-        assert_eq!(changes, 20 * HZ / 1_000 / 100 - 1, "quantum {quantum} ns");
-        assert_eq!(value, changes, "it counts from zero: quantum {quantum} ns");
-        seen.push(reads);
+    for dma in [false, true] {
+        for quantum in QUANTA_NS {
+            let what = format!("quantum {quantum} ns, DMA channel enabled: {dma}");
+            let mut m = boot(&poll_loop((TIM2 + 0x24) as u32, false), quantum, dma);
+            wr(&m, RCC_APB1ENR1, rd(&m, RCC_APB1ENR1) | 1);
+            wr(&m, TIM2 + 0x28, 99); // PSC
+            wr(&m, TIM2 + 0x2C, 0xffff_ffff); // ARR: TIM2 is the 32-bit one
+            wr(&m, TIM2 + 0x14, 1); // EGR.UG, which is what loads the prescaler
+            wr(&m, TIM2, 1); // CEN
+            run_to(&mut m, 20);
+            let [reads, changes, value] = polled(&m);
+            assert_eq!(changes, 20 * HZ / 1_000 / 100 - 1, "{what}");
+            assert_eq!(value, changes, "it counts from zero: {what}");
+            seen.push(reads);
+        }
     }
     assert!(
         seen.iter().all(|&reads| reads == seen[0]),
