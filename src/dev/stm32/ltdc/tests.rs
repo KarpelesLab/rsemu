@@ -746,3 +746,35 @@ fn the_pixel_source_is_the_active_area_whatever_the_glass() {
     assert_eq!(line, wide);
     assert_ne!(line[7], [0; 3], "the last column is there");
 }
+
+/// [`State::frames_within`] — what a host reads when the controller was
+/// passed by (`Shared::frames_now`) — is what walking there counts, from
+/// every phase of the frame, for spans short of a line to many frames.
+#[test]
+fn counting_frames_forward_is_walking_there() {
+    let mut st = State::reset(0);
+    st.sscr = (1 << 16) | 1;
+    st.bpcr = (3 << 16) | 3;
+    st.awcr = (13 << 16) | 9;
+    st.twcr = (16 << 16) | 11;
+    let frame = st.timing().frame_ticks();
+    // Enabled: held at the last pixel, so the next clock starts line 0.
+    st.gcr = GCR_LTDCEN;
+    st.x = 16;
+    st.y = 11;
+    for _ in 0..(2 * frame) {
+        for elapsed in (0..3 * frame).chain([10 * frame - 1, 10 * frame, 10 * frame + 5]) {
+            let mut walked = st.clone();
+            walked.run(elapsed);
+            assert_eq!(
+                walked.frames - st.frames,
+                st.frames_within(elapsed),
+                "{elapsed} clocks from ({}, {})",
+                st.x,
+                st.y
+            );
+        }
+        st.run(1);
+    }
+    assert!(st.frames >= 2);
+}
