@@ -7,12 +7,16 @@
 // frame loop and the framebuffer sixty times a second. What crosses back into
 // Vue is a handful of numbers and one string.
 
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from "vue";
 import { Session } from "./session.js";
+import { SLOT_COUNT, familyOf, loadSettings, storeSettings } from "./settings.js";
+import { cartKey, digest, getSlot, listSlots, putSlot, slotsSupported, thumbnail } from "./slots.js";
 import ScreenView from "./components/ScreenView.vue";
 import TerminalView from "./components/TerminalView.vue";
 import StatGrid from "./components/StatGrid.vue";
 import PadLegend from "./components/PadLegend.vue";
+import SettingsPanel from "./components/SettingsPanel.vue";
+import SaveSlots from "./components/SaveSlots.vue";
 
 const session = new Session();
 
@@ -68,7 +72,22 @@ const soundSupported = ref(false);
 const soundWanted = ref(false);
 const soundOn = ref(false);
 const soundRate = ref(0);
-const volume = ref(70);
+
+// The visitor's settings, persisted in localStorage. Reactive here for the
+// panel; the session gets a plain deep copy whenever it changes, so the frame
+// loop never reads a key map through a Proxy.
+const settings = reactive(loadSettings());
+const volume = computed(() => settings.volume);
+
+// The gamepads the browser exposes, as the session last saw them.
+const gamepads = ref([]);
+
+// Quick-save slots. `cartId` is the key the running cartridge's slots are filed
+// under — the machine's name and a digest of every image the boot bound — and
+// null when nothing is running or the digest is still being taken.
+const cartId = ref(null);
+const slotRecords = ref({});
+const slotsOk = slotsSupported();
 
 const stats = ref({
   running: false,
@@ -87,6 +106,20 @@ const stats = ref({
 });
 
 const terminal = ref(null);
+
+// The controller family of what is running: which buttons it has, and which
+// key and gamepad maps are in force.
+const family = computed(() => familyOf(running.value?.machine.name));
+
+// The picture's size for layout. A SNES frame is 256 or 512 wide and 224 to
+// 478 tall by mode, but it is one TV picture either way; laying it out by its
+// pixel count would make the screen double in size when a game went hi-res.
+const baseSize = computed(() => {
+  const w = stats.value.width || 256;
+  const h = stats.value.height || 240;
+  if (family.value !== "snes") return { width: w, height: h };
+  return { width: w >= 512 ? w / 2 : w, height: h >= 300 ? h / 2 : h };
+});
 
 // -- derived ----------------------------------------------------------------
 
@@ -204,6 +237,21 @@ function say(text, error = false) {
 
 // -- lifecycle --------------------------------------------------------------
 
+// Every change is stored at once. A deep copy rather than `toRaw`, because
+// `toRaw` is shallow and the maps are nested.
+watch(settings, () => storeSettings(JSON.parse(JSON.stringify(settings))), { deep: true });
+
+// Only a change to the maps reaches the session, because taking new maps
+// releases every key held: moving the quick-save slot with F6 must not let go
+// of the d-pad.
+watch(
+  () => JSON.stringify([settings.keys, settings.pads]),
+  (maps) => {
+    const [keys, pads] = JSON.parse(maps);
+    session.configure({ keys, pads });
+  },
+);
+
 onMounted(async () => {
   session.on({
     stats: (s) => {
@@ -215,11 +263,14 @@ onMounted(async () => {
     console: (text) => (consoleText.value = text),
     status: (s) => (status.value = s),
     buttons: (mask) => (held.value = mask),
+    gamepads: (list) => (gamepads.value = list),
+    hotkey: onHotkey,
   });
+  session.configure(JSON.parse(JSON.stringify(settings)));
 
   try {
     // Relative to the page, which is what makes the same `dist/` work at
-    // https://karpeleslab.github.io/rsemu/ and at http://localhost:8000/.
+    // https://rsemu.github.io/rsemu/ and at http://localhost:8000/.
     await session.load("./rsemu.wasm");
   } catch (e) {
     phase.value = "dead";
@@ -248,6 +299,7 @@ onMounted(async () => {
   image.value = entry.value?.builtins.length ? 0 : FROM_FILE;
 
   soundSupported.value = session.soundSupported;
+  session.soundWanted = session.soundSupported && !settings.muted;
   soundWanted.value = session.soundWanted;
   session.setVolume(volume.value / 100);
 
@@ -279,12 +331,19 @@ function boot() {
  * buttons do not depend on a `watch` having run first.
  */
 async function bootWith(m, b) {
+  // What the boot binds, named before it happens: the slots are filed under
+  // it, so it has to describe the bytes the machine is about to run.
+  const bound = b ? null : m.media ? romBytes : null;
+  const staging = staged.value.map((s) => `${s.slot}=${s.digest}`);
+  cartId.value = null;
+  slotRecords.value = {};
   try {
     session.boot(m, romBytes, b);
   } catch (e) {
     say(String(e?.message ?? e), true);
     return;
   }
+  identify(m, b, bound, staging);
   booted.value = true;
   running.value = { machine: m, image: b };
   hasVideo.value = session.hasVideo;
@@ -331,6 +390,7 @@ function reset() {
 
 function toggleSound() {
   soundWanted.value = session.toggleSound();
+  settings.muted = !soundWanted.value;
   soundOn.value = session.soundOn;
   soundRate.value = session.speaker.rate;
   say(
@@ -341,7 +401,7 @@ function toggleSound() {
 }
 
 function onVolume(event) {
-  volume.value = Number(event.target.value);
+  settings.volume = Number(event.target.value);
   session.setVolume(volume.value / 100);
 }
 
@@ -353,6 +413,9 @@ function eject() {
   hasConsole.value = false;
   hasKeyboard.value = false;
   hasPad.value = false;
+  identifying += 1; // a digest still in flight belongs to nothing now
+  cartId.value = null;
+  slotRecords.value = {};
   say("Machine shut down.");
 }
 
@@ -386,9 +449,12 @@ async function onBayPicked(event) {
     say(String(e?.message ?? e), true);
     return;
   }
+  // Staged media is part of what a snapshot was taken with, so it is part of
+  // the key the quick-save slots are filed under.
+  const id = await digest(image);
   staged.value = [
     ...staged.value.filter((s) => s.slot !== slot.name),
-    { slot: slot.name, name: file.name, size: image.length },
+    { slot: slot.name, name: file.name, size: image.length, digest: id },
   ];
   say(
     `${file.name}: ${bytes(image.length)} read into the “${slot.name}” slot. ` +
@@ -449,6 +515,105 @@ function onStatePicked(event) {
   if (file) restoreFile(file);
   event.target.value = ""; // so the same file can be loaded twice
 }
+
+// -- quick-save slots ---------------------------------------------------------
+
+/**
+ * Work out the key this boot's slots are filed under, then list them.
+ *
+ * A digest of the cartridge rather than its file name: the same game under
+ * another name finds its slots, and a different game under the same name does
+ * not. Asynchronous because `crypto.subtle` is, so a slot cannot be used until
+ * it has finished — and if the machine was rebooted meanwhile, the answer
+ * belongs to nothing and is dropped.
+ */
+async function identify(m, b, bound, staging) {
+  const token = (identifying += 1);
+  let media;
+  if (b) media = `builtin:${b.name}`;
+  else if (bound) media = await digest(bound);
+  else media = "none";
+  if (token !== identifying) return;
+  cartId.value = cartKey(m.name, [media, ...staging]);
+  await refreshSlots();
+}
+let identifying = 0;
+
+async function refreshSlots() {
+  const key = cartId.value;
+  if (!key || !slotsOk) return;
+  try {
+    const records = await listSlots(key);
+    if (cartId.value === key) slotRecords.value = records;
+  } catch (e) {
+    say(`The browser refused its slot storage: ${e?.message ?? e}`, true);
+  }
+}
+
+async function quickSave(slot) {
+  const key = cartId.value;
+  if (!booted.value || !key) return;
+  if (!slotsOk) return say("This browser has no IndexedDB, so there is nowhere to keep a slot.", true);
+  let state;
+  try {
+    state = session.save();
+  } catch (e) {
+    return say(String(e?.message ?? e), true);
+  }
+  const hash = session.emu.stateHash();
+  // Taken straight after the snapshot, from the same frame buffer.
+  const thumb = thumbnail(session.picture());
+  try {
+    await putSlot({
+      key,
+      slot,
+      machine: running.value.machine.name,
+      label: running.value.image?.name ?? rom.value?.name ?? "",
+      state,
+      hash,
+      thumb,
+    });
+  } catch (e) {
+    return say(`Slot ${slot + 1} was not saved: ${e?.message ?? e}`, true);
+  }
+  settings.slot = slot;
+  await refreshSlots();
+  say(`Saved slot ${slot + 1} — state hash ${hash}. Kept in this browser only.`);
+}
+
+async function quickLoad(slot) {
+  const key = cartId.value;
+  if (!booted.value || !key) return;
+  let record;
+  try {
+    record = await getSlot(key, slot);
+  } catch (e) {
+    return say(String(e?.message ?? e), true);
+  }
+  // `getSlot` already refuses another cartridge's record; this is the
+  // machine having changed while the read was in flight.
+  if (!record || cartId.value !== key || record.machine !== running.value?.machine.name) {
+    return say(`Slot ${slot + 1} is empty for this cartridge.`);
+  }
+  try {
+    session.restore(record.state);
+  } catch (e) {
+    return say(String(e?.message ?? e), true);
+  }
+  settings.slot = slot;
+  say(`Loaded slot ${slot + 1} — state hash ${session.emu.stateHash()}.`);
+}
+
+function onHotkey(action) {
+  const n = settings.slot;
+  if (action === "save") quickSave(n);
+  else if (action === "load") quickLoad(n);
+  else {
+    const step = action === "slot-next" ? 1 : SLOT_COUNT - 1;
+    settings.slot = (n + step) % SLOT_COUNT;
+    say(`Quick-save slot ${settings.slot + 1} selected — F5 saves there, F9 loads it.`);
+  }
+}
 </script>
 
 <template>
@@ -494,6 +659,12 @@ function onStatePicked(event) {
             v-show="booted && hasVideo"
             :width="stats.width || 256"
             :height="stats.height || 240"
+            :base-width="baseSize.width"
+            :base-height="baseSize.height"
+            :scale-mode="settings.scale"
+            :integer="settings.integer"
+            :smooth="settings.smooth"
+            :fps="settings.fpsOverlay ? stats.fps : null"
             :aspect="aspect"
             :paused="paused"
             :live="booted"
@@ -601,7 +772,7 @@ function onStatePicked(event) {
                 <span>{{ rom ? "Change file" : "Choose file" }}</span>
                 <input
                   type="file"
-                  accept=".nes,.gb,.gbc,.sms,.bin,.rom,.img,application/octet-stream"
+                  accept=".nes,.gb,.gbc,.sms,.sfc,.smc,.bin,.rom,.img,application/octet-stream"
                   aria-label="Cartridge or firmware image"
                   @change="onRomPicked"
                 />
@@ -669,7 +840,7 @@ function onStatePicked(event) {
                 Shut down
               </button>
             </div>
-            <StatGrid :stats="stats" :live="booted" />
+            <StatGrid v-if="settings.showStats" :stats="stats" :live="booted" />
           </div>
         </section>
 
@@ -748,6 +919,25 @@ function onStatePicked(event) {
               A snapshot restores into an identically configured machine — same description,
               same cartridge. The bytes never leave this tab.
             </p>
+            <SaveSlots
+              :records="slotRecords"
+              :count="SLOT_COUNT"
+              :selected="settings.slot"
+              :live="booted && cartId !== null"
+              :supported="slotsOk"
+              @save="quickSave"
+              @load="quickLoad"
+              @select="(n) => (settings.slot = n)"
+            />
+            <p class="hint">
+              <template v-if="!slotsOk">This browser has no IndexedDB, so there are no slots.</template>
+              <template v-else>
+                Quick slots belong to this cartridge — they are filed under a digest of it, so
+                another game never sees them. <kbd>F5</kbd> saves the highlighted slot,
+                <kbd>F9</kbd> loads it, <kbd>F6</kbd>/<kbd>F7</kbd> move between them. A
+                snapshot carries the cartridge's battery RAM with it.
+              </template>
+            </p>
           </div>
         </section>
 
@@ -757,10 +947,40 @@ function onStatePicked(event) {
             <PadLegend
               :held="held"
               :live="booted && hasPad"
+              :family="family ?? 'nes'"
+              :keys="settings.keys[family ?? 'nes']"
               @press="(bit) => session.setButton(bit, true)"
               @release="(bit) => session.setButton(bit, false)"
             />
+            <ul v-if="gamepads.length" class="pads">
+              <li v-for="g in gamepads" :key="g.index">
+                <span class="pad-name">{{ g.name }}</span>
+                <span class="mono dim">
+                  {{ g.port === null ? "not wired" : `controller ${g.port + 1}` }}{{
+                    g.standard ? "" : " · non-standard layout"
+                  }}
+                </span>
+              </li>
+            </ul>
+            <p v-else class="hint pads-hint">
+              No gamepad yet. Plug one in and press a button on it — a browser shows a page
+              no pad until then. The first is controller 1 beside the keyboard, the second
+              controller 2.
+            </p>
           </div>
+        </section>
+
+        <section class="panel">
+          <details class="settings-box">
+            <summary class="panel-title"><span>settings</span></summary>
+            <div class="panel-body">
+              <SettingsPanel
+                :settings="settings"
+                :family="family"
+                :capture="(kind) => session.capture(kind)"
+              />
+            </div>
+          </details>
         </section>
       </aside>
     </main>
@@ -794,7 +1014,7 @@ function onStatePicked(event) {
         hash is on screen; compare it with what <code>rsemu run</code> prints.
       </p>
       <p class="colophon">
-        <a href="https://github.com/KarpelesLab/rsemu">github.com/KarpelesLab/rsemu</a>
+        <a href="https://github.com/rsemu/rsemu">github.com/rsemu/rsemu</a>
         · MIT · the page is Vue 3 and Vite, both MIT
       </p>
     </footer>
@@ -1022,6 +1242,53 @@ h1 {
 
 .file.off {
   opacity: 0.42;
+}
+
+.pads {
+  display: grid;
+  gap: 0.3rem;
+  margin: 0.75rem 0 0;
+  padding: 0;
+  list-style: none;
+  font-size: 0.82rem;
+}
+
+.pads li {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 0.2rem 0.6rem;
+}
+
+.pad-name {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.pads-hint {
+  margin-top: 0.6rem;
+}
+
+.settings-box:not([open]) > summary {
+  border-bottom: 0;
+}
+
+.settings-box > summary {
+  cursor: pointer;
+  list-style: none;
+}
+
+.settings-box > summary::-webkit-details-marker {
+  display: none;
+}
+
+.settings-box > summary::after {
+  content: "▸";
+  color: var(--fg-faint);
+}
+
+.settings-box[open] > summary::after {
+  content: "▾";
 }
 
 /* -- about ----------------------------------------------------------------- */

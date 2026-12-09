@@ -14,7 +14,7 @@
 //      relative path — the site is published at /rsemu/ and served from / in
 //      development, and an absolute asset URL is a 404 in one of the two;
 //   3. the ABI works: boot a machine, run frames, take a save state, put it
-//      back, read the console;
+//      back, read the console, and press a SNES pad's twelve buttons;
 //   4. and the *picture* is a picture — the framebuffer is checked for more
 //      than one distinct colour, which no export list can tell you.
 //
@@ -184,8 +184,8 @@ if (!sitePath) {
   );
 
   // Every local URL the document names must exist on disk, and must be
-  // relative: the site lives at https://karpeleslab.github.io/rsemu/, so a
-  // leading slash points at someone else's site root.
+  // relative: the site lives at https://rsemu.github.io/rsemu/, so a leading
+  // slash points at someone else's site root.
   const refs = [...html.matchAll(/\b(?:src|href)="([^"]+)"/g)]
     .map((m) => m[1])
     .filter((u) => !/^(?:https?:|data:|mailto:|#)/.test(u));
@@ -418,6 +418,8 @@ const nes = machines.find((m) => m.name.startsWith("nes"));
 const apple1 = machines.find((m) => m.name === "apple1");
 const gameboy = machines.find((m) => m.name === "gameboy");
 const sms = machines.find((m) => m.name.startsWith("sms"));
+const snes = machines.find((m) => m.name === "snes-ntsc");
+const snesPal = machines.find((m) => m.name === "snes-pal");
 
 if (nes) {
   const image = romPath ? new Uint8Array(readFileSync(romPath)) : minimalNrom();
@@ -536,6 +538,126 @@ for (const [machine, image, label, shape] of [
   emu.load(state);
   check(emu.stateHash() === hash, `${label}: and loading the snapshot restores it`);
   emu.shutdown();
+}
+
+// ---------------------------------------------------------------------------
+// 2a. The SNES, and a pad with twelve buttons
+// ---------------------------------------------------------------------------
+//
+// The cartridge is generated below (`minimalSnes`): its NMI handler waits for
+// the automatic joypad read and writes JOY1 into CGRAM colour 0, the backdrop,
+// so the **picture is the pad**. Pressing a button through the ABI and reading
+// the colour back off the framebuffer proves the whole path — `rsemu_set_buttons`,
+// `host::input`'s translation into the pad's B-first order, the S-CPU's
+// serial read at $4218, and the S-PPU's output — with no peek export, and it
+// proves X, Y, L and R survive the trip as well as the eight the other
+// consoles share.
+
+/** JOY1 as the S-CPU's auto-read leaves it, from an ABI mask (fullsnes, "SNES Controllers"). */
+function joy1(mask) {
+  const B = Rsemu.BUTTONS;
+  const bit = (b, v) => (mask & b ? v : 0);
+  const high =
+    bit(B.b, 0x80) | bit(B.y, 0x40) | bit(B.select, 0x20) | bit(B.start, 0x10) |
+    bit(B.up, 0x08) | bit(B.down, 0x04) | bit(B.left, 0x02) | bit(B.right, 0x01);
+  const low = bit(B.a, 0x80) | bit(B.x, 0x40) | bit(B.l, 0x20) | bit(B.r, 0x10);
+  return { high, low };
+}
+
+/** The backdrop `minimalSnes` paints for `mask`, as the RGB the adapter emits. */
+function snesBackdrop(mask) {
+  const { high, low } = joy1(mask);
+  const c = high | ((low >> 1) << 8);
+  const ch = (shift) => {
+    const v = (c >> shift) & 31;
+    return (v << 3) | (v >> 2);
+  };
+  return [ch(0), ch(5), ch(10)];
+}
+
+if (snes) {
+  emu.boot(snes.index, minimalSnes());
+  check(emu.running, "the SNES boots");
+  check(emu.hasVideo, "the SNES has a picture");
+  check(emu.width === 256 && emu.height === 224, `SNES: ${emu.width}x${emu.height}, wanted 256x224`);
+  const periodMs = emu.frameMs();
+  check(periodMs > 16.6 && periodMs < 16.7, `SNES: ${periodMs.toFixed(4)} ms a frame, from its own crystal`);
+
+  let drawn = 0;
+  for (let i = 0; i < 30; i++) if (emu.runFrame()) drawn++;
+  check(drawn > 25, `${drawn} of 30 SNES frames produced a picture`);
+
+  check(emu.hasAudio, "the SNES has an audio device");
+  check(emu.audioChannels === 2, "stereo, as the S-DSP is");
+  emu.audioConsume(emu.audioFrames());
+  emu.runFrames(30);
+  const heard = emu.audioFrames();
+  check(heard > 20000, `half a second of SNES produced ${heard} stereo frames`);
+  const pcm = emu.audioView(heard);
+  check(pcm.length === heard * 2, "interleaved, two samples a frame");
+  check(pcm.every((v) => v >= -1 && v <= 1), "every SNES sample is a normalised float");
+  emu.audioConsume(heard);
+
+  check(emu.hasPad, "the SNES has controllers to press");
+  const B = Rsemu.BUTTONS;
+  const px = () => {
+    const p = emu.bytes(instance.exports.rsemu_frame_ptr(), instance.exports.rsemu_frame_len());
+    return [p[0], p[1], p[2]];
+  };
+  for (const [label, mask] of [
+    ["nothing", 0],
+    ["B", B.b],
+    ["A and Start", B.a | B.start],
+    ["X, Y, L and R", B.x | B.y | B.l | B.r],
+    ["Select and the d-pad", B.select | B.up | B.down | B.left | B.right],
+    ["all twelve", 0xfff],
+  ]) {
+    emu.setButtons(0, mask);
+    emu.runFrames(3);
+    const got = px();
+    const want = snesBackdrop(mask);
+    check(
+      got.join() === want.join(),
+      `SNES pad: ${label} reaches $4218 (backdrop ${got.join(",")}, wanted ${want.join(",")})`,
+    );
+  }
+  check(emu.buttons(0) === 0xfff, "and the module records all twelve bits");
+  // The whole frame is the backdrop, so one colour is right here.
+  const frame = emu.bytes(instance.exports.rsemu_frame_ptr(), instance.exports.rsemu_frame_len());
+  check(frame.length === 256 * 224 * 4, "SNES: four bytes a pixel");
+  check(frame.every((b, i) => i % 4 !== 3 || b === 255), "SNES: every pixel is opaque");
+  emu.setButtons(0, 0);
+
+  const hash = emu.stateHash();
+  const state = emu.save();
+  check(state.length > 0, `SNES: save state is ${state.length} bytes`);
+  emu.runFrames(5);
+  check(emu.stateHash() !== hash, "SNES: running changes the state hash");
+  emu.load(state);
+  check(emu.stateHash() === hash, "SNES: and loading the snapshot restores it");
+  emu.shutdown();
+}
+
+if (snesPal) {
+  emu.boot(snesPal.index, minimalSnes());
+  check(emu.running && emu.hasPad, "the PAL SNES boots on the same cartridge");
+  const periodMs = emu.frameMs();
+  check(periodMs > 19.9 && periodMs < 20.1, `PAL SNES: ${periodMs.toFixed(4)} ms a frame`);
+  emu.runFrames(3);
+  emu.setButtons(0, faceButtons());
+  emu.runFrames(3);
+  const p = emu.bytes(instance.exports.rsemu_frame_ptr(), 4);
+  check(
+    [p[0], p[1], p[2]].join() === snesBackdrop(faceButtons()).join(),
+    "and its pad reaches the machine too",
+  );
+  emu.shutdown();
+}
+
+/** A, B, X and Y: the four a PAL check presses. */
+function faceButtons() {
+  const B = Rsemu.BUTTONS;
+  return B.a | B.b | B.x | B.y;
 }
 
 if (apple1) {
@@ -985,6 +1107,149 @@ if (pcat && pcbios) {
   driver.shutdown();
 }
 
+// The SNES through the driver: its own key map, and gamepads. The Gamepad API
+// is a poll, so the session reads pads through a seam (`getGamepads`) and
+// this hands it fakes shaped like the W3C standard mapping.
+if (snes) {
+  const { DEFAULT_KEYS } = await import("./src/settings.js");
+  const B = Rsemu.BUTTONS;
+  const fakePad = (index, id, down = [], axes = [0, 0]) => ({
+    index,
+    id,
+    connected: true,
+    mapping: "standard",
+    axes,
+    buttons: Array.from({ length: 17 }, (_, i) => ({
+      pressed: down.includes(i),
+      value: down.includes(i) ? 1 : 0,
+    })),
+  });
+  let pads = [];
+  let reported = [];
+  const hotkeys = [];
+  driver.getGamepads = () => pads;
+  driver.on({ gamepads: (list) => (reported = list), hotkey: (h) => hotkeys.push(h) });
+
+  driver.boot(snes, minimalSnes());
+  check(
+    fakeCanvas.width === 256 && fakeCanvas.height === 224,
+    `the driver sizes the canvas to the SNES: ${fakeCanvas.width}x${fakeCanvas.height}`,
+  );
+  check(driver.family === "snes", "and knows it is a SNES");
+  const before = blits.length;
+  spin(1000);
+  check(blits.length - before > 50, `${blits.length - before} SNES blits in 1 s of loop time`);
+
+  check(DEFAULT_KEYS.snes.x[0] === "KeyS", "the SNES map puts X on S");
+  driver.key(press({ code: "KeyS", key: "s" }), true);
+  check(driver.emu.buttons(0) === B.x, "S presses X on a SNES, a button the NES map has not got");
+  driver.key(press({ code: "KeyQ", key: "q" }), true);
+  check(driver.emu.buttons(0) === (B.x | B.l), "and Q is L, held together with it");
+  driver.key(press({ code: "KeyS", key: "s" }), false);
+  driver.key(press({ code: "KeyQ", key: "q" }), false);
+  check(driver.emu.buttons(0) === 0, "releasing both lets go");
+
+  // A gamepad: Chrome's id, the left face button (Y), and the stick pushed up.
+  pads = [fakePad(0, "Xbox Wireless Controller (STANDARD GAMEPAD Vendor: 045e Product: 02ea)", [2], [0, -1])];
+  spin(50);
+  check(
+    reported.length === 1 && reported[0].name === "Xbox Wireless Controller" && reported[0].port === 0,
+    `a connected pad is reported by name (${JSON.stringify(reported)})`,
+  );
+  check(driver.emu.buttons(0) === (B.y | B.up), "its left face button is Y and the stick is the d-pad");
+  driver.key(press({ code: "KeyX", key: "x" }), true);
+  check(driver.emu.buttons(0) === (B.y | B.up | B.a), "keyboard and gamepad press together");
+  pads = [fakePad(0, pads[0].id, [], [0, 0])];
+  spin(50);
+  check(driver.emu.buttons(0) === B.a, "letting go of the pad leaves the key held");
+  driver.key(press({ code: "KeyX", key: "x" }), false);
+  check(driver.emu.buttons(0) === 0, "and the key's release lets go of the rest");
+
+  // A second pad is controller 2; unplugging the first releases what it held.
+  pads = [fakePad(0, "first", [4]), null, fakePad(2, "second", [5])];
+  spin(50);
+  check(
+    reported.map((p) => p.port).join() === "0,1",
+    "two pads, a hole between them: controller 1 and controller 2",
+  );
+  check(driver.emu.buttons(0) === B.l && driver.emu.buttons(1) === B.r, "L on pad 1, R on pad 2");
+  pads = [null, null, fakePad(2, "second", [5])];
+  spin(50);
+  check(reported.length === 1, "unplugging one is noticed");
+  check(driver.emu.buttons(0) === B.r && driver.emu.buttons(1) === 0, "and the survivor becomes controller 1");
+  pads = [];
+  spin(50);
+  check(reported.length === 0 && driver.emu.buttons(0) === 0, "and with none left, nothing is held");
+
+  // The page's own shortcuts. Function keys, and never the guest's.
+  driver.key(press({ code: "F5", key: "F5" }), true);
+  driver.key(press({ code: "F5", key: "F5" }), false);
+  driver.key(press({ code: "F9", key: "F9", repeat: true }), true);
+  driver.key(press({ code: "F9", key: "F9" }), true);
+  check(hotkeys.join() === "save,load", `F5 and F9 reach the page once each (${hotkeys.join()})`);
+  check(driver.emu.buttons(0) === 0, "and press nothing on the pad");
+
+  // Remapping: the next key goes to the capture, not the guest; a function
+  // key is refused and the capture keeps waiting.
+  const keyCapture = driver.capture("key");
+  driver.key(press({ code: "F5", key: "F5" }), true);
+  driver.key(press({ code: "KeyK", key: "k" }), true);
+  check((await keyCapture) === "KeyK", "a remap skips a reserved key and takes the next one");
+  driver.key(press({ code: "KeyK", key: "k" }), false);
+  check(driver.emu.buttons(0) === 0 && hotkeys.length === 2, "and neither reached the guest or the page");
+  pads = [fakePad(0, "first", [3])];
+  const padCapture = driver.capture("pad");
+  spin(20);
+  check(driver.capturing !== null, "a pad button already down does not answer a capture");
+  pads = [fakePad(0, "first", [])];
+  spin(20);
+  pads = [fakePad(0, "first", [6])];
+  spin(20);
+  check((await padCapture) === 6, "the next one pressed does");
+  pads = [];
+  spin(20);
+
+  // The settings reach the loop. Rebinding A to K, and the right trigger,
+  // takes effect without a reboot.
+  const { defaults, bindKey, bindPad } = await import("./src/settings.js");
+  const custom = defaults();
+  bindKey(custom, "snes", "a", "KeyK");
+  bindPad(custom, "snes", "a", 7);
+  driver.configure(custom);
+  driver.key(press({ code: "KeyK", key: "k" }), true);
+  check(driver.emu.buttons(0) === B.a, "a remapped key presses its new button");
+  driver.key(press({ code: "KeyK", key: "k" }), false);
+  driver.key(press({ code: "KeyX", key: "x" }), true);
+  check(driver.emu.buttons(0) === 0, "and the old key no longer does");
+  driver.key(press({ code: "KeyX", key: "x" }), false);
+  pads = [fakePad(0, "first", [7])];
+  spin(20);
+  check(driver.emu.buttons(0) === B.a, "a remapped pad button presses its new button");
+  pads = [];
+  spin(20);
+  driver.configure(defaults());
+
+  // The picture the thumbnail is taken from.
+  const picture = driver.picture();
+  check(picture?.width === 256 && picture?.height === 224, "the session hands out the picture for a thumbnail");
+  driver.shutdown();
+
+  // A Game Boy has one matrix, so every pad is controller 1 there.
+  if (gameboy) {
+    driver.boot(gameboy, minimalGb());
+    pads = [fakePad(0, "one", [1]), fakePad(1, "two", [0])];
+    spin(50);
+    check(
+      reported.every((p) => p.port === 0) && driver.emu.buttons(0) === (B.a | B.b),
+      "on a Game Boy both pads press controller 1",
+    );
+    pads = [];
+    spin(20);
+    driver.shutdown();
+  }
+  driver.getGamepads = () => [];
+}
+
 if (apple1) {
   driver.boot(apple1, null);
   driver.consoleFocused = true;
@@ -997,6 +1262,59 @@ if (apple1) {
     `typing FF00 and Return dumps that address (${JSON.stringify(consoleSeen.slice(-30))})`,
   );
   driver.shutdown();
+}
+
+// The settings and the slot keys, on their own: pure functions, so they are
+// checked here rather than trusted to a browser nobody runs in CI.
+{
+  const settingsMod = await import("./src/settings.js");
+  const { familyOf, sanitize, defaults, bindKey, keyTable, reservedKey, HOTKEYS } = settingsMod;
+  check(
+    familyOf("snes-ntsc") === "snes" && familyOf("nes-pal") === "nes" &&
+      familyOf("gameboy") === "gb" && familyOf("sms-ntsc") === "sms" && familyOf("pc-at") === null,
+    "every pad machine has a family, and a PC has none",
+  );
+  check(
+    Object.keys(HOTKEYS).every(reservedKey),
+    "every page shortcut is a key no game map may take",
+  );
+  for (const family of ["nes", "gb", "sms", "snes"]) {
+    const table = keyTable(defaults(), family);
+    check(
+      [...table.keys()].every((code) => !reservedKey(code)),
+      `the default ${family} key map leaves the shortcuts alone`,
+    );
+  }
+  const stored = sanitize({
+    volume: 250,
+    scale: 99,
+    keys: { snes: { a: ["F5", "KeyP"], nonsense: ["KeyQ"] } },
+    pads: { nes: { start: [9, -1, "x"] } },
+  });
+  check(stored.volume === 100 && stored.scale === "auto", "stored settings are clamped");
+  check(stored.keys.snes.a.join() === "KeyP", "a stored map loses a reserved key");
+  check(!("nonsense" in stored.keys.snes), "and a button the pad has not got");
+  check(stored.pads.nes.start.join() === "9", "and a gamepad index that is not one");
+  const s = defaults();
+  check(!bindKey(s, "nes", "a", "F9"), "binding a function key is refused");
+  bindKey(s, "nes", "a", "KeyX");
+  check(
+    s.keys.nes.a.join() === "KeyX" && !s.keys.nes.b.includes("KeyX"),
+    "a key bound to one button is taken off the other",
+  );
+  check(sanitize(null).keys.snes.l.join() === "KeyQ", "with nothing stored, the defaults");
+
+  const { cartKey, digest } = await import("./src/slots.js");
+  const one = minimalSnes();
+  const two = minimalSnes();
+  two[0x7fc0] ^= 1;
+  const d1 = await digest(one);
+  check(d1 === (await digest(minimalSnes())), "a cartridge's digest is a property of its bytes");
+  check(d1 !== (await digest(two)), "and one byte changes it");
+  check(
+    cartKey("snes-ntsc", [d1]) !== cartKey("snes-pal", [d1]),
+    "the same cartridge on another machine files its slots elsewhere",
+  );
 }
 
 // The console pane's decoder, on its own. Every board on this page today ends a
@@ -1114,6 +1432,56 @@ function minimalGb() {
   let sum = 0;
   for (let i = 0x134; i < 0x14d; i++) sum = (sum - rom[i] - 1) & 0xff;
   rom[0x14d] = sum;
+  return rom;
+}
+
+// A LoROM SNES cartridge whose picture is its controller: the NMI handler
+// waits for the automatic joypad read to finish, then writes JOY1 into CGRAM
+// colour 0 — the backdrop, which is all a screen with no layers enabled shows.
+// `$4219` (B Y Select Start and the d-pad) is the colour's low byte and
+// `$4218` shifted right once (A X L R) its high byte, so all twelve buttons
+// land in the fifteen bits a colour has. Registers from fullsnes ("SNES I/O
+// Map": INIDISP $2100, CGADD $2121, CGDATA $2122, NMITIMEN $4200, RDNMI $4210,
+// HVBJOY $4212, JOY1 $4218); the header and vector layout are the ones
+// `tests/snes_board.rs` uses.
+//
+//   8000 78           sei
+//   8001 18           clc
+//   8002 FB           xce             ; native, A/X/Y 8-bit
+//   8003 A9 8F        lda #$8F
+//   8005 8D 00 21     sta $2100       ; forced blank
+//   8008 A9 0F        lda #$0F
+//   800A 8D 00 21     sta $2100       ; display on, full brightness
+//   800D A9 81        lda #$81
+//   800F 8D 00 42     sta $4200       ; NMI and auto-joypad
+//   8012 CB     idle: wai
+//   8013 80 FD        bra idle
+//   8015 AD 10 42 nmi: lda $4210      ; acknowledge
+//   8018 AD 12 42 wait: lda $4212
+//   801B 29 01        and #$01        ; auto-read still busy?
+//   801D D0 F9        bne wait
+//   801F 9C 21 21     stz $2121       ; CGADD 0
+//   8022 AD 19 42     lda $4219
+//   8025 8D 22 21     sta $2122       ; colour 0, low byte
+//   8028 AD 18 42     lda $4218
+//   802B 4A           lsr a
+//   802C 8D 22 21     sta $2122       ; colour 0, high byte
+//   802F 40           rti
+function minimalSnes() {
+  const rom = new Uint8Array(0x8000);
+  rom.set(
+    [
+      0x78, 0x18, 0xfb, 0xa9, 0x8f, 0x8d, 0x00, 0x21, 0xa9, 0x0f, 0x8d, 0x00, 0x21, 0xa9, 0x81,
+      0x8d, 0x00, 0x42, 0xcb, 0x80, 0xfd, 0xad, 0x10, 0x42, 0xad, 0x12, 0x42, 0x29, 0x01, 0xd0,
+      0xf9, 0x9c, 0x21, 0x21, 0xad, 0x19, 0x42, 0x8d, 0x22, 0x21, 0xad, 0x18, 0x42, 0x4a, 0x8d,
+      0x22, 0x21, 0x40,
+    ],
+    0,
+  );
+  rom.set(new TextEncoder().encode("RSEMU WEB PAD CHECK  "), 0x7fc0);
+  rom[0x7fd5] = 0x20; // LoROM, slow
+  rom.set([0x15, 0x80], 0x7fea); // native NMI
+  rom.set([0x00, 0x80], 0x7ffc); // emulation reset
   return rom;
 }
 

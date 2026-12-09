@@ -341,9 +341,12 @@ export class Rsemu {
   // -- input ----------------------------------------------------------------
 
   /**
-   * NES controller bits, in the shift register's own output order: A is the
-   * first bit out, so it is the high bit. Same constants as
-   * `dev::nes::input::buttons`.
+   * Controller bits. The low byte is the NES shift register's own output
+   * order — A is the first bit out, so it is the high bit, the same constants
+   * as `dev::nes::input::buttons` — and it is the ABI's order for every
+   * machine. The next nibble is the four buttons only a SNES pad has.
+   * `src/wasm.rs`'s `rsemu_set_buttons` documents both, and `host::input`'s
+   * `Pads` translates them onto each console's own pins.
    */
   static BUTTONS = {
     a: 0x80,
@@ -354,6 +357,10 @@ export class Rsemu {
     down: 0x04,
     left: 0x02,
     right: 0x01,
+    x: 0x100,
+    y: 0x200,
+    l: 0x400,
+    r: 0x800,
   };
 
   setButtons(port, mask) {

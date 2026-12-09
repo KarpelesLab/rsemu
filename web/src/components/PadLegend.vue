@@ -7,32 +7,51 @@
 // session replayable, and exactly the thing that looks like a bug when a key
 // sticks and nothing on screen says so.
 
+import { computed } from "vue";
 import { BUTTONS } from "../session.js";
+import { FAMILY_BUTTONS, buttonLabel, keyName } from "../settings.js";
 
-defineProps({
+const props = defineProps({
   held: { type: Number, default: 0 },
   live: { type: Boolean, default: false },
+  /** nes, gb, sms or snes: which buttons this pad has and what they are called. */
+  family: { type: String, default: "nes" },
+  /** That family's keyboard map, button → codes, so the legend shows the keys in force. */
+  keys: { type: Object, default: () => ({}) },
 });
 
 const emit = defineEmits(["press", "release"]);
 
 /** Laid out the way the pad is, not the way the shift register is. */
 const DPAD = [
-  { bit: BUTTONS.up, glyph: "↑", name: "Up", area: "u" },
-  { bit: BUTTONS.left, glyph: "←", name: "Left", area: "l" },
-  { bit: BUTTONS.down, glyph: "↓", name: "Down", area: "d" },
-  { bit: BUTTONS.right, glyph: "→", name: "Right", area: "r" },
+  { bit: BUTTONS.up, glyph: "↑", name: "Up", button: "up", area: "u" },
+  { bit: BUTTONS.left, glyph: "←", name: "Left", button: "left", area: "l" },
+  { bit: BUTTONS.down, glyph: "↓", name: "Down", button: "down", area: "d" },
+  { bit: BUTTONS.right, glyph: "→", name: "Right", button: "right", area: "r" },
 ];
 
-const FACE = [
-  { bit: BUTTONS.select, glyph: "Select", name: "Select", key: "Shift" },
-  { bit: BUTTONS.start, glyph: "Start", name: "Start", key: "Enter" },
-  { bit: BUTTONS.b, glyph: "B", name: "B", key: "X" },
-  { bit: BUTTONS.a, glyph: "A", name: "A", key: "Z" },
-];
+/**
+ * Every button that is not the d-pad, in the order the family lists them —
+ * which for a SNES puts the diamond's Y B X A in pad order and the shoulders
+ * last. Labels and keys follow the settings, so a remap shows up here.
+ */
+const FACE = computed(() =>
+  (FAMILY_BUTTONS[props.family] ?? FAMILY_BUTTONS.nes)
+    .filter((b) => !["up", "down", "left", "right"].includes(b))
+    .map((b) => {
+      const label = buttonLabel(props.family, b);
+      return { bit: BUTTONS[b], glyph: label, name: label, key: keyName(props.keys?.[b]?.[0]) };
+    }),
+);
+
+const arrowsDefault = computed(
+  () =>
+    ["up", "down", "left", "right"].map((b) => props.keys?.[b]?.[0]).join(",") ===
+    "ArrowUp,ArrowDown,ArrowLeft,ArrowRight",
+);
 
 function hex(mask) {
-  return "0x" + mask.toString(16).padStart(2, "0");
+  return "0x" + mask.toString(16).padStart(mask > 0xff ? 3 : 2, "0");
 }
 </script>
 
@@ -47,7 +66,7 @@ function hex(mask) {
         :class="[`area-${b.area}`, { on: (held & b.bit) !== 0 }]"
         :disabled="!live"
         :aria-pressed="(held & b.bit) !== 0"
-        :aria-label="`${b.name} — arrow key`"
+        :aria-label="`${b.name} — ${keyName(keys?.[b.button]?.[0])} key`"
         @pointerdown.prevent="emit('press', b.bit)"
         @pointerup.prevent="emit('release', b.bit)"
         @pointerleave="emit('release', b.bit)"
@@ -79,14 +98,14 @@ function hex(mask) {
   </div>
 
   <p class="hint">
-    Arrow keys are the d-pad. The mask reaches the console's controller port as a
-    <em>level</em> the guest samples when it strobes — currently
-    <code class="mask">{{ hex(held) }}</code
-    >. This is one pad for every machine, so each console takes what it has: a
-    NES reads all eight bits at <code>$4016</code>, a Game Boy the same eight
-    through its <code>$FF00</code> matrix, and a Master System six — Select goes
-    nowhere and Start is the Pause switch on the console, which is wired to
-    <code>/NMI</code> rather than to the pad.
+    {{ arrowsDefault ? "Arrow keys are the d-pad." : "The d-pad is on the keys you chose." }}
+    The mask reaches the console's controller port as a <em>level</em> the guest samples
+    when it strobes — currently <code class="mask">{{ hex(held) }}</code
+    >. One pad for every machine, so each console takes what it has: a NES reads eight
+    bits at <code>$4016</code>, a Game Boy the same eight through its
+    <code>$FF00</code> matrix, a Master System six with Start as the console's Pause
+    switch on <code>/NMI</code>, and a SNES all twelve through its auto-read at
+    <code>$4218</code>.
   </p>
 </template>
 

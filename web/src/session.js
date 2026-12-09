@@ -18,22 +18,14 @@
 
 import { Rsemu } from "./rsemu.js";
 import { Speaker, audioSupported } from "./audio.js";
+import { HOTKEYS, defaults, familyOf, keyTable, padTable, reservedKey } from "./settings.js";
+import { connected, firstPressed, padMask, padName, pressed } from "./gamepad.js";
 
 /** Re-exported so components can name a button without importing the glue. */
 export const BUTTONS = Rsemu.BUTTONS;
 
-/** Keyboard to controller 1, in the arrangement emulators have used forever. */
-export const PAD = {
-  KeyZ: BUTTONS.a,
-  KeyX: BUTTONS.b,
-  ShiftLeft: BUTTONS.select,
-  ShiftRight: BUTTONS.select,
-  Enter: BUTTONS.start,
-  ArrowUp: BUTTONS.up,
-  ArrowDown: BUTTONS.down,
-  ArrowLeft: BUTTONS.left,
-  ArrowRight: BUTTONS.right,
-};
+/** The d-pad bits, which a stick steers whatever the remap table says. */
+const DIRS = { up: BUTTONS.up, down: BUTTONS.down, left: BUTTONS.left, right: BUTTONS.right };
 
 const FPS_WINDOW_MS = 500;
 const CONSOLE_FLUSH_MS = 40;
@@ -93,7 +85,36 @@ export class Session {
     this.builtin = null;
 
     this.paused = true;
-    this.held = 0;
+    /**
+     * What each input source holds on controller 1, kept apart so releasing a
+     * key never lets go of a button a gamepad is still holding, and the other
+     * way round. Port 0 is their union; port 1 is the second gamepad's.
+     */
+    this.keyHeld = 0;
+    this.touchHeld = 0;
+    this.padHeld = [0, 0];
+    /** What was last sent to each port, so an unchanged mask is not resent. */
+    this.sent = [-1, -1];
+    /** The family whose maps are in force: nes, gb, sms, snes, or null. */
+    this.family = null;
+    /** The visitor's settings — a plain object, never a Vue proxy. */
+    this.settings = defaults();
+    this.keyMap = new Map();
+    this.padMap = [];
+    /** The connected gamepads as last reported, `[{ index, name, port }]`. */
+    this.gamepads = [];
+    this.gamepadSig = "";
+    /** Where gamepads come from. A seam, so `check.mjs` can hand it fakes. */
+    this.getGamepads = () => globalThis.navigator?.getGamepads?.() ?? [];
+    /**
+     * A remap in progress: the next key or pad button goes to `resolve`
+     * instead of the guest. `{ kind: "key" | "pad", resolve }`.
+     */
+    this.capturing = null;
+    /** Pad buttons already down when a capture began, which do not count. */
+    this.captureHeld = null;
+    /** The key that finished a remap, whose release is not the guest's. */
+    this.swallowUp = null;
     this.consoleFocused = false;
     /** Whether the picture has focus, which is what lets keys reach a PC. */
     this.screenFocused = false;
@@ -119,12 +140,39 @@ export class Session {
       console: () => {},
       status: () => {},
       buttons: () => {},
+      // The connected gamepads changed: `[{ index, name, port, standard }]`.
+      gamepads: () => {},
+      // A page shortcut was pressed: "save", "load", "slot-prev", "slot-next".
+      hotkey: () => {},
     };
   }
 
   /** Subscribe. One listener per channel is all a single page needs. */
   on(hooks) {
     Object.assign(this.hooks, hooks);
+  }
+
+  /**
+   * Take a new set of settings: the key and gamepad maps the loop reads.
+   *
+   * A plain object — `App.vue` hands over a deep copy of its reactive one, so
+   * the per-frame lookups never go through a Proxy. Called when the visitor
+   * changes a map — not for the other settings, because taking new maps
+   * releases every key held.
+   */
+  configure(settings) {
+    this.settings = settings;
+    this.remap();
+  }
+
+  /** Rebuild the flat lookup tables for the family that is running. */
+  remap() {
+    this.keyMap = keyTable(this.settings, this.family);
+    this.padMap = padTable(this.settings, this.family);
+    // A key held across a remap may no longer mean what it did. Let go of
+    // everything rather than leave a button down that no key now releases.
+    this.keyHeld = 0;
+    this.apply();
   }
 
   // -- boot ------------------------------------------------------------------
@@ -169,15 +217,22 @@ export class Session {
     else this.emu.boot(entry.index, entry.media ? image : null);
     this.machine = entry;
     this.builtin = builtin;
+    this.family = familyOf(entry.name);
     // Boot arrives from a click, which is the only moment a page is allowed to
     // start audio — so this is where the context is created, not on load.
     this.startSound();
     this.consoleText = "";
     this.consoleLine = { cr: false };
     this.hooks.console("");
-    this.held = 0;
     this.keysDown.clear();
-    this.hooks.buttons(0);
+    this.keyHeld = 0;
+    this.touchHeld = 0;
+    this.padHeld = [0, 0];
+    // The module cleared both ports when it booted; force a resend anyway.
+    this.sent = [-1, -1];
+    // A Game Boy folds every pad onto one port, so who is where may change.
+    this.gamepadSig = "";
+    this.remap();
 
     if (this.canvas) {
       this.canvas.width = this.emu.width || 256;
@@ -215,11 +270,17 @@ export class Session {
   }
 
   shutdown() {
-    this.stop();
+    // The loop keeps going with nothing to run: it is also what notices a
+    // gamepad being plugged in, and that should not wait for the next boot.
     this.speaker.silence();
     if (this.emu) this.emu.shutdown();
     this.machine = null;
     this.builtin = null;
+    this.family = null;
+    this.keyHeld = 0;
+    this.touchHeld = 0;
+    this.padHeld = [0, 0];
+    this.hooks.buttons(0);
     this.paused = true;
     this.keysDown.clear();
     this.screenFocused = false;
@@ -332,6 +393,10 @@ export class Session {
   // An arrow so it can be handed to requestAnimationFrame unbound.
   tick = (now) => {
     this.raf = requestAnimationFrame(this.tick);
+    // Before the pause check: a pad plugged in while paused should still show
+    // up in the panel, and a remap waits on a button whether or not the
+    // machine is running.
+    this.pollGamepads();
     if (!this.running || this.paused) return;
 
     // Virtual time chases real time in whole frames, paced by the machine's
@@ -516,24 +581,60 @@ export class Session {
     addEventListener("keydown", this.onKeyDown);
     addEventListener("keyup", this.onKeyUp);
     addEventListener("blur", this.onBlur);
+    // The Gamepad API is polled, once a frame, so the loop runs from here on
+    // rather than from the first boot: a pad plugged in on the idle screen is
+    // named in the panel straight away, and can be remapped before a game is.
+    this.start();
   }
 
   unlisten() {
     removeEventListener("keydown", this.onKeyDown);
     removeEventListener("keyup", this.onKeyUp);
     removeEventListener("blur", this.onBlur);
+    this.stop();
   }
 
   key(event, down) {
+    // A remap in progress takes the next key, whatever it is aimed at: the
+    // visitor has just clicked "press a key" and is doing exactly that.
+    if (this.capturing?.kind === "key") {
+      event.preventDefault();
+      if (!down || event.repeat) return;
+      // Its release is swallowed too: focus is on the button that started the
+      // remap, and a Space coming up there would click it and start another.
+      this.swallowUp = event.code;
+      if (event.code === "Escape") return this.finishCapture(null);
+      if (reservedKey(event.code)) return;
+      return this.finishCapture(event.code);
+    }
+    if (this.swallowUp && this.swallowUp === event.code) {
+      this.swallowUp = null;
+      // A second press means the release went missing (focus moved away
+      // mid-remap): it is an ordinary key again, so let it through.
+      if (!down) {
+        event.preventDefault();
+        return;
+      }
+    }
+
     if (!this.running) return;
     if (event.ctrlKey || event.metaKey || event.altKey) return;
 
+    // The page's own shortcuts, which are function keys so that no game map
+    // can collide with them (`settings.reservedKey` refuses to bind one). Not
+    // while a PC's picture has focus: there the function keys are the guest's.
+    const hotkey = HOTKEYS[event.code];
+    if (hotkey && !(this.hasKeyboard && this.screenFocused) && !isTextControl(event.target)) {
+      event.preventDefault();
+      if (down && !event.repeat) this.hooks.hotkey(hotkey);
+      return;
+    }
+
     if (this.hasPad && !isFormControl(event.target)) {
-      const bit = PAD[event.code];
+      const bit = this.keyMap.get(event.code);
       if (bit !== undefined) {
-        this.held = down ? this.held | bit : this.held & ~bit;
-        this.emu.setButtons(0, this.held);
-        this.hooks.buttons(this.held);
+        this.keyHeld = down ? this.keyHeld | bit : this.keyHeld & ~bit;
+        this.apply();
         event.preventDefault();
         return;
       }
@@ -575,21 +676,148 @@ export class Session {
   /** Press or release a button from the on-screen pad. */
   setButton(bit, down) {
     if (!this.running || !this.hasPad) return;
-    this.held = down ? this.held | bit : this.held & ~bit;
-    this.emu.setButtons(0, this.held);
-    this.hooks.buttons(this.held);
+    this.touchHeld = down ? this.touchHeld | bit : this.touchHeld & ~bit;
+    this.apply();
+  }
+
+  /** Everything held on controller 1, from every source at once. */
+  get held() {
+    return this.keyHeld | this.touchHeld | this.padHeld[0];
+  }
+
+  /**
+   * Send each port its mask, if it changed. Keyboard, on-screen pad and the
+   * first gamepad are OR-ed onto controller 1, so they work together; the
+   * second gamepad is controller 2.
+   */
+  apply() {
+    if (!this.emu || !this.running || !this.hasPad) return;
+    const masks = [this.held, this.padHeld[1]];
+    for (let port = 0; port < 2; port++) {
+      if (masks[port] !== this.sent[port]) {
+        this.emu.setButtons(port, masks[port]);
+        this.sent[port] = masks[port];
+      }
+    }
+    this.hooks.buttons(masks[0]);
+  }
+
+  /**
+   * Read every gamepad and fold it into the controller ports.
+   *
+   * Pads take ports in the browser's index order: the first one connected is
+   * controller 1 alongside the keyboard, the second is controller 2, and any
+   * more are shown but not wired. A Game Boy has one matrix, so there every
+   * pad is controller 1.
+   */
+  pollGamepads() {
+    const pads = connected(this.safePads());
+    const oneport = this.family === "gb";
+
+    const sig = pads.map((p) => `${p.index}:${p.id}`).join("|") + (oneport ? "/1" : "/2");
+    if (sig !== this.gamepadSig) {
+      this.gamepadSig = sig;
+      this.gamepads = pads.map((p, i) => ({
+        index: p.index,
+        name: padName(p),
+        port: oneport ? 0 : i < 2 ? i : null,
+        standard: p.mapping === "standard",
+      }));
+      this.hooks.gamepads(this.gamepads);
+    }
+
+    if (this.capturing?.kind === "pad") {
+      const hit = firstPressed(pads);
+      const key = hit ? `${hit.pad.index}:${hit.index}` : null;
+      // A button that was already down when the capture began has to come up
+      // first, or the press that started it could bind whatever was held.
+      if (key && !this.captureHeld.has(key)) this.finishCapture(hit.index);
+      else if (!key) this.captureHeld.clear();
+      return;
+    }
+
+    const next = [0, 0];
+    if (this.family) {
+      pads.forEach((pad, i) => {
+        const port = oneport ? 0 : i;
+        if (port < 2) next[port] |= padMask(pad, this.padMap, DIRS);
+      });
+    }
+    if (next[0] !== this.padHeld[0] || next[1] !== this.padHeld[1]) {
+      this.padHeld = next;
+      this.apply();
+    }
+  }
+
+  /** `getGamepads()`, which some browsers throw from in an insecure context. */
+  safePads() {
+    try {
+      return this.getGamepads();
+    } catch {
+      return [];
+    }
+  }
+
+  // -- remapping --------------------------------------------------------------
+
+  /**
+   * Wait for the next key (`kind = "key"`) or gamepad button (`"pad"`), and
+   * resolve with its `KeyboardEvent.code` or button index — or with null when
+   * the visitor presses Escape or `cancelCapture` is called.
+   *
+   * While it waits, that input goes nowhere else: a key pressed to remap
+   * Start must not also press Start.
+   */
+  capture(kind) {
+    this.cancelCapture();
+    this.releaseAll();
+    // Whatever is down right now is not the answer.
+    const held = new Set();
+    for (const pad of connected(this.safePads())) {
+      const count = pad.buttons?.length ?? 0;
+      for (let i = 0; i < count; i++) if (pressed(pad, i)) held.add(`${pad.index}:${i}`);
+    }
+    this.captureHeld = held;
+    return new Promise((resolve) => {
+      this.capturing = { kind, resolve };
+    });
+  }
+
+  cancelCapture() {
+    if (this.capturing) this.finishCapture(null);
+  }
+
+  finishCapture(value) {
+    const pending = this.capturing;
+    this.capturing = null;
+    this.captureHeld = null;
+    pending?.resolve(value);
+  }
+
+  /** The picture as it is now, for a thumbnail. Null without one. */
+  picture() {
+    if (!this.running || !this.hasVideo) return null;
+    return this.emu.imageData();
   }
 
   /** Losing focus must never leave a button — or a key — stuck down. */
   releaseAll() {
-    this.held = 0;
+    this.keyHeld = 0;
+    this.touchHeld = 0;
     // Nothing on the module's side can know the window went away, and a key
     // left down is a key genuinely held: the guest will repeat it forever.
     for (const sym of this.keysDown) this.emu?.key(sym, false);
     this.keysDown.clear();
-    if (this.emu) this.emu.setButtons(0, 0);
-    this.hooks.buttons(0);
+    // A gamepad is not the window: what it holds is still held, and the next
+    // poll says so. Only the sources that lost their focus let go.
+    this.apply();
   }
+}
+
+/** True for the controls a function key could mean something in. */
+function isTextControl(target) {
+  if (!target || !target.tagName) return false;
+  return ["INPUT", "SELECT", "TEXTAREA"].includes(target.tagName);
 }
 
 /**
