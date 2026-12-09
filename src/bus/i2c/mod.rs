@@ -471,6 +471,23 @@ pub trait I2cSlave: Send + Sync + fmt::Debug {
         false
     }
 
+    /// Whether this part, as things stand, reacts to the **order** of the
+    /// edges on its two lines and to nothing about their instants.
+    ///
+    /// What lets a wired controller deliver a byte's edges whole, at its next
+    /// catch-up, rather than one scheduler event per SCL half period
+    /// ([`wires::ControllerWires::frame_level_peers`]): a part that says yes
+    /// sees every edge, in order, whenever the controller is next caught up,
+    /// and must not be able to tell. So no clock stretching, no timed state
+    /// an edge is compared against (an EEPROM's write cycle), and no other
+    /// input whose level it samples on an edge. Asked again at the start of
+    /// every controller operation, so the answer may change between them.
+    ///
+    /// Default `false`: a part that has not said keeps one event per edge.
+    fn frame_level(&self) -> bool {
+        false
+    }
+
     /// What [`read`](I2cSlave::read) would return, without any side effect.
     ///
     /// The [`MemAttrs::debug`](crate::core::space::MemAttrs::debug) rule applied

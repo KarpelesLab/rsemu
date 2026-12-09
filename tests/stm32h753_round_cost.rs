@@ -66,6 +66,7 @@ use rsemu::core::clock::GlobalTime;
 use rsemu::core::space::MemAttrs;
 use rsemu::core::value::Width;
 use rsemu::cpu::arm::v7m::ArmV7m;
+use rsemu::dev::stm32::i2c_v2::Stm32I2cV2;
 use rsemu::dev::stm32::spi_h7::Stm32SpiH7;
 use rsemu::machine::{Machine, catalog};
 
@@ -159,20 +160,25 @@ fn source() -> String {
 }
 
 fn boot(engine: &str) -> Machine {
-    boot_with(engine, false).machine
+    boot_with(engine, false, false).machine
 }
 
 struct Board {
     machine: Machine,
     cpu: Arc<ArmV7m>,
     spis: Vec<Arc<Stm32SpiH7>>,
+    i2cs: Vec<Arc<Stm32I2cV2>>,
 }
 
-/// The board on `engine`, with every H7 SPI kept to one event per wired
-/// edge when `per_edge` is set (`Stm32SpiH7::deliver_per_edge`).
-fn boot_with(engine: &str, per_edge: bool) -> Board {
+/// The board on `engine`, with every H7 SPI and I²C v2 kept to one event
+/// per wired edge when `per_edge` is set (`Stm32SpiH7::deliver_per_edge`,
+/// `Stm32I2cV2::deliver_per_edge`), and every
+/// lazily advanced device caught up at every round's close when
+/// `every_round` is (`RealizeOptions::catch_up_every_round`).
+fn boot_with(engine: &str, per_edge: bool, every_round: bool) -> Board {
     let cores: Arc<Captured<ArmV7m>> = Arc::new(Captured::new());
     let spis: Arc<Captured<Stm32SpiH7>> = Arc::new(Captured::new());
+    let i2cs: Arc<Captured<Stm32I2cV2>> = Arc::new(Captured::new());
     let mut options = catalog::build_options().expect("the catalog agrees with itself");
     options
         .resolve
@@ -191,7 +197,15 @@ fn boot_with(engine: &str, per_edge: bool) -> Board {
         kept.push(&spi);
         Ok(spi)
     });
+    let kept = Arc::clone(&i2cs);
+    options.bindings.replace("st.i2c-v2", move |props| {
+        let i2c = Arc::new(Stm32I2cV2::new(props)?);
+        i2c.deliver_per_edge(per_edge);
+        kept.push(&i2c);
+        Ok(i2c)
+    });
     options.realize.media.insert("firmware", firmware());
+    options.realize.catch_up_every_round = every_round;
     let registry = catalog::registry().expect("a registry");
     let machine = rsemu::machine::build(BOARD, &source(), &registry, &options)
         .unwrap_or_else(|e| panic!("{BOARD} does not realize: {e}"));
@@ -200,6 +214,7 @@ fn boot_with(engine: &str, per_edge: bool) -> Board {
         machine,
         cpu,
         spis: spis.all(),
+        i2cs: i2cs.all(),
     }
 }
 
@@ -354,14 +369,18 @@ fn spi4(board: &Board) -> &Stm32SpiH7 {
 /// sort of place, mid-frame most of all.
 const SLICE_NS: [u64; 5] = [7_250, 1_015, 13_250, 2_765, 31_000];
 
-/// SPI4 delivering a frame per scheduler event, and one per edge, are the
-/// same machine (#219): the same core at every cut, cycle for cycle, and
-/// the same whole-machine state wherever SPI4 stands at one tick on both
-/// boards — every net, the NOR's shift register, both DMA streams, TIM2's
-/// interrupts and I2C2's bytes included.
+/// SPI4 delivering a frame per scheduler event and I2C2 an operation per
+/// event, and both one per edge, are the same machine (#219): the same core
+/// at every cut, cycle for cycle, and the same whole-machine state wherever
+/// SPI4 stands at one tick on both boards — every net, the NOR's shift
+/// register, the EEPROM's, both DMA streams, TIM2's interrupts and I2C2's
+/// bytes included.
 #[test]
 fn frame_level_delivery_is_per_edge_delivery() {
-    let mut boards = [boot_with("interp", true), boot_with("interp", false)];
+    let mut boards = [
+        boot_with("interp", true, false),
+        boot_with("interp", false, false),
+    ];
     let (mut compared, mut mid_transfer, mut at_ns) = (0, 0, 0);
     for n in 0..400 {
         at_ns += SLICE_NS[n % SLICE_NS.len()];
@@ -409,10 +428,77 @@ fn frame_level_delivery_is_per_edge_delivery() {
     );
     assert!(spi4(frames).frame_level(), "SPI4 delivers frame-level");
     assert!(!spi4(edges).frame_level());
+    let whole = |b: &Board| b.i2cs.iter().map(|i| i.whole_operations()).sum::<u64>();
+    assert!(whole(frames) > 100, "I2C2 delivered operations whole");
+    assert_eq!(whole(edges), 0);
     let (per_edge, _) = edges.machine.scheduler().round_stats();
     let (per_frame, _) = frames.machine.scheduler().round_stats();
     assert!(
         per_frame * 4 < per_edge,
         "{per_frame} rounds against {per_edge} one edge at a time"
     );
+}
+
+/// Every device that declares itself quiet between events
+/// (`Device::quiet_between_events`) left where it stands by a round's
+/// close, and every device caught up at every close, are the same machine
+/// (#219): the same core at every cut, cycle for cycle, the same rounds,
+/// and the same whole-machine state — a snapshot catches every device up
+/// first, which is the promise's second half (two catch-ups compose) put to
+/// work at every cut.
+#[test]
+fn quiet_devices_are_devices_caught_up_every_round() {
+    let mut boards = [
+        boot_with("interp", false, true),
+        boot_with("interp", false, false),
+    ];
+    let quiet: Vec<&str> = boards[1]
+        .machine
+        .devices()
+        .iter()
+        .filter(|d| d.lazy().is_some() && d.device().quiet_between_events())
+        .map(|d| d.path())
+        .collect();
+    for device in [
+        "rcc", "pwr", "eflash", "tim2", "tim3", "i2c2", "eeprom", "iwdg", "wwdg", "rng", "rtc",
+        "otg1", "spi4",
+    ] {
+        assert!(quiet.contains(&device), "{device} is quiet: {quiet:?}");
+    }
+    let mut at_ns = 0;
+    for n in 0..300 {
+        at_ns += SLICE_NS[n % SLICE_NS.len()];
+        let deadline = GlobalTime::from_nanos(at_ns);
+        for b in &mut boards {
+            b.machine.step_until(deadline).expect("it runs");
+        }
+        let (every, quiet) = (&boards[0], &boards[1]);
+        assert_eq!(
+            (quiet.cpu.cycles(), quiet.cpu.pc()),
+            (every.cpu.cycles(), every.cpu.pc()),
+            "(cycles, pc) after slice {n}"
+        );
+        assert_eq!(
+            quiet.machine.scheduler().round_stats().0,
+            every.machine.scheduler().round_stats().0,
+            "rounds after slice {n}"
+        );
+        let (a, b) = (machine_state(&every.machine), machine_state(&quiet.machine));
+        assert_eq!(
+            a.hash,
+            b.hash,
+            "the state after slice {n}; chunks that differ: {:?}",
+            a.differing(&b)
+        );
+    }
+    let (every, quiet) = (&boards[0], &boards[1]);
+    for at in [OUT, OUT + 4, OUT + 8] {
+        assert_eq!(peek(&quiet.machine, at), peek(&every.machine, at));
+    }
+    assert!(
+        peek(&quiet.machine, OUT) > 20,
+        "the firmware got round its loop"
+    );
+    assert!(peek(&quiet.machine, OUT + 4) > 10, "TIM2 interrupted");
+    assert!(peek(&quiet.machine, OUT + 8) > 10, "I2C2 read bytes");
 }

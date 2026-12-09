@@ -308,6 +308,15 @@ enum Emit {
 trait LineObserver: Send + Sync + fmt::Debug {
     /// One driver on `line` moved to `level`.
     fn observe_line(&self, line: u32, src: WireId, level: Level);
+
+    /// Whether this engine's device reacts only to the order of the edges
+    /// it is given ([`I2cSlave::frame_level`]). Only a slave engine can.
+    fn frame_level(&self) -> bool {
+        false
+    }
+
+    /// Whether `src` is one of this engine's own drivers.
+    fn drives(&self, src: WireId) -> bool;
 }
 
 /// One line of an engine, as the wire graph sees it.
@@ -332,6 +341,12 @@ impl WireSink for PinSink {
         if let Some(owner) = self.owner.upgrade() {
             owner.observe_line(self.line, src, level);
         }
+    }
+
+    /// So that a controller can tell who listens on its nets
+    /// ([`ControllerWires::frame_level_peers`]).
+    fn as_any(&self) -> Option<&dyn core::any::Any> {
+        Some(self)
     }
 }
 
@@ -394,6 +409,13 @@ impl fmt::Debug for Lines {
 }
 
 impl Lines {
+    /// Whether `src` is the driver of one of these two pins.
+    fn drives(&self, src: WireId) -> bool {
+        [&self.scl, &self.sda]
+            .into_iter()
+            .any(|pin| pin.port.lock().as_ref().is_some_and(|p| p.id() == src))
+    }
+
     /// A released pair on nets nobody has described yet.
     fn new() -> Lines {
         Lines {
@@ -751,6 +773,14 @@ impl LineObserver for SlaveWires {
             return;
         };
         self.heard(line, resolved);
+    }
+
+    fn frame_level(&self) -> bool {
+        self.slave.frame_level()
+    }
+
+    fn drives(&self, src: WireId) -> bool {
+        self.lines.drives(src)
     }
 }
 
@@ -1451,6 +1481,10 @@ impl LineObserver for MasterWires {
         };
         self.core.observe(line, resolved);
     }
+
+    fn drives(&self, src: WireId) -> bool {
+        self.lines.drives(src)
+    }
 }
 
 impl MasterWires {
@@ -2042,6 +2076,10 @@ impl LineObserver for ControllerWires {
         };
         self.heard(line, resolved);
     }
+
+    fn drives(&self, src: WireId) -> bool {
+        self.lines.drives(src)
+    }
 }
 
 impl ControllerWires {
@@ -2092,6 +2130,61 @@ impl ControllerWires {
     /// The face, if one was attached.
     fn face(&self) -> Option<Arc<dyn I2cSlave>> {
         self.face.lock().clone()
+    }
+
+    /// Whether every other party on this controller's two nets reacts only
+    /// to the order of the edges it is given ([`I2cSlave::frame_level`]), as
+    /// things stand — what lets the controller's owner deliver an
+    /// operation's edges whole at its next catch-up rather than one
+    /// scheduler event per half period.
+    ///
+    /// Deliberately narrow, as [`crate::bus::spi::frame_peers`] is: both pins
+    /// must be connected; every sink on either net must be one of this
+    /// controller's own pins or a pin of a [`SlaveWires`] whose part says
+    /// yes; and every driver of either net must be this controller or such
+    /// a part. A GPIO pad, a probe, a second controller, or a part that can
+    /// stretch the clock or is in a timed state fails it. A sink whose
+    /// engine is gone is a pad with nothing behind it and observes nothing.
+    ///
+    /// Takes the pins' own locks and asks each part, so it is called with no
+    /// engine or device lock of the caller's held.
+    #[must_use]
+    pub fn frame_level_peers(&self) -> bool {
+        let own = self as *const ControllerWires as *const ();
+        for pin in [&self.lines.scl, &self.lines.sda] {
+            let Some(port) = pin.port.lock().clone() else {
+                return false;
+            };
+            let wire = port.wire();
+            let mut peers: Vec<Arc<dyn LineObserver>> = Vec::new();
+            let sinks_ok = wire.all_sinks(|sink, _line| {
+                let Some(sink) = sink.as_any().and_then(|a| a.downcast_ref::<PinSink>()) else {
+                    return false;
+                };
+                let Some(owner) = sink.owner.upgrade() else {
+                    return true;
+                };
+                if core::ptr::eq(Arc::as_ptr(&owner) as *const (), own) {
+                    return true;
+                }
+                if !owner.frame_level() {
+                    return false;
+                }
+                peers.push(owner);
+                true
+            });
+            if !sinks_ok {
+                return false;
+            }
+            let drivers_ok = wire
+                .sources()
+                .iter()
+                .all(|&src| src == port.id() || peers.iter().any(|p| p.drives(src)));
+            if !drivers_ok {
+                return false;
+            }
+        }
+        true
     }
 
     /// The clock pin.

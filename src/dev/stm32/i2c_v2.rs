@@ -155,6 +155,27 @@
 //! alternate. `SDADEL` and `SCLDEL` place the data edge *within* a bit rather
 //! than changing the bit period, so they are storage — a model that clocks in
 //! half periods has no sub-bit position for them to move.
+//!
+//! ## Frame-level delivery on a wired link
+//!
+//! A wired half period is a scheduler event only where something might watch
+//! it. Every flag, interrupt and DMA request moves when an operation — a
+//! START, a byte with its acknowledge, a STOP — completes, never part way
+//! through one, and a register read catches the controller up to its reader
+//! first. So when every other party on the two nets is a part that reacts to
+//! the order of its edges and nothing about their instants
+//! ([`I2cSlave::frame_level`], checked by
+//! [`ControllerWires::frame_level_peers`] as each operation begins), the
+//! controller publishes the operation's last half period as its event and,
+//! whenever it is caught up, drives every half period that has fallen due, in
+//! order, exactly as it would one wake-up at a time — `stm32.spi`'s rule for a
+//! frame (`crate::bus::spi`, *Frame-level delivery on a wired link*). A part
+//! that stretches the clock, sits in a timed state (an EEPROM's write cycle)
+//! or listens to a pin of its own fails the check, as does any other sink or
+//! driver on the nets, and the operation goes edge by edge; so does every
+//! round another runnable takes turns in on the controller's crystal
+//! ([`LazyHandle::crowded`]). An EEPROM read on an `stm32h753` was a round per
+//! half bit, some 940 a millisecond at 400 kHz (#219).
 
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -174,7 +195,7 @@ use crate::core::props::{Props, ValueKind};
 use crate::core::sched::{AccessKind, LazyHandle};
 use crate::core::space::{AccessConstraints, MemAttrs, MemOps, MemResult, Region, RegionRef};
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
-use crate::core::sync::{AtomicBool, AtomicU64, LockRank, Mutex, Ordering};
+use crate::core::sync::{AtomicBool, AtomicU32, AtomicU64, LockRank, Mutex, Ordering};
 use crate::core::value::{Endian, Width};
 use crate::core::wire::{Level, WireId, WireSource};
 use crate::dev::stm32::gate::{self, ClockGate, Gated};
@@ -634,8 +655,29 @@ struct Shared {
     /// Domain ticks simulated, published for the scheduler's lock-free
     /// question. Mirrors `State::ticks`.
     ticks: AtomicU64,
-    /// The tick of the next SCL half-period boundary, or [`NO_EVENT`].
+    /// The tick of the next event: the next SCL half-period boundary, or on
+    /// a link delivering an operation whole the operation's last one (module
+    /// docs, *Frame-level delivery on a wired link*), or [`NO_EVENT`].
     next_event: AtomicU64,
+    /// The tick of the next SCL half-period boundary, event or not: where a
+    /// read of `ISR` may next answer differently.
+    next_edge: AtomicU64,
+    /// How many half periods of the operation in flight are left, the one
+    /// ending at `next_edge` included, when its edges are delivered whole;
+    /// zero when they are delivered one event each. Derived, so not in a
+    /// snapshot: a restored or reset controller delivers per edge until its
+    /// next operation begins.
+    whole_left: AtomicU32,
+    /// How many operations have been delivered whole, for a test that wants
+    /// to know the path it compares was taken.
+    whole_ops: AtomicU64,
+    /// Kept to one event per edge (`Stm32I2cV2::deliver_per_edge`).
+    per_edge: AtomicBool,
+    /// Whether the round in progress is one another runnable takes turns in
+    /// on this controller's crystal ([`LazyHandle::crowded`]), kept by the
+    /// scheduler: such a round keeps one event per edge, as `stm32.spi`'s
+    /// does.
+    crowded: Arc<AtomicBool>,
     /// The four outputs, connected at realize time.
     ev: Mutex<Option<WireSource>>,
     er: Mutex<Option<WireSource>>,
@@ -1111,6 +1153,11 @@ impl Stm32I2cV2 {
             wires: Arc::new(ControllerWires::new()),
             ticks: AtomicU64::new(0),
             next_event: AtomicU64::new(NO_EVENT),
+            next_edge: AtomicU64::new(NO_EVENT),
+            whole_left: AtomicU32::new(0),
+            whole_ops: AtomicU64::new(0),
+            per_edge: AtomicBool::new(false),
+            crowded: Arc::new(AtomicBool::new(false)),
             ev: Mutex::with_rank(LockRank::WIRE, None),
             er: Mutex::with_rank(LockRank::WIRE, None),
             tx_drq: Mutex::with_rank(LockRank::WIRE, None),
@@ -1218,6 +1265,35 @@ impl Stm32I2cV2 {
     pub fn advance_to(&self, target: u64) {
         self.shared.advance_to(target);
     }
+
+    /// Keep a wired link to one scheduler event per SCL half period, or let
+    /// it deliver an operation's edges whole where the parts on the nets
+    /// allow (module docs, *Frame-level delivery on a wired link*).
+    ///
+    /// What a test comparing the two deliveries flips; a machine never needs
+    /// to, because the two are the same to everything on the board. Takes
+    /// effect from the next operation. Derived, so not in a snapshot.
+    pub fn deliver_per_edge(&self, on: bool) {
+        self.shared.per_edge.store(on, Ordering::Relaxed);
+        if on {
+            self.shared.whole_left.store(0, Ordering::Relaxed);
+            {
+                let state = self.shared.state.lock();
+                self.shared.publish(&state);
+            }
+            let handle = self.shared.lazy.lock().clone();
+            if let Some(handle) = handle {
+                handle.event_moved();
+            }
+        }
+    }
+
+    /// How many operations — a START, a byte, a STOP — have had their edges
+    /// delivered whole.
+    #[must_use]
+    pub fn whole_operations(&self) -> u64 {
+        self.shared.whole_ops.load(Ordering::Relaxed)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1228,14 +1304,41 @@ impl Shared {
     /// Publish what the scheduler may ask for without taking a lock.
     fn publish(&self, state: &State) {
         self.ticks.store(state.ticks, Ordering::Relaxed);
-        self.next_event.store(
-            if state.op.is_some() {
-                state.next_edge.max(state.ticks.saturating_add(1))
+        if state.op.is_none() {
+            self.next_edge.store(NO_EVENT, Ordering::Relaxed);
+            self.next_event.store(NO_EVENT, Ordering::Relaxed);
+            return;
+        }
+        let edge = state.next_edge.max(state.ticks.saturating_add(1));
+        self.next_edge.store(edge, Ordering::Relaxed);
+        let left = self.whole_left.load(Ordering::Relaxed);
+        let event = if left > 1 && !self.crowded.load(Ordering::Relaxed) {
+            // The operation's last half period: what is left of it after
+            // the one ending at `edge` alternates, starting with the other
+            // half of the bit ([`State::half_len`]).
+            let (low, high) = state.scl();
+            let (this, other) = if state.high_half {
+                (high, low)
             } else {
-                NO_EVENT
-            },
-            Ordering::Relaxed,
-        );
+                (low, high)
+            };
+            let after = u64::from(left - 1);
+            edge.saturating_add(after.div_ceil(2).saturating_mul(other))
+                .saturating_add((after / 2).saturating_mul(this))
+        } else {
+            edge
+        };
+        self.next_event.store(event, Ordering::Relaxed);
+    }
+
+    /// Whether the operation about to begin may have its edges delivered
+    /// whole: a wired link, not held to edges, whose every other party
+    /// reacts only to their order (`ControllerWires::frame_level_peers`).
+    /// Asked with no lock held, since it asks each party.
+    fn delivers_whole(&self) -> bool {
+        self.link == Link::Wired
+            && !self.per_edge.load(Ordering::Relaxed)
+            && self.wires.frame_level_peers()
     }
 
     /// Whether a transaction is open on the bus, for `ISR.BUSY`.
@@ -1461,12 +1564,21 @@ impl Shared {
             state.halves_left = op.halves();
             state.high_half = false;
             state.next_edge = state.ticks.saturating_add(state.half_len());
+            self.whole_left.store(0, Ordering::Relaxed);
             self.publish(&state);
             op
         };
         // Outside the lock: the bit engine ranks below this state.
         if self.link == Link::Wired {
             self.wires.submit(op.to_wire());
+            // Asked once an operation begins, and again at the next: a part
+            // that starts a timed state does so at a STOP, which ends one.
+            if self.delivers_whole() {
+                self.whole_left.store(op.halves(), Ordering::Relaxed);
+                self.whole_ops.fetch_add(1, Ordering::Relaxed);
+                let state = self.state.lock();
+                self.publish(&state);
+            }
         }
     }
 
@@ -1811,6 +1923,15 @@ impl Shared {
                 return;
             }
             let event = self.half_step();
+            if event == MasterEvent::Stretched {
+                // Nothing that says it delivers whole can stretch; should
+                // anything, the rest of the operation goes edge by edge.
+                self.whole_left.store(0, Ordering::Relaxed);
+            } else {
+                let left = self.whole_left.load(Ordering::Relaxed);
+                self.whole_left
+                    .store(left.saturating_sub(1), Ordering::Relaxed);
+            }
             self.apply(event);
             {
                 let mut state = self.state.lock();
@@ -1837,12 +1958,42 @@ impl Shared {
     }
 }
 
+impl Shared {
+    /// Catch up, and note the controller as reached, before an input that is
+    /// not a register access moves it: the ticks before the input go by the
+    /// state they had, and the controller's next event may move with it.
+    fn catch_up_now(&self) {
+        let handle = self.lazy.lock().clone();
+        if let Some(handle) = handle {
+            let _ = handle.sync(AccessKind::Guest);
+        }
+    }
+}
+
 impl Gated for Shared {
     fn clock_gate(&self) -> &ClockGate {
         &self.gate
     }
 
+    /// Either level about to move: the half periods before the edge go by
+    /// the level they had, and the transfer in flight — whose next edge is
+    /// the next event — may stop, resume or be dropped (`Gated::gate_edge`).
+    fn gate_edge(&self) {
+        self.catch_up_now();
+    }
+
+    /// `I2CxEN` moved. Then the stretch is looked at again: a block with no
+    /// clock holds no SCL down ([`SlaveFace::stretching`]), and that release
+    /// waited for the next catch-up before — which on a controller a
+    /// round's close passes by (`Device::quiet_between_events`) may be any
+    /// number of rounds later.
+    fn gate_enable(&self, high: bool) {
+        self.gate.set_enable(high);
+        self.refresh_stretch();
+    }
+
     fn gate_reset(&self) {
+        self.whole_left.store(0, Ordering::Relaxed);
         // The peripheral reset line, which is the same thing `Device::reset`
         // does to this block and for the same reason — including releasing
         // both open-drain drivers, because a block held in reset is not
@@ -2360,6 +2511,7 @@ impl Device for Stm32I2cV2 {
     }
 
     fn reset(&self, _kind: ResetKind) {
+        self.shared.whole_left.store(0, Ordering::Relaxed);
         let held = {
             let mut state = self.shared.state.lock();
             let held = state.stage != Stage::Idle;
@@ -2464,6 +2616,8 @@ impl Device for Stm32I2cV2 {
             state
         };
         let open = Transaction::load(r)?;
+        // Derived: the operation in flight, if any, goes edge by edge.
+        self.shared.whole_left.store(0, Ordering::Relaxed);
         {
             let mut slot = self.shared.state.lock();
             *slot = state;
@@ -2559,12 +2713,42 @@ impl Device for Stm32I2cV2 {
         }
     }
 
+    /// The next SCL half period, event or not: on a link delivering an
+    /// operation whole its edges are no events, but `ISR.BUSY` and the
+    /// flags move at them, so a read is steady only until then.
+    fn next_read_change_tick(&self) -> Option<u64> {
+        match self.shared.next_edge.load(Ordering::Relaxed) {
+            NO_EVENT => None,
+            tick => Some(tick),
+        }
+    }
+
     fn attach_lazy(&self, handle: LazyHandle) {
         // So that an access can be placed where its maker stands
         // (`Shared::sync`), and so that the scheduler may end a round at an
         // edge this controller arms mid-round (`LazySlot::places_writes_for`).
         handle.read_at_readers();
+        // So that an operation is one event only on a round nothing else
+        // takes turns in (module docs, *Frame-level delivery on a wired
+        // link*).
+        handle.mirror_crowded(Arc::clone(&self.shared.crowded));
         *self.shared.lazy.lock() = Some(handle);
+    }
+
+    /// Yes (#219). The next event is the next SCL half period of a transfer
+    /// in flight, and none without one. Short of it a catch-up moves the
+    /// tick and nothing else: the stretch it looks at again was already
+    /// where every register access, DMA beat and gate edge left it
+    /// ([`RegisterPort::finish`], [`Gated::gate_enable`]), and the target
+    /// face's acknowledges, flags and stalls happen on the bus's own edges,
+    /// not in a catch-up. Half periods land on their own ticks however the
+    /// walk is cut. The event moves only through a register access (caught
+    /// up through the handle), a gate edge (caught up and noted first,
+    /// `Gated::gate_edge`), or the controller's own half periods; the
+    /// target face, reached on the bus, moves flags and never the transfer
+    /// this controller runs as master.
+    fn quiet_between_events(&self) -> bool {
+        true
     }
 }
 

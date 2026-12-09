@@ -488,13 +488,16 @@ impl Shared {
     }
 
     /// Commit whatever a page write staged, and start the write cycle (§5.4).
-    fn commit(&self, state: &mut State) {
+    ///
+    /// Returns whether a cycle began: the device's next event, which the
+    /// caller tells the scheduler of once the state lock is released.
+    fn commit(&self, state: &mut State) -> bool {
         let touched = state.page_touched.iter().any(|t| *t);
         if !touched {
             // A "dummy write" — the address phase of a random read (§6.2) —
             // stages nothing, so no cycle begins. That is exactly why the
             // datasheet says its data byte and STOP must be omitted.
-            return;
+            return false;
         }
         // §5.5: "The status of the WP pin is sampled at the Stop condition for
         // every Byte Write or Page Write command prior to the start of an
@@ -511,10 +514,15 @@ impl Shared {
                 }
             }
             state.busy = true;
-            state.busy_until = state.ticks.saturating_add(self.write_ticks);
+            // From the STOP's instant, which is where the domain stands: the
+            // device's own tick is where it was last caught up, which on a
+            // device a round's close may pass by (`quiet_between_events`) is
+            // any number of rounds ago.
+            state.busy_until = self.now(state).saturating_add(self.write_ticks);
         }
         state.page_touched.fill(false);
         self.publish(state);
+        state.busy
     }
 }
 
@@ -608,16 +616,40 @@ impl I2cSlave for Shared {
     }
 
     fn stop(&self) {
-        let mut state = self.state.lock();
-        if state.phase == Phase::Writing {
-            self.commit(&mut state);
+        let began = {
+            let mut state = self.state.lock();
+            let began = state.phase == Phase::Writing && self.commit(&mut state);
+            state.phase = Phase::Idle;
+            began
+        };
+        if began {
+            // The write cycle's end is a new event, and the STOP reached this
+            // part on the bus rather than through its handle.
+            let handle = self.lazy.lock().clone();
+            if let Some(handle) = handle {
+                handle.event_moved();
+            }
         }
-        state.phase = Phase::Idle;
     }
 
     fn peek(&self) -> u8 {
         let state = self.state.lock();
         state.mem.get(state.word as usize).copied().unwrap_or(0xff)
+    }
+
+    /// Yes while no write cycle runs, none is staged and nothing drives
+    /// `WP`: then what an edge does depends on the edges before it and
+    /// nothing else — the part has no SCL driver to stretch with, and its
+    /// one timed state, the write cycle an address is refused during (§5.3),
+    /// is neither running nor about to start. A cycle starts at the STOP
+    /// after a data byte, and is timed from where the domain stands then, so
+    /// that STOP has to reach the part at its own instant: once a byte is
+    /// staged the controller, which asks again before each operation, goes
+    /// edge by edge. `WP` is sampled at the STOP too (§5.5), so a driven one
+    /// keeps every edge at its instant.
+    fn frame_level(&self) -> bool {
+        let state = self.state.lock();
+        !state.busy && !state.wp_wired && !state.page_touched.iter().any(|t| *t)
     }
 }
 
@@ -821,6 +853,17 @@ impl Device for At24c {
 
     fn attach_lazy(&self, handle: LazyHandle) {
         *self.shared.lazy.lock() = Some(handle);
+    }
+
+    /// Yes (#219). A catch-up moves the tick and, at the write cycle's end,
+    /// clears `busy`; nothing outside it moves, since this part drives no
+    /// pin but SDA and that only on the bus's own edges. Two catch-ups add
+    /// up to one. The event — the cycle's end — appears only at a STOP that
+    /// commits a page, which reaches the part on the bus and says so
+    /// (`LazyHandle::event_moved`), placed where the domain stands rather
+    /// than where the part was last caught up.
+    fn quiet_between_events(&self) -> bool {
+        true
     }
 }
 
