@@ -1077,9 +1077,10 @@ fn fixture(machine: &str, slot: &str) -> &'static [u8] {
         // With TrustZone on, the core resets Secure through SECBOOTADD0,
         // the flash's Secure alias, and its stack is SRAM1's Secure alias
         // (every block of which resets Secure and privileged).
-        // `tests/stm32u5_trustzone.rs` has the programs that do something.
+        // `tests/stm32u5_trustzone.rs` has the programs that do something;
+        // `tests/stm32u5g9_board.rs` the U5G9's.
         #[cfg(feature = "machine-stm32u585-tz")]
-        ("stm32u585-tz", "firmware") => &[
+        ("stm32u585-tz" | "stm32u5g9-tz", "firmware") => &[
             0x00, 0x00, 0x03, 0x30, // SP = 0x30030000, SRAM1's Secure top
             0x09, 0x00, 0x00, 0x0c, // PC = 0x0C000008 | 1
             0xfe, 0xe7, // b .

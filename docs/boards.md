@@ -463,8 +463,12 @@ watermarks deciding which pages each world may program. All three have the
 I2Cs, SPIs and OTG_FS on named buses a board fragment fills, GPDMA1 paced by
 their DMA requests, TAMP's backup registers and tamper inputs, the RTC in
 the U5's layout with its binary mode, and SDMMC1 with its linked-list DMA;
-the U585s add SAES with its hardware keys and the PKA.
-`docs/platforms/stm32u5.md` lists what is not there yet.
+the U585s add SAES with its hardware keys and the PKA. `stm32u5g9-tz` is the
+larger die the Trezor Safe 7's images name, TrustZone on: 4 MiB of flash,
+SRAM5 and SRAM6 behind their MPCBBs, and the graphics blocks — the LTDC, the
+DSI Host, the GFXMMU's virtual buffers, the DMA2D and the JPEG codec, with
+the GPU2D as registers only. `docs/platforms/stm32u5.md` lists what is not
+there yet.
 
 `snes-ntsc` and `snes-pal` are the **Super Nintendo**: a 65C816 core that
 passes every one of SingleStepTests' five million vectors, the 5A22's DMA,

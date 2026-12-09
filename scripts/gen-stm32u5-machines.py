@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Generate machines/stm32u575.machine, machines/stm32u585.machine and
-machines/stm32u585-tz.machine.
+"""Generate machines/stm32u575.machine, machines/stm32u585.machine,
+machines/stm32u585-tz.machine and machines/stm32u5g9-tz.machine.
 
 Usage: scripts/gen-stm32u5-machines.py [--check] machines
 
@@ -9,7 +9,9 @@ written (scripts/check.sh's `fast` stage runs that).
 
 The parts share everything but the crypto blocks and the TrustZone option
 bit, and a `.machine` file has no include the catalog can resolve, so all
-three are written from here.
+three are written from here. The STM32U5G9 is the larger die: 4 MiB of
+flash, SRAM5 and SRAM6, and the graphics blocks (LTDC, DSI, GFXMMU, GPU2D,
+JPEG, DCACHE2) on top of everything the U585 has; `g9` below adds them.
 """
 import sys
 
@@ -20,6 +22,7 @@ PARTS = {
         package="LQFP144",
         hash=False,
         tz=False,
+        g9=False,
     ),
     "stm32u585": dict(
         title="STMicroelectronics STM32U585AII6Q",
@@ -27,6 +30,7 @@ PARTS = {
         package="UFBGA169",
         hash=True,
         tz=False,
+        g9=False,
     ),
     "stm32u585-tz": dict(
         title="STMicroelectronics STM32U585AII6Q",
@@ -34,6 +38,15 @@ PARTS = {
         package="UFBGA169",
         hash=True,
         tz=True,
+        g9=False,
+    ),
+    "stm32u5g9-tz": dict(
+        title="STMicroelectronics STM32U5G9 (xJ: 4 MiB of flash)",
+        board="the Trezor Safe 7",
+        package="",
+        hash=True,
+        tz=True,
+        g9=True,
     ),
 }
 
@@ -49,6 +62,13 @@ GTZC1_GATED = {
 }
 GTZC2_GATED = {"spi3", "lpuart1", "i2c3"}
 
+# The U5G9's graphics blocks, behind GTZC1 too (RM0456 Table 4, the
+# U5Fx/5Gx column; `GTZC_CFGR2_LTDCUSB_Pos`, `_DSI_Pos`,
+# `GTZC_CFGR3_GPU2D_Pos`, `_GFXMMU_REG_Pos`, `_DCACHE2_REG_Pos`,
+# `_JPEG_Pos` in stm32u5g9xx.h). The GFXMMU's virtual buffers are a gate of
+# their own, `gfxmmu-vb` (`GTZC_CFGR3_GFXMMU_Pos`).
+GTZC1_GATED_G9 = {"ltdc", "dsi", "gfxmmu", "gpu2d", "jpeg", "dcache2"}
+
 # The gate a GTZC names differently from the object behind it: GTZC's
 # `otg` port (`GTZC_CFGR3_OTG_Pos`) is the `otgfs` object.
 GATE_NAME = {"otgfs": "otg"}
@@ -56,7 +76,14 @@ GATE_NAME = {"otgfs": "otg"}
 PORTS = "abcdefghi"
 
 
+def gated1(p):
+    """GTZC1's securable peripherals on part `p`."""
+    return GTZC1_GATED | (GTZC1_GATED_G9 if p["g9"] else set())
+
+
 def header(name, p):
+    if p["g9"]:
+        return header_g9(name, p)
     if p["tz"]:
         return header_tz(name, p)
     other = "stm32u585" if name == "stm32u575" else "stm32u575"
@@ -183,20 +210,78 @@ def header_tz(name, p):
 """
 
 
+def header_g9(name, p):
+    return f"""# {name} — an {p['title']} with TrustZone enabled.
+#
+#   rsemu run {name} --media firmware=secure.bin
+#
+# The larger STM32U5: machines/stm32u585-tz.machine — the Cortex-M33 with
+# the whole Security Extension, booting Secure at SECBOOTADD0 (0x0C000000),
+# every memory and peripheral at both aliases, GTZC1 and GTZC2 deciding who
+# reaches what — on the STM32U5Fx/5Gx die, which is what {p['board']}'s
+# published images name: their stacks sit in SRAM3 and SRAM5, past the
+# U585's end, and their bootloader names a Secure flash address only a
+# 4 MiB part has.
+#
+# Generated, with its siblings, by scripts/gen-stm32u5-machines.py. Edit the
+# script, not this file.
+#
+# Sources: ST **RM0456** Rev 7 — §2 (Table 4, the securable peripherals,
+# and Table 6, the memory map), §5 (GTZC), §7 (the flash), §21 (GFXMMU),
+# §43 (LTDC), §44 (DSI Host), §45 (GPU2D), §46 (JPEG) — and ST's CMSIS
+# `stm32u5g9xx.h` (cmsis-device-u5 v1.4.3, Apache-2.0) for the
+# `*_BASE_NS`/`*_BASE_S` addresses, `SRAMx_SIZE`, `IRQn_Type`, the RCC
+# enable bits and the GTZC bit positions. No emulator, HAL or TF-M source
+# was consulted (ROADMAP.md §1). docs/platforms/stm32u5.md has the full
+# account.
+#
+# ---------------------------------------------------------------------------
+# What is different from machines/stm32u585-tz.machine
+# ---------------------------------------------------------------------------
+#
+# * **4 MiB of flash** in two 2 MiB banks of 256 8 KiB pages; the page
+#   fields (`PNB`, the watermarks, the WRP areas) are eight bits wide.
+# * **SRAM** (`SRAMx_BASE_NS`, `SRAMx_SIZE`): SRAM1 768 KiB at 0x20000000,
+#   SRAM2 64 KiB at 0x200C0000, SRAM3 832 KiB at 0x200D0000, SRAM5 832 KiB
+#   at 0x201A0000 and SRAM6 512 KiB at 0x20270000, contiguous; SRAM4 16 KiB
+#   at 0x28000000. Each is behind its MPCBB: MPCBB1, 2, 3, 5 and 6 in GTZC1
+#   (`variant = "u5g9-gtzc1"`), MPCBB4 in GTZC2.
+# * **The graphics blocks**, each a securable peripheral behind GTZC1:
+#   the LTDC (`st.ltdc`, 0x40016800) scanning out on `pixclk`; the DSI Host
+#   (`st.dsi`, `variant = "u5"`, 0x40016C00) with the LTDC as its pixel
+#   source and no panel — the board's display is a board fragment's, which
+#   `replace`s `dsi` with its `panel` named; the GFXMMU (`st.gfxmmu`,
+#   0x4002C000) and its four virtual buffers at 0x24000000; the GPU2D
+#   (`st.gpu2d`, 0x4002F000), registers only — RM0456 documents none of its
+#   commands; the DMA2D as on the U585; the JPEG codec (`st.jpeg`,
+#   0x4002A000), the H7's block, on GPDMA1 requests 124/125; DCACHE2
+#   (0x40031800), the GPU2D's data cache, as DCACHE1.
+# * **DBGMCU_IDCODE.DEV_ID** is 0x476 (RM0456 §75.12.4) and FLASH_SIZE
+#   reads 4096.
+# * **USB** is OTG_HS on this die; the model is the U585's OTG_FS core at
+#   the same address and vector, with the full-speed core's identity.
+"""
+
+
 def body(name, p):
     tz = p["tz"]
+    g9 = p["g9"]
     L = []
     w = L.append
     w(f'machine "{name}" {{')
     w('  param console = "console"     # USART1 — the ST-LINK virtual COM port')
-    w("  param flash   = 2M")
+    w(f"  param flash   = {'4M' if g9 else '2M'}")
     w("  param seed    = 1")
     w("  # SDMMC1's card slot. Empty unless a host opens it.")
     w("  param sd-slot = \"sd0\"")
     w("")
     w("  # The memory map, RM0456 §2.3 and the CMSIS header's *_BASE_NS.")
     w("  param flash-base   = 0x08000000")
-    w("  param sram1-base   = 0x20000000   # SRAM1 192K, SRAM2 64K, SRAM3 512K: contiguous")
+    if g9:
+        w("  # SRAM1 768K, SRAM2 64K, SRAM3 832K, SRAM5 832K, SRAM6 512K: contiguous.")
+        w("  param sram1-base   = 0x20000000")
+    else:
+        w("  param sram1-base   = 0x20000000   # SRAM1 192K, SRAM2 64K, SRAM3 512K: contiguous")
     w("  param sram4-base   = 0x28000000")
     w("  param apb1-base    = 0x40000000")
     w("  param apb2-base    = 0x40010000")
@@ -205,6 +290,13 @@ def body(name, p):
     w("  param apb3-base    = 0x46000000")
     w("  param ahb3-base    = 0x46020000")
     w("  param dbgmcu-base  = 0xE0044000")
+    if g9:
+        w("  # GFXMMU_VIRTUAL_BUFFERS_BASE_NS: four 4 MiB virtual frame buffers.")
+        w("  param gfxmmu-vb-base = 0x24000000")
+        w("  # The display the LTDC drives, in pixels: the glass a host shows. A")
+        w("  # board sets its own.")
+        w("  param lcd-width  = 480")
+        w("  param lcd-height = 800")
     if tz:
         w("  # SECBOOTADD0's factory value: the flash's Secure alias.")
         w("  param boot         = 0x0C000000")
@@ -234,6 +326,13 @@ def body(name, p):
     w("  # RTCEN is set and that source runs, which out of a backup-domain")
     w("  # reset is never.")
     w("  object rtcclk  \"clock\" { clock = lse }")
+    if g9:
+        w("  # The LTDC's pixel clock (RCC_CCIPR2.LTDCSEL: PLL3R or PLL2R) and the")
+        w("  # DSI's lane byte clock (its own D-PHY PLL, WRPCR): fixed domains, not")
+        w("  # derived from what firmware programs. 25 MHz and 62.5 MHz, a 500")
+        w("  # Mbit/s lane.")
+        w("  object pixclk  \"clock\" { clock = hse * 25 / 16 }")
+        w("  object laneclk \"clock\" { clock = hse * 125 / 32 }")
     w("")
     w("  space mem { width = 32 }")
     w("")
@@ -265,9 +364,16 @@ def body(name, p):
     if tz:
         w("    tzen    = true   # SECKEYR/SECSR/SECCR and the SECWM watermarks")
     w("  }")
-    w("  object sram1 \"ram\" { size = 192K }")
-    w("  object sram2 \"ram\" { size = 64K }")
-    w("  object sram3 \"ram\" { size = 512K }")
+    if g9:
+        w("  object sram1 \"ram\" { size = 768K }")
+        w("  object sram2 \"ram\" { size = 64K }")
+        w("  object sram3 \"ram\" { size = 832K }")
+        w("  object sram5 \"ram\" { size = 832K }")
+        w("  object sram6 \"ram\" { size = 512K }")
+    else:
+        w("  object sram1 \"ram\" { size = 192K }")
+        w("  object sram2 \"ram\" { size = 64K }")
+        w("  object sram3 \"ram\" { size = 512K }")
     w("  object sram4 \"ram\" { size = 16K }")
     w("  object bkpsram \"ram\" { size = 2K }")
     w("")
@@ -286,16 +392,23 @@ def body(name, p):
     w("  object pwr \"st.pwr\" { clock = hse, variant = \"u5\" }")
     w("  object icache \"st.icache\" { clock = hclk, variant = \"icache\" }")
     w("  object dcache1 \"st.icache\" { clock = hclk, variant = \"dcache\" }")
+    if g9:
+        w("  # DCACHE2, the GPU2D's data cache (RM0456 §9): DCACHE1's register block.")
+        w("  object dcache2 \"st.icache\" { clock = hclk, variant = \"dcache\" }")
     w("  # The factory signature in system memory: FLASH_SIZE (which the HAL's")
     w("  # page arithmetic reads), the 96-bit UID (drawn from `seed`) and the")
     w("  # package word, which reads zero: its encoding was not checked against")
     w("  # RM0456 and a guessed code would be worse than an obviously blank one.")
     w("  object devinfo \"st.devinfo\" {")
-    w("    size = 0x2a4, flash-kb = 2048, seed = seed")
+    w(f"    size = 0x2a4, flash-kb = {4096 if g9 else 2048}, seed = seed")
     w("    package-offset = 0x0, uid-offset = 0x200, flash-size-offset = 0x2a0")
     w("  }")
     w("  object exti \"st.exti\" { variant = \"u5\" }")
-    w("  object dbgmcu \"st.dbgmcu\" { variant = \"u5\" }")
+    if g9:
+        w("  # DEV_ID 0x476: STM32U5Fx/5Gx (RM0456 §75.12.4).")
+        w("  object dbgmcu \"st.dbgmcu\" { variant = \"u5\", dev-id = 0x476 }")
+    else:
+        w("  object dbgmcu \"st.dbgmcu\" { variant = \"u5\" }")
     w("")
     w("  # GPIO A–I. Out of reset every pin is analog (MODER all ones) except the")
     w("  # debug pins: PA13/PA14 (SWD) and PA15, PB3, PB4 (JTAG) in alternate")
@@ -401,6 +514,34 @@ def body(name, p):
     w("  # soldered to them here; a board fragment maps a panel or an SRAM there.")
     w("  space fmcbus { width = 28, unassigned = read-as-zeros }")
     w("  object fmc \"st.fmc\" { variant = \"u5\", bus = \"fmcbus\" }")
+    if g9:
+        w("")
+        w("  # The graphics blocks of the U5Fx/5Gx. The LTDC (RM0456 §43), scanning")
+        w("  # out on `pixclk`.")
+        if tz:
+            w("  # It reads its frame buffers as debug accesses, which no GTZC gate")
+            w("  # judges (src/dev/stm32/ltdc.rs).")
+        w("  object ltdc \"st.ltdc\" {")
+        w("    clock = pixclk, space = mem")
+        w("    width = lcd-width, height = lcd-height")
+        w("  }")
+        w("  # The DSI Host (RM0456 §44): no regulator, the U5's D-PHY registers.")
+        w("  # Its pixel source is the LTDC; its panel is a board's, so a board")
+        w("  # fragment `replace`s this object with `panel = ...` added.")
+        w("  object dsi \"st.dsi\" { clock = laneclk, variant = \"u5\", ltdc = ltdc }")
+        w("  # The GFXMMU (RM0456 §21): its virtual buffers at gfxmmu-vb-base, mapped")
+        w("  # line by line onto `mem` through its look-up table. A master: the")
+        if tz:
+            w("  # TZSC's GFXMMUSEC/PRIV say what its accesses carry.")
+        else:
+            w("  # accesses go out as it makes them.")
+        w("  object gfxmmu \"st.gfxmmu\" { space = mem }")
+        w("  # The GPU2D (RM0456 §45): its register block, storage only. The manual")
+        w("  # documents no register and no command; nothing here draws.")
+        w("  object gpu2d \"st.gpu2d\" { }")
+        w("  # The JPEG codec (RM0456 §46): the H7's block. Its input and output")
+        w("  # FIFO requests are GPDMA1 requests 124 and 125.")
+        w("  object jpeg \"st.jpeg\" { clock = hclk }")
     w("  # SDMMC1 (RM0456 §31): the H7's host controller with the U5's linked-list")
     w("  # internal DMA, mastering the same bus as the core; its card is whatever")
     w("  # a host puts in `sd-slot`.")
@@ -415,12 +556,16 @@ def body(name, p):
         w("")
         w("  # The global TrustZone controller: TZSC, TZIC and the MPCBBs. Each")
         w("  # link names the object behind the gate region of the same name.")
-        g1 = sorted(GTZC1_GATED - (set() if p["hash"] else {"hash", "saes", "pka"}))
+        g1 = sorted(gated1(p) - (set() if p["hash"] else {"hash", "saes", "pka"}))
         w("  object gtzc1 \"st.gtzc\" {")
-        w("    variant = \"u5-gtzc1\", tzen = true")
+        w(f"    variant = \"{'u5g9-gtzc1' if g9 else 'u5-gtzc1'}\", tzen = true")
         line = "   "
-        for n in sorted(g1, key=lambda n: GATE_NAME.get(n, n)) + ["sram1", "sram2", "sram3"]:
-            item = f" {GATE_NAME.get(n, n)} = {n},"
+        srams = ["sram1", "sram2", "sram3"] + (["sram5", "sram6"] if g9 else [])
+        links = [(GATE_NAME.get(n, n), n) for n in g1]
+        if g9:
+            links.append(("gfxmmu-vb", "gfxmmu"))
+        for gate, n in sorted(links) + [(n, n) for n in srams]:
+            item = f" {gate} = {n},"
             if len(line) + len(item) > 76:
                 w(line.rstrip(","))
                 line = "   "
@@ -443,10 +588,25 @@ def body(name, p):
         w("  map mem flash-base              size flash = eflash.array")
         w("  map mem flash-base + 0x04000000 size flash = eflash.array")
         for alias in ("", " + 0x10000000"):
-            w(f"  map mem sram1-base{alias:<13}           size 192K = gtzc1.sram1")
-            w(f"  map mem sram1-base + 0x30000{alias:<13} size 64K  = gtzc1.sram2")
-            w(f"  map mem sram1-base + 0x40000{alias:<13} size 512K = gtzc1.sram3")
-            w(f"  map mem sram4-base{alias:<13}           size 16K  = gtzc2.sram4")
+            if g9:
+                for base, size, target in (
+                    ("sram1-base", "768K", "gtzc1.sram1"),
+                    ("sram1-base + 0x0c0000", "64K", "gtzc1.sram2"),
+                    ("sram1-base + 0x0d0000", "832K", "gtzc1.sram3"),
+                    ("sram1-base + 0x1a0000", "832K", "gtzc1.sram5"),
+                    ("sram1-base + 0x270000", "512K", "gtzc1.sram6"),
+                    ("sram4-base", "16K", "gtzc2.sram4"),
+                ):
+                    w(f"  map mem {base + alias:<34} size {size:<4} = {target}")
+            else:
+                w(f"  map mem sram1-base{alias:<13}           size 192K = gtzc1.sram1")
+                w(f"  map mem sram1-base + 0x30000{alias:<13} size 64K  = gtzc1.sram2")
+                w(f"  map mem sram1-base + 0x40000{alias:<13} size 512K = gtzc1.sram3")
+                w(f"  map mem sram4-base{alias:<13}           size 16K  = gtzc2.sram4")
+        if g9:
+            w("  # The GFXMMU's virtual buffers, behind their own gate, at both aliases.")
+            for alias in ("", " + 0x10000000"):
+                w(f"  map mem {'gfxmmu-vb-base' + alias:<34} size 16M  = gtzc1.gfxmmu-vb")
     else:
         w("  map mem flash-base size flash = eflash.array")
         w("  map mem sram1-base             size 192K = sram1")
@@ -487,6 +647,17 @@ def body(name, p):
         ("ahb1-base + 0x2000", "0x100", "eflash"),
         ("ahb1-base + 0x3000", "0x18", "crc"),
         ("ahb1-base + 0xb000", "0xc00", "dma2d"),
+    ]
+    if g9:
+        maps += [
+            ("ahb1-base + 0xa000", "4K", "jpeg"),
+            ("ahb1-base + 0xc000", "0x3000", "gfxmmu"),
+            ("ahb1-base + 0xf000", "4K", "gpu2d"),
+            ("ahb1-base + 0x11800", "0x30", "dcache2"),
+            ("apb2-base + 0x6800", "0x400", "ltdc"),
+            ("apb2-base + 0x6c00", "4K", "dsi"),
+        ]
+    maps += [
         ("ahb1-base + 0x10400", "0x30", "icache"),
         ("ahb1-base + 0x11400", "0x30", "dcache1"),
         ("ahb1-base + 0x16400", "2K", "bkpsram"),
@@ -514,7 +685,7 @@ def body(name, p):
     ]
     if tz:
         maps.insert(maps.index(("ahb1-base + 0x16400", "2K", "bkpsram")),
-                    ("ahb1-base + 0x12400", "0x1400", "gtzc1"))
+                    ("ahb1-base + 0x12400", "0x1c00" if g9 else "0x1400", "gtzc1"))
         maps.insert(maps.index(("dbgmcu-base", "0x20", "dbgmcu")),
                     ("ahb3-base + 0x3000", "0xc00", "gtzc2"))
     for base, size, dev in maps:
@@ -524,7 +695,7 @@ def body(name, p):
                 w("  map mem 0x60000000           size 256M  = fmc.bank1   # NE1-NE4")
             continue
         target = dev
-        if dev in GTZC1_GATED:
+        if dev in gated1(p):
             target = f"gtzc1.{GATE_NAME.get(dev, dev)}"
         elif dev in GTZC2_GATED:
             target = f"gtzc2.{GATE_NAME.get(dev, dev)}"
@@ -596,6 +767,17 @@ def body(name, p):
         irqs.append(("hash.irq", 96, "HASH"))
         irqs.append(("saes.irq", 28, "SAES"))
         irqs.append(("pka.irq", 97, "PKA"))
+    if g9:
+        irqs += [
+            ("gpu2d.irq", 132, "GPU2D"),
+            ("gpu2d.irq-sys", 133, "GPU2D_ER"),
+            ("gfxmmu.irq", 134, "GFXMMU"),
+            ("ltdc.irq", 135, "LTDC"),
+            ("ltdc.err", 136, "LTDC_ER"),
+            ("dsi.irq", 137, "DSI"),
+            ("dcache2.irq", 138, "DCACHE2"),
+            ("jpeg.irq", 140, "JPEG"),
+        ]
     if tz:
         irqs.append(("eflash.irq-s", 7, "FLASH_S"))
         irqs.append(("gtzcirq.out", 8, "GTZC"))
@@ -651,6 +833,11 @@ def body(name, p):
             ("saes.dma-in", 103, "saes_in"),
             ("saes.dma-out", 104, "saes_out"),
         ]
+    if g9:
+        # RM0456 §46.3.3: a request while the input FIFO is at least half
+        # empty (IFTF, with IDMAEN) and while the output FIFO is at least half
+        # full (OFTF, with ODMAEN).
+        reqs += [("jpeg.ift", 124, "jpeg_rx"), ("jpeg.oft", 125, "jpeg_tx")]
     reqs.sort(key=lambda t: t[1])
     for src, n, label in reqs:
         w(f"  wire {src:<16} -> gpdma1.req{n:<3} # {label}_dma")
@@ -670,6 +857,15 @@ def body(name, p):
         gates.append(("ahb2", 17, "hash"))
         gates.append(("ahb2", 20, "saes"))
         gates.append(("ahb2", 19, "pka"))
+    if g9:
+        gates += [
+            ("ahb1", 15, "jpeg"),
+            ("ahb1", 19, "gfxmmu"),
+            ("ahb1", 20, "gpu2d"),
+            ("ahb1", 21, "dcache2"),
+            ("apb2", 26, "ltdc"),
+            ("apb2", 27, "dsi"),
+        ]
     gates.append(("ahb2", 14, "otgfs"))
     gates.append(("ahb2", 18, "rng"))
     gates.append(("ahb2", 27, "sdmmc1"))

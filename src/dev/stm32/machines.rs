@@ -110,6 +110,20 @@ pub static STM32U585_TZ: CatalogEntry = CatalogEntry {
     source: include_str!("../../../machines/stm32u585-tz.machine"),
 };
 
+/// An STM32U5G9 with TrustZone enabled (`TZEN = 1`): the larger U5 die, with
+/// 4 MiB of dual-bank flash, SRAM5 and SRAM6 behind MPCBB5/6, and the LTDC,
+/// DSI Host, GFXMMU, GPU2D register block, DMA2D and JPEG codec, on top of
+/// everything `stm32u585-tz` has. The display panel is a board's: a board
+/// that extends this one names it on `dsi`.
+#[cfg(feature = "machine-stm32u5g9-tz")]
+#[cfg_attr(docsrs, doc(cfg(feature = "machine-stm32u5g9-tz")))]
+pub static STM32U5G9_TZ: CatalogEntry = CatalogEntry {
+    name: "stm32u5g9-tz",
+    summary: "STM32U5G9 with TrustZone on: 4 MiB flash, 3 MiB SRAM (SRAM5/6), LTDC, DSI Host, GFXMMU, GPU2D registers, DMA2D, JPEG",
+    media: &["firmware"],
+    source: include_str!("../../../machines/stm32u5g9-tz.machine"),
+};
+
 /// An STM32WB55RG, as on ST's NUCLEO-WB55RG: a Cortex-M4F with its radio
 /// coprocessor modelled as ST's wireless stack behind the IPCC mailbox, so
 /// BLE firmware boots CPU2, builds its GATT database and advertises — with no
@@ -332,6 +346,12 @@ pub(crate) fn register(c: &mut Catalog) -> crate::core::Result<()> {
         crate::cpu::arm::register(c)?;
         crate::dev::usb::register(c)?;
         c.add_machine(&STM32U585_TZ)?;
+    }
+    #[cfg(feature = "machine-stm32u5g9-tz")]
+    {
+        crate::cpu::arm::register(c)?;
+        crate::dev::usb::register(c)?;
+        c.add_machine(&STM32U5G9_TZ)?;
     }
     #[cfg(feature = "machine-stm32wb55")]
     {

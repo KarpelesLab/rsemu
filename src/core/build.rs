@@ -221,6 +221,7 @@ features! {
     "machine-stm32u575",
     "machine-stm32u585",
     "machine-stm32u585-tz",
+    "machine-stm32u5g9-tz",
     "machine-stm32wb55",
     "machine-stm32wb35",
     "machine-nrf52832",

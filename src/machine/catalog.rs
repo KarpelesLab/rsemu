@@ -310,6 +310,9 @@ pub use crate::dev::stm32::machines::STM32L476;
 #[cfg(feature = "machine-stm32l496")]
 #[cfg_attr(docsrs, doc(cfg(feature = "machine-stm32l496")))]
 pub use crate::dev::stm32::machines::STM32L496;
+#[cfg(feature = "machine-stm32u5g9-tz")]
+#[cfg_attr(docsrs, doc(cfg(feature = "machine-stm32u5g9-tz")))]
+pub use crate::dev::stm32::machines::STM32U5G9_TZ;
 #[cfg(feature = "machine-stm32u575")]
 #[cfg_attr(docsrs, doc(cfg(feature = "machine-stm32u575")))]
 pub use crate::dev::stm32::machines::STM32U575;
@@ -761,6 +764,7 @@ pub const ORDER: &[&str] = &[
     "xhci-pci-mini",
     "hub-mini",
     "z80-mini",
+    "stm32u5g9-tz",
 ];
 
 /// Build a shipped machine by catalog name.

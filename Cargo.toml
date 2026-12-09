@@ -364,6 +364,7 @@ full = [
     "machine-stm32u575",
     "machine-stm32u585",
     "machine-stm32u585-tz",
+    "machine-stm32u5g9-tz",
     "machine-stm32wb55",
     "machine-stm32wb35",
     "machine-stm32l476",
@@ -2826,7 +2827,17 @@ dev-stm32-dma = []
 # and `QMEM` with `HPDF`, MCUs out in the codec's YCbCr block layout, both
 # sixteen-word FIFOs with their flags, interrupt and MDMA request outputs,
 # `EOCF` -- lazily advanced at a block per 64 ticks. Encoding takes its input
-# and ends without output. `no_std + alloc`, no `unsafe`, no dependencies.
+# and ends without output. The STM32U5F9/U5G9's codec is the same block
+# (RM0456 §46).
+#
+# And the STM32U5's other two graphics blocks: the **GFXMMU**
+# (src/dev/stm32/gfxmmu.rs), class `st.gfxmmu` (RM0456 §21) -- four virtual
+# frame buffers whose lines its look-up table maps onto physical memory, so the
+# core, the DMA2D and the LTDC draw and scan out through them -- and the
+# **GPU2D**'s register block (src/dev/stm32/gpu2d.rs), class `st.gpu2d`
+# (RM0456 §45), storage only: the manual documents no register and no command,
+# so nothing it is given is drawn. `no_std + alloc`, no `unsafe`, no
+# dependencies.
 dev-stm32-dma2d = []
 
 # The STM32 LTDC (src/dev/stm32/ltdc.rs), class `st.ltdc`: the LCD-TFT display
@@ -2858,8 +2869,9 @@ dev-stm32-ltdc = []
 # gate pins. No D-PHY timing, low-power transmission or ULPS. The H747/H757's
 # host (RM0399 §34) is the same block at 0x50000000. Written from RM0386,
 # RM0399 and CMSIS `stm32f469xx.h`/`stm32h747xx.h` (Apache-2.0); no emulator,
-# driver or HAL source was consulted (ROADMAP.md S1). `no_std + alloc`, no
-# `unsafe`, no dependencies.
+# driver or HAL source was consulted (ROADMAP.md S1). `variant = "u5"` is the
+# STM32U59x/5Ax/5Fx/5Gx host (RM0456 §44): no regulator, its own `VR` and
+# D-PHY registers. `no_std + alloc`, no `unsafe`, no dependencies.
 dev-stm32-dsi = ["bus-dsi"]
 
 # The STM32 DMAMUX (src/dev/stm32/dmamux.rs), class `st.dmamux`: the request
@@ -3668,6 +3680,15 @@ machine-stm32u585 = ["machine-stm32u575", "dev-stm32-hash", "dev-stm32-saes", "d
 # interface has its Secure register set and watermarks. What Trezor's
 # Safe 5 and Safe 3 rev. B run on. Adds no dependencies.
 machine-stm32u585-tz = ["machine-stm32u585", "dev-stm32-gtzc"]
+
+# The STM32U5G9 with TrustZone enabled (machines/stm32u5g9-tz.machine, from
+# the same generator): the larger U5 die the Trezor Safe 7's images name --
+# 4 MiB of dual-bank flash, SRAM1-3, SRAM5 and SRAM6 behind GTZC1's MPCBB1-3,
+# 5 and 6 -- with its graphics blocks: the LTDC, the DSI Host (`variant =
+# "u5"`), the GFXMMU's virtual buffers, the GPU2D's register block, the DMA2D,
+# the JPEG codec and DCACHE2, each behind GTZC1, and everything
+# `machine-stm32u585-tz` has. Adds no dependencies.
+machine-stm32u5g9-tz = ["machine-stm32u585-tz", "dev-stm32-ltdc", "dev-stm32-dsi"]
 
 # The STM32WB55 board (machines/stm32wb55.machine, generated with its WB35
 # sibling by scripts/gen-stm32wb-machines.py): an STM32WB55RG as on ST's

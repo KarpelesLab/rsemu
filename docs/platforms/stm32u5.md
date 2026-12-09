@@ -1,8 +1,8 @@
-# STM32U575 / STM32U585 — the `stm32u575`, `stm32u585` and `stm32u585-tz` machines
+# STM32U575 / STM32U585 / STM32U5G9 — the `stm32u575`, `stm32u585`, `stm32u585-tz` and `stm32u5g9-tz` machines
 
 Consumed by: `machines/stm32u575.machine`, `machines/stm32u585.machine`,
-`machines/stm32u585-tz.machine`, `scripts/gen-stm32u5-machines.py`,
-`src/dev/stm32/`, `src/cpu/arm/v7m`.
+`machines/stm32u585-tz.machine`, `machines/stm32u5g9-tz.machine`,
+`scripts/gen-stm32u5-machines.py`, `src/dev/stm32/`, `src/cpu/arm/v7m`.
 
 Two real parts, one die. The **STM32U575ZIT6Q** is the microcontroller on ST's
 NUCLEO-U575ZI-Q; the **STM32U585AII6Q**, on the B-U585I-IOT02A Discovery kit, is
@@ -29,7 +29,7 @@ do not edit the files by hand.
 | Source | Covers | Access |
 | --- | --- | --- |
 | **RM0456** — STM32U5 reference manual | the whole part: memory map, RCC, PWR, FLASH, EXTI, GPIO, USART, TIM, RNG, HASH, CRC, the watchdogs, the ICACHE/DCACHE, the device signature | st.com |
-| **`stm32u575xx.h` / `stm32u585xx.h`** — ST's CMSIS device headers, cmsis-device-u5 v1.4.3, **Apache-2.0** | every base address, every register offset and bit, and `IRQn_Type`, which is where each `cpu.irqN` in the machine files comes from | github.com/STMicroelectronics/cmsis-device-u5 |
+| **`stm32u575xx.h` / `stm32u585xx.h` / `stm32u5g9xx.h`** — ST's CMSIS device headers, cmsis-device-u5 v1.4.3, **Apache-2.0** | every base address, every register offset and bit, and `IRQn_Type`, which is where each `cpu.irqN` in the machine files comes from | github.com/STMicroelectronics/cmsis-device-u5 |
 | **ST STM32U5 HAL**, **BSD-3-Clause** | what real firmware writes and, more to the point, what it *polls* — every wait loop a model has to satisfy | github.com/STMicroelectronics/stm32u5xx-hal-driver |
 | **Arm DDI 0553** — Armv8-M Architecture Reference Manual | the core: stack limits, the v8-M `EXC_RETURN`, PMSAv8, the Security Extension | developer.arm.com |
 | **Cortex-M33 TRM** | `CPUID`, the implementation-defined parts | developer.arm.com |
@@ -93,6 +93,58 @@ from the Secure flash alias (KarpelesLab/wltemu).
   `SECCR.INV`, only the Non-secure ones): anything else is `WRPERR` in that
   set's status register, and a bank erase over a page of the other world is
   refused whole. `SECWMxRy` and `SECBOOTADD0R` take Secure writes only.
+
+## `stm32u5g9-tz`: the larger die, for the Trezor Safe 7
+
+An **STM32U5G9** (the `xJ` parts: 4 MiB of flash) with `TZEN = 1`, built
+for wltemu's Trezor Safe 7, whose published images name this die: the
+secure monitor's stack is in SRAM3 past the U585's end (`0x300D71D8`), the
+Non-secure firmware's in SRAM5, and the bootloader names `0x0C3C0000`, a
+Secure flash address only a 4 MiB part has. It is `stm32u585-tz` — the core,
+the IDAU, both aliases, GTZC1/GTZC2, the flash interface's Secure half, and
+every peripheral listed below — with what the U5Fx/5Gx adds:
+
+```sh
+rsemu run stm32u5g9-tz --media firmware=secure.bin
+```
+
+- **4 MiB of dual-bank flash** (`st.flash`, `size = 4M`): two 2 MiB banks
+  of 256 8 KiB pages, so `PNB`, the `SECWMx` watermarks and the `WRPxy`
+  areas take eight-bit page numbers (`stm32u5g9xx.h`'s `*_Msk`), and the
+  factory "no area" start is `0xFF`. `FLASH_SIZE` reads 4096 and
+  `DBGMCU_IDCODE.DEV_ID` `0x476` (RM0456 §75.12.4).
+- **SRAM** at RM0456's addresses (`SRAMx_BASE_NS`, `SRAMx_SIZE`): SRAM1
+  768 KiB at `0x20000000`, SRAM2 64 KiB at `0x200C0000`, SRAM3 832 KiB at
+  `0x200D0000`, **SRAM5** 832 KiB at `0x201A0000` and **SRAM6** 512 KiB at
+  `0x20270000`, contiguous, and SRAM4 16 KiB at `0x28000000`; each at its
+  Secure alias too. GTZC1 is `variant = "u5g9-gtzc1"`, 7 KiB of registers:
+  MPCBB1, 2, 3, **5** (`0x40033800`) and **6** (`0x40033C00`), with
+  `CFGLOCKR2` for the super-blocks past thirty-one, the TZSC bits of the
+  larger parts, and `TZIC_SR4`'s `SRAM5F`/`MPCBB5_REGF` (30/31) and
+  `SRAM6F`/`MPCBB6_REGF` (22/23).
+- **The graphics blocks**, each a securable peripheral behind GTZC1
+  (RM0456 Table 4):
+
+| Block | Class | Notes |
+| --- | --- | --- |
+| LTDC | `st.ltdc` | at `0x40016800`, `LTDC_IRQn`/`LTDC_ER_IRQn` = 135/136, `RCC_APB2ENR.LTDCEN` (bit 26), the H7's block (RM0456 §43); scanning out on `pixclk`, a fixed 25 MHz domain (`LTDCSEL`'s PLL is not followed). `lcd-width`/`lcd-height` (480 × 800 by default) are the glass a host shows. It reads its frame buffers as debug accesses, which no GTZC gate judges. Behind GTZC1 `SECCFGR2` bit 9 (`LTDCUSB`) |
+| DSI Host | `st.dsi`, `variant = "u5"` | at `0x40016C00` (4 KiB), `DSI_IRQn` = 137, `RCC_APB2ENR.DSIHOSTEN` (bit 27); the F469's host (generic interface, video and adapted command mode from the LTDC, TE) with RM0456 §44's differences: `VR` = `0x3134312A`, no regulator — `WRPCR` is `PLLEN`, `NDIV[8:0]`, `IDF[8:0]`, `ODF[8:0]`, `BC`, and the PLL locks on its own — and `WPTR`, `BCFGR` and the D-PHY registers (`0xC04`–`0xD38`) as storage. On `laneclk`, a fixed 62.5 MHz. **No panel**: a board names its own by extending the machine and `replace object dsi` with `panel = ...`. Behind `SECCFGR2` bit 10 |
+| GFXMMU | `st.gfxmmu` | registers at `0x4002C000` (12 KiB), the four 4 MiB **virtual buffers** at `0x24000000` (Secure alias `0x34000000`), `GFXMMU_IRQn` = 134, `RCC_AHB1ENR.GFXMMUEN` (bit 19): RM0456 §21's mapping — the 1024-line LUT (`LUTxL` buffered until `LUTxH`), 256 or 192 (`192BM`) sixteen-byte blocks a line, the 22-bit carry-less line offset, `BxCR`'s 8 MiB zone and offset, `DVR` for every unmapped block, the overflow flags `BxOF` and `AMEF`, their interrupts. The cache, prefetch and address cache are storage (`CCR`'s flush and invalidate complete at once). A master on `mem`: its physical accesses carry what `GFXMMUSEC`/`GFXMMUPRIV` give it. Behind two GTZC1 gates: `gfxmmu` (registers, `SECCFGR3` bit 25) and `gfxmmu-vb` (the buffers, bit 24) |
+| GPU2D | `st.gpu2d` | at `0x4002F000` (4 KiB), `GPU2D_IRQn`/`GPU2D_ER_IRQn` = 132/133, `RCC_AHB1ENR.GPU2DEN` (bit 20). **Registers only, and as storage**: RM0456 §45 describes the Neo-Chrom core's features and signals and documents no register and no command (the command set belongs to the licensed IP's software stack), so every word reads back what was written and resets to zero, the interrupt pins stay low, and **no command is executed** — software that waits for the GPU2D to finish a job waits forever. Behind `SECCFGR3` bit 23 |
+| DMA2D | `st.dma2d`, `variant = "u5"` | as on the U585 (above) |
+| JPEG codec | `st.jpeg` | at `0x4002A000`, `JPEG_IRQn` = 140, `RCC_AHB1ENR.JPEGEN` (bit 15): the H7's codec (`src/dev/stm32/jpeg.rs`); RM0456 §46 gives the U5F9/U5G9's the same register map (`JPEG_TypeDef`), FIFOs and signals. Its input-FIFO request (`IFTF` with `IDMAEN`) is GPDMA1 request 124, `jpeg_rx_dma`, and its output-FIFO request (`OFTF` with `ODMAEN`) request 125, `jpeg_tx_dma` (RM0456 Table 137); the `jpeg_*_trg` GPDMA triggers are not wired, as no trigger is. Encoding is not modelled. Behind `SECCFGR3` bit 28 |
+| DCACHE2 | `st.icache`, `variant = "dcache"` | at `0x40031800`, `DCACHE2_IRQn` = 138, `RCC_AHB1ENR.DCACHE2EN` (bit 21): DCACHE1's control block, no caching. Behind `SECCFGR3` bit 27 |
+
+Not modelled on `stm32u5g9-tz`, beyond the U585's list: **USB is OTG_HS** on
+this die (with its embedded PHY); the model at `0x42040000` and vector 73
+is the U585's OTG_FS core and identifies as one. GFXTIM, HSPI1, the SAIs,
+USART6, I2C5/I2C6, SDMMC2 and the U5G9's other additions are not there (their
+TZSC bits are). GPU2D command execution, above. The LTDC's and DSI's clocks
+are fixed domains, not derived from PLL3 and the D-PHY PLL. The TZSC's sixth
+watermark pair (`MPCWM6`, for HSPI1) reads zero. `RCC_AHB2ENR2.SRAM5EN`/
+`SRAM6EN` do not gate SRAM5/6.
+
+## What `TZEN = 1` leaves out
 
 Not modelled with `TZEN = 1`: the other TrustZone-aware peripherals' own
 Secure registers (`GPIOx_SECCFGR`, `RCC_SECCFGR`, `PWR_SECCFGR`, EXTI), which
@@ -159,7 +211,7 @@ block, exactly as on the silicon. `tests/stm32u5_board.rs` proves it.
 | RTC | `st.rtc`, `variant = "u5"` | at `0x46007800`, `RTC_IRQn` = 2 (`irq`, the Non-secure functions' flags) and `RTC_S_IRQn` = 3 (`irq-s`, the Secure ones'), clocked by `RCC_APB3ENR.RTCAPBEN`, write-protected by `PWR_DBPR.DBP`, reset by `RCC_BDCR.BDRST`, counting on RTCCLK, which `RCC_BDCR.RTCSEL` takes from the 32.768 kHz LSE (now on the boards), the LSI or HSE / 32 and `RTCEN` gates: the U5 register layout of RM0456 §63 (`ICSR`, `SR`/`MISR`/`SMISR`/`SCR`, `ALRxBINR`), the BCD calendar, both alarms with six-bit `MASKSS`, `ALRxFCLR` and `SSCLR`, the wakeup timer with `WUTOCLR`, the binary and mixed modes on the 32-bit `SS` counter with `SSRUF`, the timestamp on PC13 (`RTC_TS`), `SUB1H`/`ADD1H`, the key covering only the initialisation and calibration registers, and `SECCFGR`/`PRIVCFGR` per function (TrustZone on `stm32u585-tz`). The internal and tamper timestamps, smooth calibration and the `TAMPALRM`/`CALIB` outputs are not modelled |
 | DBGMCU | `st.dbgmcu`, `variant = "u5"` | at `0xE0044000`, `DEV_ID = 0x482`; the watchdog freeze bits are wired |
 | Device signature | `st.devinfo` | `FLASH_SIZE`, the UID (seeded) and the package word at `0x0BFA0500` |
-| GTZC1, GTZC2 (`stm32u585-tz` only) | `st.gtzc`, `variant = "u5-gtzc1"`/`"u5-gtzc2"` | TZSC, TZIC and MPCBB1–4, and the gates in front of every securable peripheral and SRAM; above |
+| GTZC1, GTZC2 (`stm32u585-tz`, `stm32u5g9-tz`) | `st.gtzc`, `variant = "u5-gtzc1"`/`"u5g9-gtzc1"`/`"u5-gtzc2"` | TZSC, TZIC and MPCBB1–4 (and 5–6 on the U5G9), and the gates in front of every securable peripheral and SRAM; above |
 
 ## Proof
 
@@ -217,6 +269,19 @@ block, exactly as on the silicon. `tests/stm32u5_board.rs` proves it.
   (`tests/fixtures/stm32u5/pka.S`). The unit tests carry RFC 6979's P-256
   signature both ways, RSA by plain, protected and CRT exponentiation, and
   the ECC point operations against the generator's multiples.
+- `tests/stm32u5g9_board.rs` — always runs, on `stm32u5g9-tz`: the 4 MiB
+  flash (a word at `0x0C3C0000` and at its Non-secure alias), every SRAM at
+  its address and alias, `FLASH_SIZE` and `DEV_ID`; SRAM5 and SRAM6
+  refusing a Non-secure master with `SRAM5F`/`SRAM6F` until a Secure write to
+  MPCBB5/MPCBB6 opens a super-block; and a frame: a Secure image opens SRAM5
+  to the GFXMMU, maps virtual buffer 0 onto it through the LUT with `DVR`
+  red, has the DMA2D fill the mapped rectangle green through the virtual
+  buffer, locks the DSI PLL, initialises an OTM8009A put on the DSI link by
+  `replace object dsi`, points the LTDC at the virtual buffer and runs an
+  adapted command mode refresh. The panel's picture is checked pixel by
+  pixel and by hash, and the running board's snapshot restores to the same
+  state hash. `src/dev/stm32/gfxmmu/tests.rs` has RM0456 §21.4.2's worked
+  example.
 - `tests/stm32u5_hal.rs` — **ST's own HAL**, built by
   `scripts/fetch-testdata.sh stm32u5-hal` from pinned commits with
   `arm-none-eabi-gcc` and our app in `tests/fixtures/stm32u5-hal/`. It runs
