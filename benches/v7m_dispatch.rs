@@ -247,6 +247,8 @@ const FP: &[u16] = &[
 ];
 
 fn guests() -> Vec<Guest> {
+    // Pushed to only when the FPU guest is built in.
+    #[cfg_attr(not(feature = "cpu-arm-v7m-fp"), allow(unused_mut))]
     let mut all = vec![
         Guest {
             name: "alu",
