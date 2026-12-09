@@ -377,7 +377,8 @@ pub extern "C" fn rsemu_input_reserve(len: usize) -> *mut u8 {
 ///
 /// Valid until the next call that writes output, which is any of
 /// [`rsemu_machine_name`], [`rsemu_machine_media`], [`rsemu_console_read`],
-/// [`rsemu_save`] and [`rsemu_error`].
+/// [`rsemu_save`], [`rsemu_nvram_name`], [`rsemu_nvram_read`] and
+/// [`rsemu_error`].
 #[unsafe(no_mangle)]
 pub extern "C" fn rsemu_output_ptr() -> *const u8 {
     with_state(|state| state.output.as_ptr())
@@ -1525,6 +1526,143 @@ pub extern "C" fn rsemu_load(len: usize) -> u32 {
                 }
                 1
             }
+            Err(e) => fail(state, e),
+        }
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Battery-backed RAM
+// ---------------------------------------------------------------------------
+//
+// A cartridge's save, kept by the page between visits. Every device whose
+// board has a battery publishes its RAM as `ExportId::BATTERY_RAM`
+// (`core::nvram`), so these five calls name no console: a SNES cartridge's
+// SRAM, an NES board's `$6000` work RAM and a Game Boy MBC's external RAM all
+// come through the same index. A machine with no battery answers `0` to the
+// count, and the page has nothing to keep.
+//
+// The page reads after the machine has run and writes **once**, after the
+// boot and before the first frame — when a battery's contents would really be
+// decided. `core::nvram` says why a write at any other time is a person
+// swapping the save, which the page also does (an import, an erase) and then
+// resets.
+
+/// The battery-backed RAM at `index` in the running machine, or a message.
+fn battery_ram(
+    state: &State,
+    index: u32,
+) -> core::result::Result<alloc::sync::Arc<crate::core::nvram::BatteryRam>, &'static str> {
+    let machine = state.machine.as_ref().ok_or("no machine is loaded")?;
+    machine
+        .battery_rams()
+        .into_iter()
+        .nth(index as usize)
+        .map(|(_, ram)| ram)
+        .ok_or("this machine has no battery-backed RAM with that index")
+}
+
+/// How many battery-backed RAMs the running machine has: one for a cartridge
+/// with a battery, `0` for one without, or with no machine loaded.
+#[unsafe(no_mangle)]
+pub extern "C" fn rsemu_nvram_count() -> u32 {
+    with_state(|state| {
+        state
+            .machine
+            .as_ref()
+            .map_or(0, |m| m.battery_rams().len() as u32)
+    })
+}
+
+/// The instance path of battery-backed RAM `index` — `cart` on every console
+/// in this build — into the output buffer, returning its length. `0` with
+/// [`rsemu_error`] for an index the machine has not got.
+///
+/// What a page files a save under beside the cartridge's digest, so a machine
+/// with two batteries could never write one's bytes into the other.
+#[unsafe(no_mangle)]
+pub extern "C" fn rsemu_nvram_name(index: u32) -> usize {
+    with_state(|state| {
+        state.output.clear();
+        let path = state.machine.as_ref().and_then(|m| {
+            m.battery_rams()
+                .into_iter()
+                .nth(index as usize)
+                .map(|(path, _)| String::from(path))
+        });
+        match path {
+            Some(path) => {
+                state.output.extend_from_slice(path.as_bytes());
+                state.output.len()
+            }
+            None => {
+                fail(
+                    state,
+                    "this machine has no battery-backed RAM with that index",
+                );
+                0
+            }
+        }
+    })
+}
+
+/// How many bytes battery-backed RAM `index` holds, or `0` if there is no such
+/// RAM. Never `0` for one that exists.
+#[unsafe(no_mangle)]
+pub extern "C" fn rsemu_nvram_len(index: u32) -> usize {
+    with_state(|state| {
+        battery_ram(state, index).map_or(0, |ram| usize::try_from(ram.len()).unwrap_or(0))
+    })
+}
+
+/// Copy battery-backed RAM `index` into the output buffer, returning its
+/// length. `0` with [`rsemu_error`] if there is no such RAM.
+///
+/// The bytes are the device's own cells in its own address order — the raw
+/// `.srm` / `.sav` layout other tools read and write for the same cartridge,
+/// so an export is that file and nothing has to be converted.
+///
+/// Reading changes nothing: no state, no hash, no timing.
+#[unsafe(no_mangle)]
+pub extern "C" fn rsemu_nvram_read(index: u32) -> usize {
+    with_state(|state| {
+        state.output.clear();
+        let read = battery_ram(state, index)
+            .map_err(String::from)
+            .and_then(|ram| ram.read().map_err(|e| e.to_string()));
+        match read {
+            Ok(bytes) => {
+                state.output = bytes;
+                state.output.len()
+            }
+            Err(e) => {
+                fail(state, e);
+                0
+            }
+        }
+    })
+}
+
+/// Replace battery-backed RAM `index` with the first `len` bytes of the input
+/// buffer. Returns `1`, or `0` with [`rsemu_error`] — and changes nothing — if
+/// there is no such RAM or `len` is not exactly its size.
+///
+/// Exact, rather than truncating or padding: a save of another size is a save
+/// for another cartridge, and the page's keying is meant to make that
+/// impossible, so a mismatch here is a bug worth hearing about rather than a
+/// game handed half of someone else's cells.
+#[unsafe(no_mangle)]
+pub extern "C" fn rsemu_nvram_write(index: u32, len: usize) -> u32 {
+    with_state(|state| {
+        let ram = match battery_ram(state, index) {
+            Ok(ram) => ram,
+            Err(e) => return fail(state, e),
+        };
+        let Some(bytes) = state.input.get(..len) else {
+            return fail(state, "the input buffer is shorter than that");
+        };
+        match ram.write(bytes) {
+            Ok(()) => 1,
             Err(e) => fail(state, e),
         }
     })
@@ -3076,6 +3214,91 @@ mod tests {
         assert_eq!(rsemu_state_hash(), hash, "the snapshot did not restore");
 
         rsemu_shutdown();
+    }
+
+    /// A SNES cartridge's battery SRAM, out through the ABI and back in on a
+    /// fresh boot, with the guest reading what was written back.
+    ///
+    /// The program reads SRAM byte 0, adds one and stores the sum in byte 1,
+    /// so byte 1 is the proof of what the game *saw*: `1` on a cartridge
+    /// nobody restored, and one more than whatever the page wrote into byte 0
+    /// before the first frame.
+    #[cfg(feature = "machine-snes")]
+    #[test]
+    fn a_snes_battery_save_round_trips_through_the_abi() {
+        let _one = ONE_MACHINE.lock();
+
+        // `SEI / CLC / XCE / LDA $700000 / INC A / STA $700001 / BRA $` —
+        // LoROM SRAM is at bank $70 (nocash, *fullsnes*, "SNES Cart LoROM
+        // Mapping"), and long addressing reaches it whatever the data bank.
+        fn cartridge(cart_type: u8) -> Vec<u8> {
+            let mut image = alloc::vec![0u8; 0x8000];
+            image[..14].copy_from_slice(&[
+                0x78, 0x18, 0xfb, 0xaf, 0x00, 0x00, 0x70, 0x1a, 0x8f, 0x01, 0x00, 0x70, 0x80, 0xfe,
+            ]);
+            image[0x7fc0..0x7fd5].copy_from_slice(b"RSEMU WASM SRAM TEST ");
+            image[0x7fd5] = 0x20;
+            // The type byte: 2 is ROM+RAM+battery, 1 ROM+RAM. Then 1 KiB << 1.
+            image[0x7fd6] = cart_type;
+            image[0x7fd8] = 0x01;
+            image[0x7ffc..0x7ffe].copy_from_slice(&0x8000u16.to_le_bytes());
+            image
+        }
+        let index = machine_index("snes-ntsc");
+        let boot = |image: &[u8]| {
+            rsemu_input_reserve(image.len());
+            with_state(|state| state.input.copy_from_slice(image));
+            assert_eq!(rsemu_boot(index, image.len()), 1, "the SNES boots");
+        };
+        let read = || {
+            let len = rsemu_nvram_read(0);
+            assert_eq!(len, 2048, "2 KiB of battery SRAM");
+            with_state(|state| state.output.clone())
+        };
+
+        // A first visit: nothing kept, so the game finds zero and saves 1.
+        let image = cartridge(0x02);
+        boot(&image);
+        assert_eq!(rsemu_nvram_count(), 1, "one battery, on the cartridge");
+        assert!(rsemu_nvram_name(0) > 0);
+        assert_eq!(out(), "cart");
+        assert_eq!(rsemu_nvram_len(0), 2048);
+        rsemu_run_frames(2);
+        let mut kept = read();
+        assert_eq!((kept[0], kept[1]), (0, 1), "the game's own write");
+
+        // The next visit: a fresh machine has zeroed cells until the page
+        // writes the kept ones back, before the first frame.
+        kept[0] = 0x41;
+        boot(&image);
+        assert_eq!(read()[1], 0, "a fresh boot starts from nothing");
+        rsemu_input_reserve(kept.len());
+        with_state(|state| state.input.copy_from_slice(&kept));
+        assert_eq!(rsemu_nvram_write(0, kept.len()), 1, "{}", {
+            rsemu_error();
+            out()
+        });
+        rsemu_run_frames(2);
+        assert_eq!(read()[1], 0x42, "the game read the restored save");
+
+        // A save of any other size is refused and changes nothing.
+        rsemu_input_reserve(2047);
+        assert_eq!(rsemu_nvram_write(0, 2047), 0);
+        assert!(rsemu_error() > 0);
+        assert_eq!(read()[1], 0x42);
+        // Nor is there a second battery to write.
+        assert_eq!(rsemu_nvram_len(1), 0);
+        assert_eq!(rsemu_nvram_read(1), 0);
+        assert_eq!(rsemu_nvram_write(1, 0), 0);
+
+        // SRAM with no battery behind it is not a save, so there is nothing
+        // for the page to keep.
+        boot(&cartridge(0x01));
+        assert_eq!(rsemu_nvram_count(), 0);
+        assert_eq!(rsemu_nvram_read(0), 0);
+
+        rsemu_shutdown();
+        assert_eq!(rsemu_nvram_count(), 0, "and nothing once it is gone");
     }
 
     /// Sound through the ABI: a machine that boots produces frames, the page
