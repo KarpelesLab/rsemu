@@ -1781,8 +1781,9 @@ fn a_v3_snapshot_upgrades_to_v4_and_keeps_its_variants_rule() {
         // and, after it, version 5's direct-access RAM — its length word and
         // the fixture's words — and version 6's empty sequence of device-DMA
         // addresses, and version 7's empty sequence of pending effects,
-        // and version 8's empty ULPI PHY state.
-        let ram = 8 + 4 * g.controller.core().params().fifo_words as usize + 8 + 8 + 8;
+        // and version 8's empty ULPI PHY state, and version 9's empty
+        // sequence of recorded gate edges.
+        let ram = 8 + 4 * g.controller.core().params().fifo_words as usize + 8 + 8 + 8 + 8;
         w.raw_chunk("dwc2", CLASS_NAME, 3, &body[..body.len() - 4 - ram])
             .unwrap();
         let v3 = w.to_vec().unwrap();
@@ -2945,9 +2946,9 @@ fn a_v5_snapshot_upgrades_to_v6_with_every_device_dma_address_zero() {
     let reader = StateReader::new(&v6).unwrap();
     let (_, _, body) = reader.load_raw("dwc2").unwrap();
     // Version 5 ended before the sequence: its length word and 32 addresses,
-    // and before version 7's empty sequence of pending effects and version
-    // 8's empty ULPI PHY state.
-    let dma = 8 + 4 * 2 * MAX_ENDPOINTS + 8 + 8;
+    // and before version 7's empty sequence of pending effects, version 8's
+    // empty ULPI PHY state and version 9's empty sequence of gate edges.
+    let dma = 8 + 4 * 2 * MAX_ENDPOINTS + 8 + 8 + 8;
     let mut shape = MachineShape::new();
     shape.add_device("dwc2", CLASS_NAME).unwrap();
     let mut w = StateWriter::new(shape);
@@ -3282,4 +3283,141 @@ fn a_snapshot_with_a_pending_disable_round_trips_and_completes_after_load() {
     idle.wait(SETTLE);
     idle.set(DCTL, DCTL_CGONAK);
     assert_eq!(snapshot(&idle).len(), before.len());
+}
+
+// ---------------------------------------------------------------------------
+// Gate edges recorded ahead of the block (`Dwc2::gate_edge`)
+// ---------------------------------------------------------------------------
+
+use super::super::{DEFERRED_EDGES, HFNUM};
+
+/// An L4 core with its `enable` wire drawn and high, frames every 1 100 PHY
+/// clocks.
+fn l4_clocked(id: u64) -> Fixture {
+    let g = l4();
+    let id = WireId::new(id);
+    let pin = Device::sink(&g.controller, gate::ENABLE_PIN, &[id]).expect("`enable`");
+    pin.sink.set_level(id, 0, Level::High);
+    g.write(HFIR, 1_100);
+    g
+}
+
+/// Record a gate edge at `at`, as one driven from a dispatched round's core
+/// standing there is recorded, without moving the block.
+fn record(g: &Fixture, reset: bool, high: bool, at: u64) {
+    g.controller
+        .core()
+        .land_gate_edge(reset, high, Some(at), None);
+}
+
+/// The same edge taken where the block stands, after advancing it to `at`:
+/// what a deterministic round does.
+fn take(g: &Fixture, reset: bool, high: bool, at: u64) {
+    g.controller.core().advance_to(at);
+    g.controller.core().land_gate_edge(reset, high, None, None);
+}
+
+#[test]
+fn a_gate_edge_recorded_ahead_lands_where_one_taken_there_does() {
+    let taken = l4_clocked(20);
+    take(&taken, false, false, 2_500);
+    take(&taken, false, true, 6_000);
+    taken.controller.core().advance_to(12_000);
+
+    let recorded = l4_clocked(21);
+    record(&recorded, false, false, 2_500);
+    assert_eq!(
+        recorded.controller.core().ticks(),
+        0,
+        "recording moves nothing"
+    );
+    record(&recorded, false, true, 6_000);
+    recorded.controller.core().advance_to(3_000);
+    assert_eq!(
+        recorded.controller.core().next_event_tick(),
+        Some(6_000),
+        "stopped at 2 500, with the clock's return to come back for"
+    );
+    assert_eq!(recorded.read_debug(GUSBCFG), 0, "and it reads as gated");
+    recorded.controller.core().advance_to(12_000);
+    assert_eq!(snapshot(&recorded), snapshot(&taken), "the same block");
+    // Frames 0 and 1 at 1 100 and 2 200, none while the clock was away, and
+    // five from 6 600 to 11 000.
+    assert_eq!(recorded.read_debug(HFNUM) & 0xffff, 6);
+}
+
+#[test]
+fn a_reset_recorded_ahead_resets_at_its_tick() {
+    let taken = l4_clocked(22);
+    take(&taken, true, true, 2_000);
+    take(&taken, true, false, 2_600);
+    taken.controller.core().advance_to(6_000);
+
+    let recorded = l4_clocked(23);
+    record(&recorded, true, true, 2_000);
+    record(&recorded, true, false, 2_600);
+    recorded.controller.core().advance_to(1_999);
+    assert_eq!(recorded.read_debug(HFIR), 1_100, "not yet");
+    recorded.controller.core().advance_to(2_300);
+    assert_eq!(recorded.read_debug(GUSBCFG), 0, "held in reset: deaf");
+    recorded.controller.core().advance_to(6_000);
+    assert_eq!(recorded.read_debug(HFIR), 0xea60, "reset there");
+    assert_eq!(snapshot(&recorded), snapshot(&taken));
+}
+
+#[test]
+fn gate_edges_recorded_ahead_round_trip_through_a_snapshot() {
+    let saved = l4_clocked(24);
+    saved.controller.core().advance_to(500);
+    record(&saved, false, false, 2_500);
+    record(&saved, false, true, 6_000);
+    let bytes = snapshot(&saved);
+    // The gate's levels are the clock controller's to restore, by driving
+    // the pins again: here, before the load.
+    let restored = l4_clocked(25);
+    restore(&restored, &bytes);
+    assert_eq!(snapshot(&restored), bytes, "identical state");
+    assert_eq!(
+        restored.controller.core().next_event_tick(),
+        saved.controller.core().next_event_tick()
+    );
+    saved.controller.core().advance_to(12_000);
+    restored.controller.core().advance_to(12_000);
+    assert_eq!(snapshot(&restored), snapshot(&saved));
+}
+
+#[test]
+fn a_snapshot_with_a_gate_edge_not_ahead_of_the_block_is_refused() {
+    let saved = l4_clocked(26);
+    saved.controller.core().advance_to(500);
+    record(&saved, false, false, 2_500);
+    let mut bytes = snapshot(&saved);
+    let at = 2_500u64.to_le_bytes();
+    let pos = bytes
+        .windows(8)
+        .rposition(|w| w == at)
+        .expect("the recorded tick is in the chunk");
+    bytes[pos..pos + 8].copy_from_slice(&500u64.to_le_bytes());
+    let reader = StateReader::new(&bytes).expect("it decodes");
+    let chunk = reader
+        .load("dwc2", CLASS_NAME, STATE_VERSION, &Migrations::new())
+        .expect("the chunk is there");
+    assert!(l4_clocked(27).controller.load(&mut chunk.reader()).is_err());
+}
+
+#[test]
+fn a_full_record_applies_every_held_gate_edge_where_the_block_stands() {
+    let g = l4_clocked(28);
+    for i in 0..DEFERRED_EDGES as u64 {
+        record(&g, false, i % 2 == 1, 100 + i);
+    }
+    assert_eq!(
+        g.controller.core().state.lock().deferred.len(),
+        DEFERRED_EDGES
+    );
+    record(&g, true, true, 200);
+    assert!(g.controller.core().state.lock().deferred.is_empty());
+    assert_eq!(g.controller.core().ticks(), 0, "the block did not move");
+    assert!(g.controller.core().clock_gate().in_reset());
+    assert_eq!(g.read_debug(HFIR), 0, "held in reset where it stands");
 }

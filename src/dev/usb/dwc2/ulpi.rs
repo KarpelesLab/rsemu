@@ -707,8 +707,9 @@ mod tests {
         let v8 = f.snapshot();
         let reader = StateReader::new(&v8).unwrap();
         let (_, _, body) = reader.load_raw("dwc2").unwrap();
-        // The PHY's length word and its words.
-        let phy = 8 + 4 * SAVED_WORDS as usize;
+        // The PHY's length word and its words, and version 9's empty
+        // sequence of recorded gate edges after them.
+        let phy = 8 + 4 * SAVED_WORDS as usize + 8;
         let mut shape = MachineShape::new();
         shape.add_device("dwc2", CLASS_NAME).unwrap();
         let mut w = StateWriter::new(shape);

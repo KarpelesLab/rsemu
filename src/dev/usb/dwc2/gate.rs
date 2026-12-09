@@ -122,6 +122,12 @@ impl ClockGate {
     fn take_reset(&self, high: bool) -> bool {
         !self.in_reset.swap(high, Ordering::Relaxed) && high
     }
+
+    /// Record `reset`'s level and nothing else: for the core, which resets
+    /// itself when it reaches the edge (`Dwc2::gate_edge`).
+    pub(super) fn set_reset(&self, high: bool) {
+        self.in_reset.store(high, Ordering::Relaxed);
+    }
 }
 
 /// Which of the two inputs a pin is.
@@ -157,10 +163,12 @@ impl WireSink for GatePin {
             Input::Reset => gate.in_reset() != high,
         };
         if edge {
-            // Not for a level that changes nothing — a board's first drive
-            // of a pin it drew, the clock controller republishing every gate
-            // after a load.
-            owner.reach_input();
+            // The core places the edge, and records the level itself
+            // (`Dwc2::gate_edge`). Not for a level that changes nothing — a
+            // board's first drive of a pin it drew, the clock controller
+            // republishing every gate after a load.
+            owner.gate_edge(self.which == Input::Reset, high);
+            return;
         }
         match self.which {
             Input::Enable => owner.clock_gate().set_enable(high),

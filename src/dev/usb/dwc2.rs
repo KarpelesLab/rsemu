@@ -206,7 +206,11 @@
 //! module lives behind the `dev-stm32-*` features and this controller is not
 //! an ST part. The block is brought to each edge of either pin before the
 //! level changes, at the instruction that wrote the clock controller, so the
-//! frames stop and go on there (`Dwc2::reach_input`).
+//! frames stop and go on there (`Dwc2::gate_edge`). In a dispatched round
+//! the block is not moved to that instruction — another runnable on its
+//! crystal may be executing the start of the round — and the edge is
+//! recorded at it instead, then applied when the block's catch-up reaches
+//! the tick; a recorded edge is part of the snapshot.
 //!
 //! # Sources
 //!
@@ -256,7 +260,7 @@ use crate::bus::usb::{
 use crate::core::device::{Device, DeviceClass, PropertySpec, RealizeCtx, ResetKind, SinkPin};
 use crate::core::error::{BusError, Error, Result};
 use crate::core::props::{Props, ValueKind};
-use crate::core::sched::{AccessKind, LazyHandle};
+use crate::core::sched::{AccessKind, LazyHandle, LazyLink};
 use crate::core::space::{AccessConstraints, MemAttrs, MemOps, MemResult, Region, RegionRef};
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
 use crate::core::sync::{AtomicBool, AtomicU32, AtomicU64, LockRank, Mutex, Ordering};
@@ -288,8 +292,10 @@ const CLASS_NAME: &str = "usb.dwc2";
 /// way, which is what a version 6 chunk upgrades to. Version 8 appended
 /// `GPVNDCTL` and the external ULPI PHY's register file where one is fitted
 /// ([`Params::ulpi`]), an empty sequence elsewhere — which is what a version
-/// 7 chunk upgrades to, and loads as a PHY out of reset.
-pub const STATE_VERSION: u32 = 8;
+/// 7 chunk upgrades to, and loads as a PHY out of reset. Version 9 appended
+/// the clock-gate edges recorded ahead of the block (`State::deferred`), an
+/// empty sequence when none is, which is what a version 8 chunk upgrades to.
+pub const STATE_VERSION: u32 = 9;
 
 pub use device::{Dwc2Gadget, MAX_ENDPOINTS};
 
@@ -1386,6 +1392,33 @@ struct State {
     /// on every core and acted on only where [`Params::ulpi`] fits a PHY to
     /// an [`Variant::H7`].
     ulpi: ulpi::Phy,
+    /// Clock-gate edges driven at ticks the block has not reached, in the
+    /// order they came, ticks never decreasing ([`Dwc2::gate_edge`]). At
+    /// most [`DEFERRED_EDGES`]. Kept across a core reset and a gate reset,
+    /// which are the block's, not the clock controller's.
+    deferred: Vec<GateEdge>,
+}
+
+/// A clock-gate edge recorded ahead of the block ([`Dwc2::gate_edge`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct GateEdge {
+    /// The tick of the block's domain it was driven at.
+    at: u64,
+    /// `reset` rather than `enable`.
+    reset: bool,
+    /// The level it was driven to.
+    high: bool,
+}
+
+/// How many recorded gate edges [`State::deferred`] holds. Past that, the
+/// held edges and the new one are applied where the block stands.
+const DEFERRED_EDGES: usize = 8;
+
+/// The level `reset` (or `enable`, for `false`) has at the block's own tick
+/// if an edge of it is held: the opposite of the first held one's, since
+/// only an edge that changes the level is recorded.
+fn level_before(deferred: &[GateEdge], reset: bool) -> Option<bool> {
+    deferred.iter().find(|e| e.reset == reset).map(|e| !e.high)
 }
 
 impl State {
@@ -1447,6 +1480,7 @@ impl State {
             dev: device::DeviceState::reset(),
             ram: alloc::vec![0; params.fifo_words as usize],
             ulpi: ulpi::Phy::reset(),
+            deferred: Vec::new(),
         }
     }
 }
@@ -1587,6 +1621,14 @@ pub struct Dwc2 {
     irq_level: AtomicU32,
     /// The catch-up handle the register block syncs through.
     lazy: Mutex<Option<LazyHandle>>,
+    /// The same handle as a link, for the one question it answers that the
+    /// handle does not: whether the round is one in which the block may be
+    /// moved to where a gate edge was driven ([`LazyLink::target`]).
+    link: LazyLink,
+    /// The tick of the first recorded gate edge ([`State::deferred`]), or
+    /// [`NO_EVENT`]: whether an access may ask the gate's pins alone if the
+    /// block answers. Mirrors the state; derived, never serialized.
+    deferred_at: AtomicU64,
     /// This core seen from the *other* side of the connector: what a host
     /// enumerates when `GUSBCFG.FDMOD` is selected and `DCTL.SDIS` is clear.
     gadget: Arc<Dwc2Gadget>,
@@ -1651,6 +1693,8 @@ impl Dwc2 {
             irq: Mutex::with_rank(LockRank::WIRE, None),
             irq_level: AtomicU32::new(0),
             lazy: Mutex::with_rank(LockRank::WIRE, None),
+            link: LazyLink::new(),
+            deferred_at: AtomicU64::new(NO_EVENT),
             gadget: Arc::new(Dwc2Gadget::new(me.clone())),
             gadget_port,
             attached: AtomicU32::new(0),
@@ -1891,6 +1935,7 @@ impl Dwc2 {
         // So that an access can be placed where its maker stands
         // ([`Dwc2::sync_for`]).
         handle.read_at_readers();
+        self.link.attach(handle.clone());
         *self.lazy.lock() = Some(handle);
     }
 
@@ -1915,40 +1960,136 @@ impl Dwc2 {
     /// Whether frames are happening: the registers say so *and* the block has
     /// its clock. A gated block counts nothing ([`gate`]).
     fn ticking(&self, state: &State) -> bool {
-        Dwc2::running(state) && self.gate.live()
+        Dwc2::running(state) && self.live_at(state)
     }
 
-    /// Bring the block to where a level a wire is delivering was driven,
-    /// before the level changes what its ticks mean. Called by [`gate`],
-    /// with no lock held, on an edge of `enable` or `reset`.
+    /// Whether the block has its clock and is out of reset **at its own
+    /// tick**: what the gate's pins say, unless an edge of one is recorded
+    /// for a tick the block has not reached ([`State::deferred`]), in which
+    /// case the level before that edge.
+    fn live_at(&self, state: &State) -> bool {
+        let clocked = level_before(&state.deferred, false).unwrap_or_else(|| self.gate.clocked());
+        let in_reset = level_before(&state.deferred, true).unwrap_or_else(|| self.gate.in_reset());
+        clocked && !in_reset
+    }
+
+    /// [`Dwc2::live_at`] for an access, after it has caught the block up:
+    /// the gate's pins alone while no edge is recorded, which costs no lock.
+    pub(crate) fn block_live(&self) -> bool {
+        if self.deferred_at.load(Ordering::Relaxed) == NO_EVENT {
+            return self.gate.live();
+        }
+        let state = self.state.lock();
+        self.live_at(&state)
+    }
+
+    /// Whether an access may be answered as a gated block's without catching
+    /// the block up first: the gate's pins say so and no edge is recorded.
+    pub(crate) fn plainly_gated(&self) -> bool {
+        !self.gate.live() && self.deferred_at.load(Ordering::Relaxed) == NO_EVENT
+    }
+
+    /// An edge of `enable` (or of `reset`, for `reset`) arriving on a wire:
+    /// the block brought to where it was driven, and the level changed
+    /// there. Called by [`gate`], with no lock held, for a delivery that
+    /// moves the level.
     ///
     /// A gated block counts no frames, so the ticks before the edge have to
     /// be counted by the level they had: left to the next access, a clock
     /// taken away lost every frame since the block was last looked at, and
     /// one given back counted the frames it was away — at a millisecond
-    /// quantum, whether or not anything shares the core's crystal.
+    /// quantum, whether or not anything shares the core's crystal. So the
+    /// block is caught up first, a guest catch-up, which also notes it as
+    /// reached: the core that wrote the clock controller looks at the
+    /// block's next frame again after the instruction.
     ///
     /// Catch-up alone stops short on a crystal the core shares (a DMA
     /// channel enabled): the block stands where the round began
     /// (`Scheduler::arm_live_cursors`, *Not on a shared crystal*). The wire
-    /// from the clock controller carries no requester for
-    /// [`LazyHandle::writer_tick`], so the edge is placed by
-    /// [`LazyHandle::input_tick`], the position of the runnable inside its
-    /// `run` call — the concession [`Dwc2::sync_for`] makes for an access.
-    /// The catch-up is a guest one, which also notes the block as reached,
-    /// so the core that wrote the clock controller looks at the block's
-    /// next frame again after the instruction ([`LazyHandle::event_moved`]).
-    pub(crate) fn reach_input(&self) {
+    /// carries no requester for [`LazyHandle::writer_tick`]; the edge was
+    /// driven at [`LazyHandle::input_tick`], the position of the runnable
+    /// inside its `run` call.
+    ///
+    /// * In a deterministic round ([`LazyLink::target`] answers) the block
+    ///   is taken there — the concession [`Dwc2::sync_for`] makes for an
+    ///   access — and the level changes on arrival.
+    /// * In a dispatched round the other runnable on the crystal may be
+    ///   executing the start of the round at this instant, and taking the
+    ///   block to the core would carry it past that runnable. The edge is
+    ///   **recorded** at that tick instead ([`State::deferred`]) and applied
+    ///   when the block's catch-up reaches it ([`Dwc2::advance_to`]); the
+    ///   frames come out as though the block had been there. The recorded
+    ///   tick is an event, so the round's close reaches it at the latest,
+    ///   and the core that drove it is told the event moved
+    ///   ([`LazyHandle::event_moved`]).
+    ///
+    /// The gate's pins hold the latest level either way; the level at the
+    /// block's own tick is read from the first held edge of the pin while
+    /// there is one ([`Dwc2::live_at`]).
+    pub(crate) fn gate_edge(&self, reset: bool, high: bool) {
         let handle = self.lazy.lock().clone();
-        let Some(handle) = handle else {
-            return;
-        };
-        if handle.sync(AccessKind::Guest).is_err() {
-            // Catch-up is already running further up the stack: the edge
-            // is taken where the block stands, as an access would be.
-            return;
+        let mut ahead = None;
+        // A refusal means catch-up is already running further up the stack:
+        // the edge is taken where the block stands, as an access would be.
+        if let Some(handle) = &handle
+            && handle.sync(AccessKind::Guest).is_ok()
+        {
+            let at = handle.input_tick();
+            if self.link.target().is_some() {
+                self.advance_to(at);
+            } else {
+                ahead = Some(at);
+            }
         }
-        self.advance_to(handle.input_tick());
+        self.land_gate_edge(reset, high, ahead, handle);
+    }
+
+    /// The rest of [`Dwc2::gate_edge`], once the block is caught up: change
+    /// the level where the block stands, or record the edge at `ahead` when
+    /// that is further on and tell the scheduler through `handle`.
+    ///
+    /// Edges are applied in the order they arrive: one is never recorded
+    /// before an edge already held. With every slot taken, the held edges
+    /// and this one are applied where the block stands — what every edge in
+    /// a dispatched round did before edges were recorded.
+    fn land_gate_edge(
+        &self,
+        reset: bool,
+        high: bool,
+        ahead: Option<u64>,
+        handle: Option<LazyHandle>,
+    ) {
+        let (kept, reset_now) = {
+            let mut state = self.state.lock();
+            let now = state.ticks;
+            if reset {
+                self.gate.set_reset(high);
+            } else {
+                self.gate.set_enable(high);
+            }
+            let last = state.deferred.last().map_or(0, |e| e.at);
+            let at = ahead.unwrap_or(now).max(last);
+            let kept = at > now && state.deferred.len() < DEFERRED_EDGES;
+            let mut reset_now = false;
+            if kept {
+                state.deferred.push(GateEdge { at, reset, high });
+            } else {
+                // Every slot taken, or nothing ahead: whatever is held goes
+                // now, in order, and only a rising `reset` does anything.
+                for held in core::mem::take(&mut state.deferred) {
+                    reset_now |= held.reset && held.high;
+                }
+                reset_now |= reset && high;
+            }
+            self.publish(&state);
+            (kept, reset_now)
+        };
+        if kept && let Some(handle) = handle {
+            handle.event_moved();
+        }
+        if reset_now {
+            self.reset_block(true);
+        }
     }
 
     /// The gate moved: tell the scheduler whether there is a frame to wait
@@ -1982,7 +2123,7 @@ impl Dwc2 {
     /// those, and its PHY clock: `PCGCCTL.STPPCLK` holds them as it holds the
     /// frames. One already overdue lands at once.
     fn next_device_event(&self, state: &State) -> u64 {
-        if !self.gate.live() || state.pcgcctl & 1 != 0 {
+        if !self.live_at(state) || state.pcgcctl & 1 != 0 {
             return NO_EVENT;
         }
         state
@@ -1994,8 +2135,15 @@ impl Dwc2 {
     /// Publish what the scheduler may ask for without taking a lock.
     fn publish(&self, state: &State) {
         self.ticks.store(state.ticks, Ordering::Relaxed);
-        let next = self.next_frame(state).min(self.next_device_event(state));
+        // A recorded gate edge is an instant of its own: the frames start or
+        // stop there, and the scheduler is to come back for it.
+        let edge = state.deferred.first().map_or(NO_EVENT, |e| e.at);
+        let next = self
+            .next_frame(state)
+            .min(self.next_device_event(state))
+            .min(edge);
         self.next_event.store(next, Ordering::Relaxed);
+        self.deferred_at.store(edge, Ordering::Relaxed);
     }
 
     /// The tick the next frame falls on, if frames are happening.
@@ -2057,6 +2205,21 @@ impl Dwc2 {
                 let frame = self.next_frame(&state);
                 let device = self.next_device_event(&state);
                 let next = frame.min(device);
+                let edge = state.deferred.first().map_or(NO_EVENT, |e| e.at);
+                if edge < next && edge <= target {
+                    // A recorded gate edge, strictly before anything else:
+                    // on the same tick, a frame or a device effect goes
+                    // first, as it did when the block was taken to the edge
+                    // and caught up through that tick before the level moved.
+                    state.ticks = state.ticks.max(edge);
+                    let taken = state.deferred.remove(0);
+                    self.publish(&state);
+                    drop(state);
+                    if taken.reset && taken.high {
+                        self.reset_block(true);
+                    }
+                    continue;
+                }
                 if next > target {
                     state.ticks = state.ticks.max(target);
                     self.publish(&state);
@@ -3098,6 +3261,8 @@ impl Dwc2 {
             let mut fresh = State {
                 ticks,
                 ram: core::mem::take(&mut state.ram),
+                // The clock controller's edges, not the core's.
+                deferred: core::mem::take(&mut state.deferred),
                 ..State::reset_for(self.params, self.variant)
             };
             if self.variant.senses_sessions() {
@@ -3134,13 +3299,26 @@ impl Dwc2 {
     /// domains, and a lazily advanced device that zeroed its own tick would
     /// claim to be in the past for ever after.
     pub fn reset(&self, _kind: ResetKind) {
+        self.reset_block(false);
+    }
+
+    /// [`Dwc2::reset`], keeping the gate edges still recorded when `keep`:
+    /// what the `reset` pin's rising edge does. A bus reset drops them —
+    /// the gate's pins hold the levels they lead to.
+    fn reset_block(&self, keep: bool) {
         {
             let mut state = self.state.lock();
             let ticks = state.ticks;
             let ram = core::mem::take(&mut state.ram);
+            let deferred = if keep {
+                core::mem::take(&mut state.deferred)
+            } else {
+                Vec::new()
+            };
             *state = State {
                 ticks,
                 ram,
+                deferred,
                 ..State::reset_for(self.params, self.variant)
             };
             self.publish(&state);
@@ -3248,6 +3426,13 @@ impl Dwc2 {
         // Version 8: `GPVNDCTL` and the ULPI PHY's registers where one is
         // fitted, an empty sequence on every other core.
         ulpi::save(&state.ulpi, self.ulpi_fitted(), w)?;
+        // Version 9: the gate edges recorded ahead of the block.
+        w.write_seq_len(state.deferred.len() as u64)?;
+        for edge in &state.deferred {
+            w.write_u64(edge.at)?;
+            w.write_bool(edge.reset)?;
+            w.write_bool(edge.high)?;
+        }
         Ok(())
     }
 
@@ -3290,6 +3475,7 @@ impl Dwc2 {
             dev: device::DeviceState::reset(),
             ram: Vec::new(),
             ulpi: ulpi::Phy::reset(),
+            deferred: Vec::new(),
         };
 
         let count = r.read_seq_len(24)?;
@@ -3361,6 +3547,31 @@ impl Dwc2 {
         device::load_dma(&mut restored.dev, self.variant.has_device_dma(), r)?;
         device::load_pending(&mut restored.dev, r)?;
         restored.ulpi = ulpi::load(self.ulpi_fitted(), r)?;
+        let held = r.read_seq_len(8 + 1 + 1)?;
+        if held > DEFERRED_EDGES as u64 {
+            return Err(Error::State(alloc::format!(
+                "snapshot has {held} dwc2 gate edges recorded, more than the {DEFERRED_EDGES} kept"
+            )));
+        }
+        for _ in 0..held {
+            let edge = GateEdge {
+                at: r.read_u64()?,
+                reset: r.read_bool()?,
+                high: r.read_bool()?,
+            };
+            // Ahead of the block and in order: the scheduler is told of an
+            // instant it has not reached, and edges go in the order they came.
+            let last = restored.deferred.last().map_or(0, |e| e.at);
+            if edge.at <= restored.ticks || edge.at < last {
+                return Err(Error::State(alloc::format!(
+                    "snapshot has a dwc2 gate edge recorded at tick {}, out of order or \
+                     not ahead of the block at {}",
+                    edge.at,
+                    restored.ticks
+                )));
+            }
+            restored.deferred.push(edge);
+        }
 
         {
             let mut state = self.state.lock();
@@ -3588,12 +3799,16 @@ impl fmt::Debug for Dwc2Port {
 
 impl MemOps for Dwc2Port {
     fn read(&self, offset: u64, dst: &mut [u8], attrs: MemAttrs) -> MemResult {
-        if !self.core.clock_gate().live() {
+        if self.core.plainly_gated() {
             // No bus clock, or held in reset: the block answers, with nothing
             // ([`gate`]). A debug read sees the same nothing.
             return narrow_read(offset, 0, dst);
         }
         self.core.sync_for(attrs);
+        if !self.core.block_live() {
+            // The same, where a recorded gate edge said so once caught up.
+            return narrow_read(offset, 0, dst);
+        }
         let value = self.core.read(offset, attrs.debug);
         if !attrs.debug {
             // A read can change the interrupt: popping `GRXSTSP` clears
@@ -3620,11 +3835,14 @@ impl MemOps for Dwc2Port {
         let Some(value) = word_write(src) else {
             return Err(BusError::BadAccess);
         };
-        if !self.core.clock_gate().live() {
+        if self.core.plainly_gated() {
             // "Accesses are not effective": the write is lost ([`gate`]).
             return Ok(());
         }
         self.core.sync_for(attrs);
+        if !self.core.block_live() {
+            return Ok(());
+        }
         let after = self.core.write(offset, value);
         self.core.act(after);
         if device::may_release_dma(offset) {
@@ -3752,9 +3970,11 @@ impl Device for Dwc2Controller {
     /// own ticks however the walk is cut — a frame boundary is a multiple of
     /// the frame length, not a count from the last catch-up. The event
     /// moves only through a register access (caught up through the handle,
-    /// [`Dwc2::sync_for`]), a gate edge (caught up and noted first,
-    /// `Dwc2::reach_input`, then republished), or the controller's own
-    /// frames. The far side of the bus reaches the device half with
+    /// [`Dwc2::sync_for`]), a gate edge (caught up and noted first, then
+    /// applied or recorded and republished, with
+    /// [`LazyHandle::event_moved`] for a recorded one: `Dwc2::gate_edge`),
+    /// or the controller's own frames. The far side of the bus reaches the
+    /// device half with
     /// transfers, resets and SOFs, which move flags, FIFOs and `irq` and
     /// take back delayed effects at most — never a new one, so never an
     /// event a round's close would have to look for.
@@ -3906,6 +4126,7 @@ pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
 /// endpoint disable completing), which version 6 never had.
 /// Version 7 to 8 appends no ULPI PHY state, which loads as the PHY out of
 /// reset.
+/// Version 8 to 9 appends no recorded gate edges, which version 8 never had.
 ///
 /// # Errors
 ///
@@ -3937,6 +4158,13 @@ pub fn migrations(migrations: &mut crate::core::state::Migrations) -> Result<()>
     })?;
     // Version 8's ULPI PHY: none saved, so it loads out of reset.
     migrations.register(CLASS_NAME, 7, |r, out| {
+        let body = r.take(r.remaining())?;
+        out.extend_from_slice(body);
+        out.write_seq_len(0)
+    })?;
+    // Version 9's recorded gate edges: none. A version 8 build took the
+    // block to every edge, so none was ever held.
+    migrations.register(CLASS_NAME, 8, |r, out| {
         let body = r.take(r.remaining())?;
         out.extend_from_slice(body);
         out.write_seq_len(0)

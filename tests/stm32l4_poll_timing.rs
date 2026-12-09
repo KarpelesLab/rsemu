@@ -21,6 +21,7 @@
 #![cfg(feature = "machine-stm32l476")]
 
 use rsemu::core::clock::GlobalTime;
+use rsemu::core::sched::ThreadingMode;
 use rsemu::core::space::MemAttrs;
 use rsemu::core::value::Width;
 use rsemu::machine::{Machine, catalog};
@@ -54,10 +55,21 @@ const QUANTA_NS: [u64; 3] = [1_000_000, 5_000, 2_000];
 /// tested here, so the one statement is rewritten rather than the board
 /// copied.
 fn boot(image: &[u8], quantum_ns: u64, dma: bool) -> Machine {
+    boot_under(image, quantum_ns, dma, ThreadingMode::Deterministic)
+}
+
+/// [`boot`] with the rounds run under `mode`, and two workers for a
+/// dispatched one, so that the core and the DMA controller really execute
+/// at once.
+fn boot_under(image: &[u8], quantum_ns: u64, dma: bool, mode: ThreadingMode) -> Machine {
     let entry = catalog::machine(BOARD).expect("this build ships the board");
     let mut options = catalog::build_options().expect("the catalog agrees with itself");
     options.realize.media.insert("firmware", image.to_vec());
     options.realize.scheduler.quantum = GlobalTime::from_nanos(quantum_ns);
+    options.realize.threading = Some(mode);
+    if mode == ThreadingMode::Parallel {
+        options.realize.scheduler.workers = 2;
+    }
     let registry = catalog::registry().expect("a registry");
     let wired = "object spi1 \"stm32.spi\" { clock = pclk2, variant = \"f7\", link = \"wired\" }";
     assert!(
@@ -647,15 +659,35 @@ fn hfnum(value: u64) -> (u64, u64) {
 /// (`st.dma` shares the core's crystal) catch-up alone takes the block to
 /// where the round began, and at the millisecond quantum it still read six:
 /// `LazyHandle::input_tick` places each edge where the store stands.
+///
+/// The same holds in dispatched rounds, where the block may not be moved to
+/// the store while the DMA controller executes beside the core: each edge
+/// is recorded there and applied when the block's catch-up reaches it.
 #[test]
 fn the_usb_clock_gate_stops_frames_at_the_instruction_that_moved_it() {
     let mut first_ftrem = None;
     for (step, gap) in (1_300..=1_600).step_by(25).enumerate() {
-        for dma in [false, true] {
+        for (dma, mode) in [
+            (false, ThreadingMode::Deterministic),
+            (true, ThreadingMode::Deterministic),
+            (true, ThreadingMode::Parallel),
+        ] {
             for quantum in QUANTA_NS {
-                let what = format!("gap {gap}, quantum {quantum} ns, DMA channel enabled: {dma}");
-                let mut m = boot(&gate_loop(gap), quantum, dma);
+                let what = format!(
+                    "gap {gap}, quantum {quantum} ns, DMA channel enabled: {dma}, {mode:?}"
+                );
+                let mut m = boot_under(&gate_loop(gap), quantum, dma, mode);
                 run_to(&mut m, 1);
+                if mode == ThreadingMode::Parallel {
+                    // Workers, so a dispatched round's runnables may execute
+                    // at once and the block may not be moved to an edge.
+                    // Whether two `run` calls overlapped in a given round is
+                    // the host's to decide, so that is not what is asserted.
+                    assert!(
+                        m.scheduler().pool().is_some_and(|p| p.workers() > 0),
+                        "the rounds were dispatched to workers: {what}"
+                    );
+                }
                 assert_eq!(rd(&m, RESULT + 12), 1, "the program finished: {what}");
                 assert_eq!(hfnum(rd(&m, RESULT)), (0, 975), "before the gap: {what}");
                 let (frnum, ftrem) = hfnum(rd(&m, RESULT + 4));
