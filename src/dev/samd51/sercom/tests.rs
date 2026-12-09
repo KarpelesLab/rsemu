@@ -354,6 +354,128 @@
         }
     }
 
+    /// `usart_up` with `CTRLA.TXPO` = 2: RTS on PAD2, CTS on PAD3.
+    fn usart_up_with_handshaking(b: &Block<Sercom>) {
+        let ctrla = MODE_USART_INT << 2 | 1 << 30 | TXPO_FLOW << 16;
+        b.poke(0x00, ctrla);
+        b.poke(0x04, TXEN | RXEN);
+        b.poke_n(0x0c, 2, 0);
+        b.poke(0x00, ctrla | ENABLE);
+    }
+
+    /// The level last driven on the `rts` output.
+    fn rts(b: &Block<Sercom>) -> bool {
+        b.peripheral().driven.lock().2
+    }
+
+    #[test]
+    fn with_handshaking_a_burst_waits_on_the_link_for_a_slow_reader() {
+        let (b, far) = on_link();
+        usart_up_with_handshaking(&b);
+        let burst: Vec<u8> = (0..51u8).map(|i| i.wrapping_mul(37) ^ 0x5a).collect();
+        assert_eq!(far.write(&burst), burst.len());
+        let mut got = Vec::new();
+        // The firmware serves the receiver only every ten character times.
+        for _ in 0..burst.len() {
+            periph::run_for(&b, 10 * CHAR);
+            assert_eq!(b.peek_n(0x1a, 2) & BUFOVF, 0, "after {} bytes", got.len());
+            assert_eq!(b.peek_n(0x18, 1) & ERROR, 0);
+            while b.peek_n(0x18, 1) & RXC != 0 && got.len() < burst.len() {
+                got.push(b.peek_n(0x28, 1) as u8);
+                if got.len() % 3 == 0 {
+                    break;
+                }
+            }
+            if got.len() == burst.len() {
+                break;
+            }
+        }
+        assert_eq!(got, burst, "every byte, in order");
+        periph::run_for(&b, 10 * CHAR);
+        assert_eq!(b.peek_n(0x18, 1) & RXC, 0);
+        assert_eq!(b.peek_n(0x1a, 2) & BUFOVF, 0);
+        assert_eq!(b.next_event_tick(), None, "the line is quiet");
+    }
+
+    #[test]
+    fn with_handshaking_the_buffer_and_the_shift_register_hold_three_and_the_rest_wait() {
+        let (b, far) = on_link();
+        usart_up_with_handshaking(&b);
+        far.write(b"abcde");
+        periph::run_for(&b, 10 * CHAR);
+        assert_eq!(b.peek_n(0x1a, 2) & BUFOVF, 0);
+        assert_eq!(b.next_event_tick(), None, "d waits on the link");
+        assert_eq!(b.peek_n(0x28, 1), u32::from(b'a'));
+        // c moved into the buffer, so d starts its frame at the next tick.
+        let at = b.current_tick();
+        assert_eq!(b.next_event_tick(), Some(at + 1));
+        periph::run_for(&b, CHAR + 1);
+        assert_eq!(b.next_event_tick(), None, "e waits behind d");
+        // Each read makes room: d moves up out of the shift register.
+        let rest: Vec<u32> = (0..3).map(|_| b.peek_n(0x28, 1)).collect();
+        assert_eq!(rest, [u32::from(b'b'), u32::from(b'c'), u32::from(b'd')]);
+        periph::run_for(&b, CHAR + 2);
+        assert_eq!(b.peek_n(0x28, 1), u32::from(b'e'));
+        assert_eq!(b.peek_n(0x1a, 2) & BUFOVF, 0);
+    }
+
+    #[test]
+    fn rts_is_high_while_the_receiver_is_off_or_the_buffer_full() {
+        let (b, far) = on_link();
+        assert!(!rts(&b), "low with handshaking off");
+        let ctrla = MODE_USART_INT << 2 | 1 << 30 | TXPO_FLOW << 16;
+        b.poke(0x00, ctrla);
+        b.poke(0x04, TXEN);
+        b.poke(0x00, ctrla | ENABLE);
+        assert!(rts(&b), "high with the receiver disabled");
+        b.poke(0x04, TXEN | RXEN);
+        assert!(!rts(&b), "low with room to receive");
+        far.write(b"ab");
+        periph::run_for(&b, CHAR + 1);
+        assert!(!rts(&b), "one character leaves room for another");
+        periph::run_for(&b, CHAR);
+        assert!(rts(&b), "high with the buffer full");
+        // A debugger's read takes nothing.
+        assert_eq!(b.debug_peek_n(0x28, 1), u32::from(b'a'));
+        assert!(rts(&b), "a debug read leaves the buffer full");
+        assert_eq!(b.peek_n(0x28, 1), u32::from(b'a'));
+        assert!(!rts(&b), "a read makes room");
+        b.poke(0x04, TXEN);
+        assert!(rts(&b), "high again with the receiver off");
+    }
+
+    #[test]
+    fn without_handshaking_rts_stays_low() {
+        let (b, far) = on_link();
+        usart_up(&b);
+        far.write(b"ab");
+        periph::run_for(&b, 3 * CHAR);
+        assert_eq!(b.peek_n(0x18, 1) & RXC, RXC);
+        assert!(!rts(&b));
+    }
+
+    #[test]
+    fn a_snapshot_with_a_burst_held_on_the_link_round_trips() {
+        let (a, far_a) = on_link();
+        usart_up_with_handshaking(&a);
+        far_a.write(b"abcdef");
+        periph::run_for(&a, 5 * CHAR);
+        let (b, far_b) = on_link();
+        periph::round_trip(&a, &b);
+        for (block, _far) in [(&a, &far_a), (&b, &far_b)] {
+            // RTS is derived from the state, which a load restores.
+            assert!(block.peripheral().state.lock().rts());
+            assert_eq!(block.next_event_tick(), None, "d waits on the link");
+            let mut got = Vec::new();
+            for _ in 0..6 {
+                got.push(block.peek_n(0x28, 1) as u8);
+                periph::run_for(block, 2 * CHAR);
+            }
+            assert_eq!(got, b"abcdef");
+            assert_eq!(block.peek_n(0x1a, 2) & BUFOVF, 0);
+        }
+    }
+
     #[test]
     fn a_v2_snapshot_upgrades_to_v3() {
         use crate::core::state::{MachineShape, Migrations, StateReader, StateWriter};

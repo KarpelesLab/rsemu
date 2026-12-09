@@ -69,6 +69,27 @@
 //! into the buffer. `BUFOVF` is set at the overflow whatever `CTRLA.IBON`
 //! says; its in-stream position for `IBON` = 0 is not modelled.
 //!
+//! ### Hardware handshaking
+//!
+//! With `CTRLA.TXPO` = 2 (RTS on PAD2, CTS on PAD3; §34.8.1) in the
+//! asynchronous internal-clock mode, the receiver drives RTS high while it
+//! is disabled or its receive buffer is full (§34.6.3.2, "Hardware
+//! Handshaking"), and the far end stops after the character in progress,
+//! which the receiver keeps in the shift register until the buffer has
+//! room. On a link that is the rule above with the overflow taken out: a
+//! byte stays on the link while the shift register holds a character the
+//! buffer had no room for, and starts its frame once a `DATA` read has
+//! moved that character into the buffer. A far end that writes a burst at
+//! once therefore loses nothing to a firmware that serves `RXC` late — the
+//! buffer and the shift register take three characters, and the rest wait.
+//! A receiver that is off leaves the bytes on the link, with or without
+//! handshaking. Any other `TXPO` overflows as before.
+//!
+//! The RTS level is the `rts` output (low whenever handshaking is off), for
+//! a board to wire to the pad's PORT function — `fnd_pa6` for SERCOM0's
+//! PAD2 on PA06. CTS is not modelled: a link has no wire for it, so the
+//! transmitter never waits, and `STATUS.CTS` reads zero.
+//!
 //! A character written to `DATA` reaches the link when its character time
 //! on the wire has passed, as on a port. The frame being received, the
 //! character waiting in the shift register and the bytes on the link not yet
@@ -163,6 +184,10 @@ const BUFOVF: u32 = 1 << 2;
 
 const SWRST: u32 = 1 << 0;
 const ENABLE: u32 = 1 << 1;
+/// USART `CTRLA.CMODE`: synchronous communication.
+const CMODE: u32 = 1 << 28;
+/// USART `CTRLA.TXPO` = 2: TxD on PAD0, RTS on PAD2, CTS on PAD3 (§34.8.1).
+const TXPO_FLOW: u32 = 2;
 
 const MODE_USART_INT: u32 = 1;
 const MODE_SPI_MASTER: u32 = 3;
@@ -315,12 +340,40 @@ impl State {
         }
     }
 
+    /// Hardware handshaking is on (§34.6.3.2): the USART with the internal
+    /// clock, asynchronous, and `CTRLA.TXPO` = 2, which puts RTS on PAD2 and
+    /// CTS on PAD3 (§34.8.1).
+    fn flow_control(&self) -> bool {
+        self.enabled()
+            && self.mode() == MODE_USART_INT
+            && self.ctrla & CMODE == 0
+            && self.ctrla >> 16 & 3 == TXPO_FLOW
+    }
+
+    /// The level of RTS while hardware handshaking is on: high (do not send)
+    /// while the receiver is disabled or the receive buffer is full
+    /// (§34.6.3.2). Low when handshaking is off, as PAD2 is then not RTS.
+    fn rts(&self) -> bool {
+        self.flow_control() && (self.ctrlb & RXEN == 0 || self.rx.len() >= RX_DEPTH)
+    }
+
+    /// With hardware handshaking, the far end holds its next byte: RTS is
+    /// high and the frame it sent after RTS rose already waits in the shift
+    /// register, so nothing it starts now could land anywhere. RTS rises as
+    /// the buffer fills; the far end stops "after the ongoing transmission"
+    /// (§34.6.3.2), whose character the receiver keeps in the shift register
+    /// until a `DATA` read makes room — the buffer plus the shift register
+    /// is the depth a sender that reacts a character late can count on.
+    fn held_off(&self) -> bool {
+        self.flow_control() && self.rx_held != NO_CHAR
+    }
+
     /// The tick of the receiver's next event on a link: the end of the frame
     /// on the wire, or the next tick if a byte is waiting to start one.
     fn link_rx_event(&self, waiting: bool) -> Option<u64> {
         if self.rx_frame != NO_CHAR {
             Some(self.rx_end)
-        } else if waiting && self.receiving() {
+        } else if waiting && self.receiving() && !self.held_off() {
             Some(self.tick + 1)
         } else {
             None
@@ -406,8 +459,9 @@ pub struct Sercom {
     /// Whether a board wired `ss`; configuration, fixed at construction.
     ss_wired: Mutex<bool>,
     state: Mutex<State>,
-    /// The DMA request levels last driven: derived, re-driven by `announce`.
-    driven: Mutex<(bool, bool)>,
+    /// The DMA request and RTS levels last driven: derived, re-driven by
+    /// `announce`.
+    driven: Mutex<(bool, bool, bool)>,
 }
 
 fn layout(mode: u32) -> impl Fn(u32) -> Option<periph::Place> {
@@ -562,12 +616,13 @@ impl Sercom {
         }
     }
 
+    /// Drive the DMA requests and RTS where their levels moved.
     fn drive_dma(&self, ctx: &mut Ctx<'_>, force: bool) {
-        let (rx, tx) = {
+        let (rx, tx, rts) = {
             let s = self.state.lock();
             let f = s.flags();
             let dma_modes = s.enabled() && s.mode() != MODE_I2C_MASTER;
-            (dma_modes && f & RXC != 0, dma_modes && f & DRE != 0)
+            (dma_modes && f & RXC != 0, dma_modes && f & DRE != 0, s.rts())
         };
         let mut driven = self.driven.lock();
         if force || driven.0 != rx {
@@ -576,7 +631,10 @@ impl Sercom {
         if force || driven.1 != tx {
             ctx.drive(1, Level::from_bool(tx));
         }
-        *driven = (rx, tx);
+        if force || driven.2 != rts {
+            ctx.drive(2, Level::from_bool(rts));
+        }
+        *driven = (rx, tx, rts);
     }
 
     /// The USART transmitter took a character into an empty shift register.
@@ -597,7 +655,7 @@ impl Sercom {
         let Some(end) = self.link.as_ref() else {
             return;
         };
-        if s.rx_frame != NO_CHAR || !s.receiving() {
+        if s.rx_frame != NO_CHAR || !s.receiving() || s.held_off() {
             return;
         }
         let Some(byte) = end.read_byte() else {
@@ -833,7 +891,7 @@ impl Peripheral for Sercom {
     }
 
     fn outputs(&self) -> &[&'static str] {
-        &["dma-rx", "dma-tx"]
+        &["dma-rx", "dma-tx", "rts"]
     }
 
     fn input(&self, port: &str) -> Option<u32> {
@@ -1140,7 +1198,7 @@ pub(super) fn build(props: &Props) -> Result<Block<Sercom>> {
             i2c,
             ss_wired: Mutex::with_rank(LockRank::DEVICE, false),
             state: Mutex::with_rank(LockRank::DEVICE, State::fresh(0)),
-            driven: Mutex::with_rank(LockRank::DEVICE, (false, false)),
+            driven: Mutex::with_rank(LockRank::DEVICE, (false, false, false)),
         })
     })
 }
@@ -1181,6 +1239,7 @@ glue!(
         .prop(PropSchema::new("i2c", ValueKind::Str))
         .port("dma-rx", PortDir::Out)
         .port("dma-tx", PortDir::Out)
+        .port("rts", PortDir::Out)
         .port("ss", PortDir::In)
 );
 
