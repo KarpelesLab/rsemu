@@ -3099,7 +3099,7 @@ impl Device for Usart {
     /// Yes under `timing = "brr"` on a character port that gives notice of
     /// its input (#219); no on a link, a single wire, or a port that cannot.
     ///
-    /// Everything on the wire happens at an event ([`Line::next_event`]): a
+    /// Everything on the wire happens at an event (`Line::next_event`): a
     /// frame leaving the transmitter (and its byte reaching the port), one
     /// landing, `IDLE`, the receiver timeout. Short of the next one a
     /// catch-up moves the tick, slides the frames while the kernel clock is
@@ -3108,14 +3108,14 @@ impl Device for Usart {
     /// at the host port: take a byte if the line is free, or note the port
     /// seen empty (`Line::rx_seen`), which stamps the next byte — and the
     /// port changes only when the host queues input, which this device hears
-    /// of first and is caught up for ([`Registers::input_coming`]). Two
+    /// of first and is caught up for (`Registers::input_coming`). Two
     /// catch-ups over an empty port leave the stamp where one leaves it.
     ///
     /// The event moves only through a register access (caught up through
     /// the handle, and said so on the way out), that notice (likewise), a
     /// DMA beat inside one of those, or a gate edge (caught up and noted
     /// first, `Gated::gate_edge`). A link's far end writes inside its own
-    /// work and only says the event moved ([`Registers::input_arrived`]),
+    /// work and only says the event moved (`Registers::input_arrived`),
     /// stamped from where this device last stood — so a link stays caught
     /// up every round, as does a single wire, whose part reads the frames
     /// this end delivers.

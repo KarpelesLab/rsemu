@@ -1677,13 +1677,13 @@ impl Device for Ltdc {
 
     /// Yes (#219). The events are the lines with something to do — an
     /// enabled `LIF`, a pending reload, the fetch's first line while a layer
-    /// is enabled ([`State::next_event`]) — and short of them a catch-up
+    /// is enabled (`State::next_event`) — and short of them a catch-up
     /// walks the position, counts frames and sets flags whose interrupt is
     /// off, all of which a register access catches it up to read, and
     /// re-drives `irq` and `err` to the levels they had. The fetch's read of
     /// guest memory happens only on its own line, an event, however the walk
     /// is cut; the frame count a host or a DSI panel reads is counted forward
-    /// to the present ([`Shared::frames_now`]); the picture is composed from
+    /// to the present (`Shared::frames_now`); the picture is composed from
     /// registers that move only through accesses and the reload, an event.
     /// The event moves only through a register access (caught up and settled
     /// through the link) or a gate edge (caught up and noted first,
