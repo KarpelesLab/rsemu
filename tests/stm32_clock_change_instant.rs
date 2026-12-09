@@ -270,20 +270,12 @@ fn a_prescaler_write_rerates_the_timer_from_the_next_instruction() {
 }
 
 /// What a clock change landing somewhere else would move: everything the
-/// program measured up to the second stretch's closing read of TIM2.
-///
-/// That last read is left out, and so is the SysTick reading after it. An
-/// access across the APB1 bridge at `PCLK1 = HCLK / 4` holds the core until
-/// the bridge's next clock edges, and where the bridge places the core
-/// among those edges comes from the scheduler's live view, which counts
-/// from a floor taken at each round's start. With a round starting between
-/// two `PCLK1` edges that floor drops a fraction, and the access waits a
-/// cycle or two more or less — whichever device started the round. That is
-/// a property of the bridge's view of the core, not of where the clock
-/// change landed: it shows the same with `PPRE1` set before anything is
-/// measured, and no clock change in the run at all.
+/// program measured, the APB1-timed reads included. An access across the
+/// APB1 bridge at `PCLK1 = HCLK / 4` waits for the bridge's clock edges, and
+/// where the core stands among them is the clock tree's exact phase, not
+/// wherever a round happened to begin (`tests/stm32_apb_wait_rounds.rs`).
 fn landing(r: &[u32; SLOTS]) -> &[u32] {
-    &r[..7]
+    &r[..]
 }
 
 #[test]
