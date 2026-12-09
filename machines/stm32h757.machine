@@ -457,7 +457,17 @@ machine "stm32h757" {
   # frequency is the firmware's PLL setting and is not derived here, so it is
   # fixed at 200 MHz. A polled card-to-host transfer crosses DAT at `SDMMC_CK`,
   # that clock / (2 x CLKDIV) (RM0433 §55.10.2).
-  object sdmmc1 "stm32.sdmmc" { clock = hse-osc * 200000000 / hse, slot = sd-slot }
+  #
+  # Its IDMA masters `sdmmc1bus`, not `mem`. SDMMC1 is a 32-bit master on
+  # the D1 domain's AXI matrix (RM0399 §2.1.7), and Table 2, "bus-master-to-
+  # bus-slave interconnect", gives its column five slaves: flash banks 1
+  # and 2, the AXI SRAM, QUADSPI and the FMC. Not the ITCM or DTCM, which
+  # are the M7's own ports; not SRAM1-4, the backup SRAM or any peripheral.
+  # So that space holds those and nothing else, and an IDMA buffer in the
+  # DTCM -- where a linker script often puts `.bss` -- ends the transfer
+  # in `STA.IDMATE`, as it does on the silicon.
+  space sdmmc1bus { width = 32 }
+  object sdmmc1 "stm32.sdmmc" { clock = hse-osc * 200000000 / hse, slot = sd-slot, space = sdmmc1bus }
 
   # DMA1 and DMA2, the stream controller (RM0433 §16). One beat per AHB
   # cycle.
@@ -641,6 +651,15 @@ machine "stm32h757" {
   map mem 0x90000000       size qspi-window = quadspi.mem { perms = "r-x" }  # QSPI_BASE
   map mem 0xc0000000       size 256M  = fmc.sdram1  # SDRAM bank 1: SDNE0
   map mem 0xd0000000       size 256M  = fmc.sdram2  # SDRAM bank 2: SDNE1
+
+  # What SDMMC1's IDMA reaches (RM0399 Table 2; see `sdmmc1bus` above): the
+  # same five slaves at the same addresses, and nothing else.
+  map sdmmc1bus flash-base  size flash       = eflash.array
+  map sdmmc1bus axi-base    size 512K        = axisram
+  map sdmmc1bus 0x60000000  size 256M        = fmc.bank1
+  map sdmmc1bus 0x90000000  size qspi-window = quadspi.mem { perms = "r--" }
+  map sdmmc1bus 0xc0000000  size 256M        = fmc.sdram1
+  map sdmmc1bus 0xd0000000  size 256M        = fmc.sdram2
 
   # ---------------------------------------------------------------------
   # Interrupts: `IRQn_Type` in stm32h757xx.h, interrupt n -> cpu.irq{n}
