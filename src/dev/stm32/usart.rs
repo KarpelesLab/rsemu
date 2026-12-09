@@ -292,7 +292,7 @@ use crate::core::sync::{AtomicBool, AtomicU8, AtomicU64, LockRank, Mutex, Orderi
 use crate::core::value::{Endian, Width};
 use crate::core::wire::{Level, WireId, WireSource};
 use crate::dev::stm32::gate::{self, ClockGate, Gated};
-use crate::host::chardev::{CharDevice, ports};
+use crate::host::chardev::{CharDevice, InputListener, ports};
 use crate::machine::Instance;
 use crate::machine::validate::{ClassSchema, PortDir, PropSchema};
 
@@ -846,6 +846,11 @@ struct Registers {
     /// ([`Registers::serve_on_demand`]): an access to it now is that
     /// controller's beat, and is answered where the device stands.
     serving: AtomicBool,
+    /// The port tells this device before it queues host input
+    /// ([`CharDevice::listen`], [`Registers::input_coming`]): set at realize,
+    /// and what lets a round's close pass a timed receiver by
+    /// (`Device::quiet_between_events`).
+    heard: AtomicBool,
 }
 
 /// [`Registers::demand`]: the on-demand handles on `dma-rx` and `dma-tx`.
@@ -2280,6 +2285,26 @@ impl Gated for Registers {
         &self.gate
     }
 
+    /// Either level about to move: under `timing = "brr"` the wire is caught
+    /// up through the handle, which notes the device as reached, so that the
+    /// kernel clocks before the edge go by the level they had — a frame in
+    /// flight slides while there is no clock ([`Registers::advance_timed`])
+    /// — and a reset's new event is looked at (`Gated::gate_edge`). Left to
+    /// the next catch-up, which on a receiver a round's close passes by
+    /// (`Device::quiet_between_events`) may be any number of rounds later,
+    /// the whole span would go by the new level.
+    fn gate_edge(&self) {
+        if !self.timed {
+            return;
+        }
+        let handle = self.lazy.lock().clone();
+        if let Some(handle) = handle {
+            // Refused only while this device's own catch-up runs further up
+            // the stack, which already stands where the edge happens.
+            let _ = handle.sync(AccessKind::Guest);
+        }
+    }
+
     fn gate_reset(&self) {
         // `RCC_APB1RSTR.USART2RST`: the register file goes back to its reset
         // values. The host port's queues do not — what a user has typed is the
@@ -2292,6 +2317,39 @@ impl Gated for Registers {
             self.publish(&state);
         }
         self.refresh_irq();
+    }
+}
+
+/// Host input is about to be queued on the port (#219).
+///
+/// The receiver stamps a byte it takes off the port no earlier than where it
+/// last found the port empty (`Line::rx_seen`), because the port cannot say
+/// when the byte was sent. A round's close used to catch the device up, and
+/// so look, every round; one that passes the device by
+/// (`Device::quiet_between_events`) leaves that look wherever the device was
+/// last reached. So the device is caught up here, before the bytes are
+/// queued: it finds the port as the close would have — empty, and the stamp
+/// is the present — and the catch-up notes it reached, so the next close
+/// looks again and takes the byte where the close of a device caught up
+/// every round would have.
+///
+/// The input arrives between two scheduler rounds: the record/replay seam
+/// delivers at the top of a round (`Machine::pump_inputs`), in a recording
+/// and its replay alike, and a test or a host feeds between two runs. A
+/// catch-up from here goes to where the scheduler last published this
+/// device's domain, which is where the last round's close would have left
+/// it. A host thread feeding the port in the middle of a run is not
+/// deterministic in the first place: the catch-up is then refused if the
+/// device is busy and changes nothing it could not have changed anyway.
+impl InputListener for Registers {
+    fn input_coming(&self) {
+        if !self.timed {
+            return;
+        }
+        let handle = self.lazy.lock().clone();
+        if let Some(handle) = handle {
+            let _ = handle.sync(AccessKind::Guest);
+        }
     }
 }
 
@@ -2634,6 +2692,7 @@ impl Usart {
             #[cfg(feature = "dev-stm32-dma")]
             demand: Mutex::with_rank(LockRank::LEAF, Demand::default()),
             serving: AtomicBool::new(false),
+            heard: AtomicBool::new(false),
         });
         let region = Arc::new(Region::io(
             "usart",
@@ -2772,7 +2831,16 @@ impl Device for Usart {
     }
 
     fn realize(&self, _ctx: &mut RealizeCtx<'_>) -> Result<()> {
-        // Nothing outward: a `map` statement places the region.
+        // A `map` statement places the region. The one outward act is asking
+        // the host port for notice of its input, which a timed receiver on a
+        // character port needs before a round's close may pass it by
+        // ([`Registers::input_coming`]). A link or a single wire brings its
+        // bytes another way.
+        if self.regs.timed && self.regs.swi.is_none() && self.regs.link.is_none() {
+            let regs: Arc<dyn InputListener> = Arc::clone(&self.regs) as Arc<dyn InputListener>;
+            let heard = self.regs.port.listen(Arc::downgrade(&regs));
+            self.regs.heard.store(heard, Ordering::Relaxed);
+        }
         Ok(())
     }
 
@@ -3026,6 +3094,33 @@ impl Device for Usart {
             handle.read_at_readers();
         }
         *self.regs.lazy.lock() = Some(handle);
+    }
+
+    /// Yes under `timing = "brr"` on a character port that gives notice of
+    /// its input (#219); no on a link, a single wire, or a port that cannot.
+    ///
+    /// Everything on the wire happens at an event ([`Line::next_event`]): a
+    /// frame leaving the transmitter (and its byte reaching the port), one
+    /// landing, `IDLE`, the receiver timeout. Short of the next one a
+    /// catch-up moves the tick, slides the frames while the kernel clock is
+    /// gated, and re-drives `irq` and the requests to the levels every state
+    /// change already drove them to. The one thing it does besides is look
+    /// at the host port: take a byte if the line is free, or note the port
+    /// seen empty (`Line::rx_seen`), which stamps the next byte — and the
+    /// port changes only when the host queues input, which this device hears
+    /// of first and is caught up for ([`Registers::input_coming`]). Two
+    /// catch-ups over an empty port leave the stamp where one leaves it.
+    ///
+    /// The event moves only through a register access (caught up through
+    /// the handle, and said so on the way out), that notice (likewise), a
+    /// DMA beat inside one of those, or a gate edge (caught up and noted
+    /// first, `Gated::gate_edge`). A link's far end writes inside its own
+    /// work and only says the event moved ([`Registers::input_arrived`]),
+    /// stamped from where this device last stood — so a link stays caught
+    /// up every round, as does a single wire, whose part reads the frames
+    /// this end delivers.
+    fn quiet_between_events(&self) -> bool {
+        self.regs.timed && self.regs.heard.load(Ordering::Relaxed)
     }
 }
 
