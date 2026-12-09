@@ -1128,3 +1128,12 @@ fn a_restore_sets_every_rating_including_the_ones_nobody_asks_for() {
     g.restore_unit_multiplier(osc, 6).unwrap();
     assert_eq!(g.unit_multiplier(osc).unwrap(), 6);
 }
+
+/// `ClockControl` stays `UnwindSafe` and `RefUnwindSafe` with a turn-ending
+/// callback in it: the split crates are released under semver, and losing an
+/// auto trait is a breaking change there.
+#[test]
+fn clock_control_keeps_its_auto_traits() {
+    fn assert_traits<T: Send + Sync + ::core::panic::UnwindSafe + ::core::panic::RefUnwindSafe>() {}
+    assert_traits::<ClockControl>();
+}
