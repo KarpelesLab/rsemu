@@ -514,3 +514,139 @@ fn the_class_is_registrable_and_agrees_with_its_schema() {
         Some(PortDir::Out)
     );
 }
+
+/// A U5G9's GTZC1 with `TZEN = 1` and every SRAM behind its MPCBB.
+fn gtzc1_u5g9() -> (Gtzc, Vec<Arc<RamStore>>) {
+    let g = Gtzc::with_config(Variant::U5g9Gtzc1, true);
+    let mut stores = Vec::new();
+    for (name, kib) in [
+        ("sram1", 768),
+        ("sram2", 64),
+        ("sram3", 832),
+        ("sram5", 832),
+        ("sram6", 512),
+    ] {
+        let store = Arc::new(RamStore::new(kib * 1024));
+        let region: RegionRef = Arc::new(Region::ram(name, Arc::clone(&store)));
+        g.attach(name, &region).unwrap();
+        stores.push(store);
+    }
+    (g, stores)
+}
+
+/// MPCBB5 and MPCBB6: `GTZC_MPCBB5_BASE` and `GTZC_MPCBB6_BASE` less
+/// `GTZC_TZSC1_BASE`.
+const MPCBB5: u64 = 0x1400;
+const MPCBB6: u64 = 0x1800;
+const SRAM5F: u32 = 1 << 30;
+const MPCBB5_REGF: u32 = 1 << 31;
+const SRAM6F: u32 = 1 << 22;
+
+#[test]
+fn a_u5g9_gtzc1_has_mpcbb5_and_mpcbb6_and_the_larger_parts_bits() {
+    let (g, stores) = gtzc1_u5g9();
+    assert_eq!(Variant::U5g9Gtzc1.register_bytes(), 0x1c00);
+    // The TZSC's writable bits are the U5Fx/5Gx column's.
+    write(&g, SECCFGR1, u32::MAX, SP);
+    write(&g, SECCFGR2, u32::MAX, SP);
+    write(&g, 0x18, u32::MAX, SP);
+    assert_eq!(peek(&g, SECCFGR1), 0x00ff_ffff, "USART6, I2C5, I2C6");
+    assert_eq!(peek(&g, SECCFGR2), 0x0fff, "LTDC, DSI, GFXTIM");
+    assert_eq!(peek(&g, 0x18), 0x1fff_ffff, "GPU2D ... JPEG");
+    write(&g, IER4, u32::MAX, SP);
+    assert_eq!(peek(&g, IER4), 0xffdf_c01f, "SRAM5/6 and their MPCBBs");
+
+    // SRAM5 and SRAM6 start Secure and privileged, as every SRAM does.
+    stores[3]
+        .write_at(0, &0x5555_5555u32.to_le_bytes())
+        .unwrap();
+    stores[4]
+        .write_at(0, &0x6666_6666u32.to_le_bytes())
+        .unwrap();
+    assert_eq!(gate_read(&g, "sram5", 0, SP), Ok(0x5555_5555));
+    assert_eq!(gate_read(&g, "sram6", 0, SP), Ok(0x6666_6666));
+    assert_eq!(gate_read(&g, "sram5", 0, NSP), Ok(0));
+    assert_eq!(gate_read(&g, "sram6", 0, NSP), Ok(0));
+    assert_eq!(peek(&g, SR4), SRAM5F | SRAM6F);
+    write(&g, FCR4, SRAM5F | SRAM6F, SP);
+
+    // Opening block 0 of each through its own MPCBB lets the Non-secure
+    // side in.
+    write(&g, MPCBB5 + 0x200, !1, SP);
+    write(&g, MPCBB5 + 0x100, !1, SP);
+    write(&g, MPCBB6 + 0x200, !1, SP);
+    write(&g, MPCBB6 + 0x100, !1, SP);
+    assert_eq!(gate_read(&g, "sram5", 0, NSU), Ok(0x5555_5555));
+    assert_eq!(gate_read(&g, "sram6", 0, NSU), Ok(0x6666_6666));
+    // The last word of SRAM5 is super-block 51, still Secure.
+    let last = 832 * 1024 - 4;
+    assert_eq!(gate_read(&g, "sram5", last, NSU), Ok(0));
+    assert_eq!(peek(&g, SR4), SRAM5F);
+    // A Non-secure write to MPCBB5's configuration is its register flag.
+    write(&g, MPCBB5 + 0x100, 0, NSP);
+    assert_eq!(peek(&g, SR4), SRAM5F | MPCBB5_REGF);
+
+    // SRAM5's fifty-two super-blocks: SECCFGR51 is there, SECCFGR52 is not,
+    // and CFGLOCKR2 locks super-blocks 32-51.
+    write(&g, MPCBB5 + 0x100 + 4 * 51, 0, SP);
+    assert_eq!(peek(&g, MPCBB5 + 0x100 + 4 * 51), 0);
+    assert_eq!(peek(&g, MPCBB5 + 0x100 + 4 * 52), 0, "no such register");
+    write(&g, MPCBB5 + 0x14, u32::MAX, SP);
+    assert_eq!(peek(&g, MPCBB5 + 0x14), 0x000f_ffff, "twenty super-blocks");
+    write(&g, MPCBB5 + 0x100 + 4 * 51, u32::MAX, SP);
+    assert_eq!(peek(&g, MPCBB5 + 0x100 + 4 * 51), 0, "locked");
+    // SRAM6's thirty-two fit CFGLOCKR1; it has no CFGLOCKR2.
+    write(&g, MPCBB6 + 0x14, u32::MAX, SP);
+    assert_eq!(peek(&g, MPCBB6 + 0x14), 0);
+
+    // The larger parts' peripherals are ports here and nowhere else.
+    let u585 = Gtzc::with_config(Variant::U5Gtzc1, true);
+    for name in [
+        "ltdc",
+        "dsi",
+        "gfxmmu",
+        "gfxmmu-vb",
+        "gpu2d",
+        "jpeg",
+        "dcache2",
+    ] {
+        assert!(Device::region(&g, name).is_some(), "{name}");
+        assert!(
+            Device::region(&u585, name).is_none(),
+            "{name} is not a U585's"
+        );
+    }
+}
+
+#[test]
+fn a_u5g9_gtzc1_snapshot_round_trips_with_cfglockr2() {
+    let (saved, _) = gtzc1_u5g9();
+    write(&saved, SECCFGR2, 1 << 9, SP);
+    write(&saved, MPCBB5 + 0x14, 0x8_0001, SP);
+    write(&saved, MPCBB6 + 0x104, 0x1234_5678, SP);
+    write(&saved, MPCBB1 + 0x14, 0xffff, SP);
+
+    let save = |g: &Gtzc| {
+        let mut shape = MachineShape::new();
+        shape.add_device("gtzc1", CLASS_NAME).unwrap();
+        let mut w = StateWriter::new(shape);
+        {
+            let mut chunk = w.chunk("gtzc1", CLASS_NAME, STATE_VERSION).unwrap();
+            Device::save(g, &mut chunk).unwrap();
+        }
+        w.to_vec().unwrap()
+    };
+    let bytes = save(&saved);
+    let restored = Gtzc::with_config(Variant::U5g9Gtzc1, true);
+    let reader = StateReader::new(&bytes).unwrap();
+    let chunk = reader
+        .load("gtzc1", CLASS_NAME, STATE_VERSION, &Migrations::new())
+        .unwrap();
+    Device::load(&restored, &mut chunk.reader()).unwrap();
+    let words = Variant::U5g9Gtzc1.register_bytes() / 4;
+    let before: Vec<u32> = (0..words).map(|i| peek(&saved, i * 4)).collect();
+    let after: Vec<u32> = (0..words).map(|i| peek(&restored, i * 4)).collect();
+    assert_eq!(before, after);
+    assert_eq!(peek(&restored, MPCBB5 + 0x14), 0x8_0001);
+    assert_eq!(save(&restored), bytes, "an identical state hash");
+}

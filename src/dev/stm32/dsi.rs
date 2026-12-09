@@ -98,6 +98,31 @@
 //! `stm32h747xx.h`'s `DSI_TypeDef` lays it out offset for offset as
 //! `stm32f469xx.h`'s does, so the one class serves both: at `DSI_BASE`
 //! 0x50000000 there, on `DSI_IRQn` 123.
+//!
+//! # The STM32U5 (`variant = "u5"`)
+//!
+//! ST **RM0456** Rev 7 §44 gives the STM32U59x/5Ax/5Fx/5Gx's DSI Host the
+//! same host registers and wrapper flags, with a different D-PHY around it,
+//! and CMSIS `stm32u5g9xx.h`'s `DSI_TypeDef` lays the host out as the F469's.
+//! What `variant = "u5"` changes:
+//!
+//! * **`DSI_VR` reads `0x3134312A`** (§44.15.1).
+//! * **There is no regulator.** `WRPCR` is `PLLEN` (bit 0), `NDIV[8:0]`
+//!   (10:2), `IDF[8:0]` (19:11), `ODF[8:0]` (28:20) and `BC[1:0]` (30:29)
+//!   (§44.16.7): bit 24 is an `ODF` bit, not `REGEN`, and `WISR` has no
+//!   `RRS`/`RRIF` (§44.16.4). The PLL locks `ready-delay` ticks after
+//!   `PLLEN` rises, on its own.
+//! * **The block is 4 KiB** (`0x4001_6C00`–`0x4001_7BFF`, RM0456 Table 6)
+//!   and carries the PLL tuning register `WPTR` (`0x434`), the bias register
+//!   `BCFGR` (`0x808`, `PWRUP`) and the D-PHY's band, slew and offset
+//!   registers (`DPCBCR` … `DPDL1SRCR`, `0xC04`–`0xD38`, §44.18). Those are
+//!   storage, read back as written: analogue settings with no digital
+//!   consequence here.
+//!
+//! Everything else — the generic interface, video and adapted command mode,
+//! TE — is the F469's behaviour above. The `enable`/`reset` pins are
+//! `RCC_APB2ENR.DSIHOSTEN`/`RCC_APB2RSTR.DSIHOSTRST`, bit 27, as on the F469;
+//! `DSI_IRQn` is 137.
 
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
@@ -137,6 +162,10 @@ const STATE_VERSION: u32 = 1;
 /// wrapper's `WRPCR`, rounded to the 2 KiB RM0386's memory map gives it.
 pub const WINDOW: u64 = 0x800;
 
+/// How much the STM32U5's block decodes: 4 KiB, through the D-PHY
+/// registers (RM0456 Table 6).
+pub const U5_WINDOW: u64 = 0x1000;
+
 /// "DSI global interrupt".
 pub const IRQ_PIN: &str = "irq";
 
@@ -148,6 +177,75 @@ const NO_EVENT: u64 = u64::MAX;
 
 /// The words the register file holds: `0x00`-`0x430`.
 const WORDS: usize = 0x434 / 4;
+
+/// The words a U5's register file holds: `0x00`-`0xD38` (`DPDL1SRCR`).
+const U5_WORDS: usize = 0xd3c / 4;
+
+/// `DSI_VR` on an STM32U5 (RM0456 §44.15.1).
+pub const U5_VERSION: u32 = 0x3134_312a;
+
+/// Which DSI Host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Variant {
+    /// The F469/F479's, the H747/H757's: `VR` `0x3133302A`, the regulator.
+    F469,
+    /// The STM32U59x/5Ax/5Fx/5Gx's (RM0456 §44): `VR` `0x3134312A`, no
+    /// regulator, the D-PHY registers.
+    U5,
+}
+
+impl Variant {
+    /// Every spelling a machine file may write.
+    pub const NAMES: &'static [&'static str] = &["f469", "u5"];
+
+    /// The spelling a machine file writes.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Variant::F469 => "f469",
+            Variant::U5 => "u5",
+        }
+    }
+
+    fn from_name(name: &str) -> Option<Variant> {
+        match name {
+            "f469" => Some(Variant::F469),
+            "u5" => Some(Variant::U5),
+            _ => None,
+        }
+    }
+
+    /// `DSI_VR`.
+    #[must_use]
+    pub const fn version(self) -> u32 {
+        match self {
+            Variant::F469 => VERSION,
+            Variant::U5 => U5_VERSION,
+        }
+    }
+
+    /// The bytes the block decodes.
+    #[must_use]
+    pub const fn window(self) -> u64 {
+        match self {
+            Variant::F469 => WINDOW,
+            Variant::U5 => U5_WINDOW,
+        }
+    }
+
+    const fn words(self) -> usize {
+        match self {
+            Variant::F469 => WORDS,
+            Variant::U5 => U5_WORDS,
+        }
+    }
+
+    /// Whether `WRPCR.REGEN` and `WISR.RRS`/`RRIF` exist.
+    const fn has_regulator(self) -> bool {
+        matches!(self, Variant::F469)
+    }
+}
 
 // ---------------------------------------------------------------------------
 // registers (`DSI_TypeDef`, stm32f469xx.h)
@@ -297,9 +395,9 @@ impl fmt::Debug for State {
 }
 
 impl State {
-    fn reset(tick: u64) -> State {
+    fn reset(tick: u64, words: usize) -> State {
         State {
-            regs: vec![0; WORDS],
+            regs: vec![0; words],
             flags: 0,
             isr: [0; 2],
             regulator_ready: false,
@@ -402,6 +500,8 @@ enum After {
 // ---------------------------------------------------------------------------
 
 struct Shared {
+    /// Which host.
+    variant: Variant,
     /// Every register, at `DEVICE` rank. Never held across a call into the
     /// panel, the pixel source or a wire.
     state: Mutex<State>,
@@ -432,7 +532,7 @@ impl fmt::Debug for Shared {
 impl Shared {
     fn read_register(&self, st: &mut State, offset: u64, debug: bool) -> u32 {
         match offset {
-            VR => VERSION,
+            VR => self.variant.version(),
             GPDR => {
                 let mut word = [0u8; 4];
                 if debug {
@@ -463,7 +563,7 @@ impl Shared {
                 if st.busy() { v | WCR_LTDCEN } else { v }
             }
             0x10c..=0x193 => st.reg(offset - 0x100),
-            _ if offset < (WORDS as u64) * 4 => st.reg(offset),
+            _ if offset < (st.regs.len() as u64) * 4 => st.reg(offset),
             _ => 0,
         }
     }
@@ -524,6 +624,21 @@ impl Shared {
                     After::Nothing
                 }
             }
+            WRPCR if !self.variant.has_regulator() => {
+                // A U5: no regulator, so the PLL alone (RM0456 §44.16.7).
+                let old = st.reg(WRPCR);
+                st.set(WRPCR, value);
+                if value & WRPCR_PLLEN == 0 {
+                    if st.pll_locked {
+                        st.flags |= WISR_PLLUIF;
+                    }
+                    st.pll_locked = false;
+                    st.pll_at = NO_EVENT;
+                } else if old & WRPCR_PLLEN == 0 {
+                    st.pll_at = st.tick.saturating_add(self.ready_delay);
+                }
+                After::Nothing
+            }
             WRPCR => {
                 let old = st.reg(WRPCR);
                 st.set(WRPCR, value);
@@ -552,7 +667,7 @@ impl Shared {
                 }
                 After::Nothing
             }
-            _ if offset < (WORDS as u64) * 4 => {
+            _ if offset < (st.regs.len() as u64) * 4 => {
                 st.set(offset, value);
                 After::Nothing
             }
@@ -731,7 +846,7 @@ impl Shared {
     fn reset_state(&self) {
         {
             let mut st = self.state.lock();
-            *st = State::reset(st.tick);
+            *st = State::reset(st.tick, self.variant.words());
             self.republish(&st);
         }
         self.refresh_feed();
@@ -868,8 +983,11 @@ impl Dsi {
         let panel_path = r.optional_link("panel")?.map(|l| l.as_str().to_string());
         let ltdc_path = r.optional_link("ltdc")?.map(|l| l.as_str().to_string());
         let ready_delay: u64 = r.or("ready-delay", DEFAULT_READY_DELAY)?;
+        let name = r.or_enum("variant", "f469", Variant::NAMES)?;
+        let variant = Variant::from_name(name)
+            .ok_or_else(|| Error::Property(format!("st.dsi: no variant `{name}`")))?;
         r.finish()?;
-        let mut dsi = Dsi::build(ready_delay);
+        let mut dsi = Dsi::build_variant(variant, ready_delay);
         dsi.panel_path = panel_path;
         dsi.ltdc_path = ltdc_path;
         Ok(dsi)
@@ -878,8 +996,15 @@ impl Dsi {
     /// Build one directly — the route a test takes.
     #[must_use]
     pub fn build(ready_delay: u64) -> Dsi {
+        Dsi::build_variant(Variant::F469, ready_delay)
+    }
+
+    /// Build one of `variant` directly.
+    #[must_use]
+    pub fn build_variant(variant: Variant, ready_delay: u64) -> Dsi {
         let shared = Arc::new(Shared {
-            state: Mutex::with_rank(LockRank::DEVICE, State::reset(0)),
+            variant,
+            state: Mutex::with_rank(LockRank::DEVICE, State::reset(0, variant.words())),
             irq: Mutex::with_rank(LockRank::WIRE, None),
             panel: Mutex::with_rank(LockRank::LEAF, None),
             source: Mutex::with_rank(LockRank::LEAF, None),
@@ -892,7 +1017,7 @@ impl Dsi {
         });
         let region = Arc::new(Region::io(
             "dsi",
-            WINDOW,
+            variant.window(),
             Arc::new(Registers {
                 shared: Arc::clone(&shared),
             }) as Arc<dyn MemOps>,
@@ -959,7 +1084,7 @@ impl Device for Dsi {
     }
 
     fn load(&self, r: &mut ChunkReader<'_>) -> Result<()> {
-        let mut st = State::reset(0);
+        let mut st = State::reset(0, self.shared.variant.words());
         for word in &mut st.regs {
             *word = r.read_u32()?;
         }
@@ -1074,6 +1199,13 @@ pub static CLASS: DeviceClass = DeviceClass {
             required: false,
             summary: "ticks the regulator and the PLL take to become ready (default 16)",
         },
+        PropertySpec {
+            name: "variant",
+            kind: ValueKind::Str,
+            required: false,
+            summary: "\"f469\" (default: the F469/F479 and H747/H757 host) or \"u5\" (the \
+                      STM32U5's, RM0456 §44: no regulator, the D-PHY registers)",
+        },
     ],
     construct: |props| Ok(Box::new(Dsi::new(props)?)),
 };
@@ -1103,6 +1235,7 @@ pub fn schema() -> ClassSchema {
         .prop(PropSchema::new("panel", ValueKind::Link))
         .prop(PropSchema::new("ltdc", ValueKind::Link))
         .prop(PropSchema::new("ready-delay", ValueKind::Uint))
+        .prop(PropSchema::new("variant", ValueKind::Str).values(Variant::NAMES))
         .region("")
         .region("regs")
         .port(IRQ_PIN, PortDir::Out);

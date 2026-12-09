@@ -314,3 +314,70 @@ fn a_snapshot_round_trips_to_the_same_state_hash() {
     assert_eq!(restored.peek(WISR), rig.peek(WISR));
     assert_eq!(hash(&snapshot(&restored.dev)), hash(&snapshot(&rig.dev)));
 }
+
+/// A U5 host on the same recorder and pattern as [`Rig::new`].
+fn u5_rig() -> Rig {
+    let dev = Dsi::build_variant(Variant::U5, DEFAULT_READY_DELAY);
+    let link = Arc::new(Recorder::default());
+    dev.attach_panel(Arc::clone(&link) as Arc<dyn DsiPeripheral>);
+    dev.attach_source(Arc::new(Pattern));
+    let regs = Registers {
+        shared: Arc::clone(&dev.shared),
+    };
+    Rig { dev, regs, link }
+}
+
+#[test]
+fn a_u5_host_reads_its_own_version_and_keeps_its_d_phy_registers() {
+    let rig = u5_rig();
+    // RM0456 §44.15.1.
+    assert_eq!(rig.peek(VR), 0x3134_312a);
+    assert_eq!(Variant::U5.window(), 0x1000);
+    // BCFGR (0x808), DPCBCR (0xC04) and DPDL1SRCR (0xD38) are storage.
+    for (offset, value) in [
+        (0x434, 0x1100),
+        (0x808, 1 << 6),
+        (0xc04, 0x10 << 3),
+        (0xd38, 1),
+    ] {
+        rig.poke(offset, value);
+        assert_eq!(rig.peek(offset), value, "{offset:#x}");
+    }
+}
+
+#[test]
+fn a_u5_pll_locks_on_its_own_and_bit_24_is_odf() {
+    let rig = u5_rig();
+    rig.poke(WIER, 0x3fff);
+    // ODF = 0x10 sets bit 24, which is REGEN on an F469 and not here.
+    let wrpcr = WRPCR_PLLEN | (125 << 2) | (4 << 11) | (0x10 << 20);
+    rig.poke(WRPCR, wrpcr);
+    rig.tick(DEFAULT_READY_DELAY - 1);
+    assert_eq!(rig.peek(WISR) & WISR_PLLLS, 0);
+    rig.tick(1);
+    assert_eq!(
+        rig.peek(WISR),
+        WISR_PLLLS | WISR_PLLLIF,
+        "locked, with no regulator flag"
+    );
+    assert_eq!(rig.peek(WRPCR), wrpcr);
+    rig.poke(WIFCR, WISR_PLLLIF);
+    rig.poke(WRPCR, wrpcr & !WRPCR_PLLEN);
+    assert_eq!(rig.peek(WISR), WISR_PLLUIF);
+}
+
+#[test]
+fn a_u5_snapshot_round_trips_with_its_wider_register_file() {
+    let rig = u5_rig();
+    rig.poke(WRPCR, WRPCR_PLLEN);
+    rig.poke(0xc04, 0x55);
+    rig.tick(3);
+    let bytes = snapshot(&rig.dev);
+    let restored = u5_rig();
+    restore(&restored.dev, &bytes);
+    assert_eq!(hash(&snapshot(&restored.dev)), hash(&bytes));
+    assert_eq!(restored.peek(0xc04), 0x55);
+    rig.tick(100);
+    restored.tick(100);
+    assert_eq!(restored.peek(WISR), rig.peek(WISR));
+}

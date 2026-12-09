@@ -21,11 +21,13 @@
 //! | [`spi_h7`] | `stm32.spi-h7` | the STM32H7's SPI (RM0433 §50), a different IP: `CFG1`/`CFG2`, byte FIFOs with packed `TXDR`/`RXDR`, `TSIZE`/`EOT`, 4-to-32-bit frames; and by `variant = "u5"` the U5's (RM0456 §68) |
 //! | [`gpdma`] | `st.gpdma` | the U5's GPDMA1: sixteen channels, linked lists, packing, 2D addressing on 12–15, and a TrustZone state per channel (RM0456 §17) |
 //! | [`dma`] | `st.dma` | a DMA controller in either family layout: eight streams (RM0090 §10) or seven channels (RM0351 §11) |
-//! | [`dsi`] | `st.dsi` | the F469's DSI Host and wrapper: generic/DCS packets to a panel, video and adapted command mode from the LTDC, TE, the regulator and PLL (RM0386) |
+//! | [`dsi`] | `st.dsi` | the F469's DSI Host and wrapper: generic/DCS packets to a panel, video and adapted command mode from the LTDC, TE, the regulator and PLL (RM0386); the U5's by `variant = "u5"` (RM0456 §44) |
 //! | [`ltdc`] | `st.ltdc` | the LCD-TFT display controller of the F429/F7/H7: two blended layers of guest memory scanned out on the pixel clock, shadow registers, line and reload interrupts (RM0433 §32) |
 //! | [`dma2d`] | `st.dma2d` | the Chrom-ART accelerator of the F42x/F7/U5: fills, copies, pixel-format conversion and blending as a bus master, both CLUTs (RM0090 §11) |
 //! | [`mdma`] | `st.mdma` | the H7's master DMA: sixteen channels of buffer, block, repeated-block and linked-list transfers on peripheral or software requests (RM0399 §14) |
-//! | [`jpeg`] | `st.jpeg` | the H7's hardware JPEG codec: T.81 baseline decoding into MCUs, header parsing, its FIFOs and MDMA requests (RM0399 §36) |
+//! | [`jpeg`] | `st.jpeg` | the H7's hardware JPEG codec: T.81 baseline decoding into MCUs, header parsing, its FIFOs and MDMA requests (RM0399 §36); the U5F9/U5G9's is the same block (RM0456 §46) |
+//! | [`gfxmmu`] | `st.gfxmmu` | the U5's Chrom-GRC graphic MMU: four virtual frame buffers mapped onto physical memory line by line through its look-up table (RM0456 §21) |
+//! | [`gpu2d`] | `st.gpu2d` | the U5's Neo-Chrom GPU2D register block: storage, interrupt pins and clock gate, no command execution (RM0456 §45 documents no register) |
 //! | [`dmamux`] | `st.dmamux` | the DMA request multiplexer of the L4+/G4/WB (RM0432 §14): `CxCR` routing, synchronization and the four request generators |
 //! | [`octospi`] | `st.octospi` | the L4+/H7A3/L5/U5 OCTOSPI, indirect and memory-mapped |
 //! | [`quadspi`] | `stm32.quadspi` | the H7's QUADSPI (RM0433 §23): its 32-byte FIFO, indirect and status-polling modes, and the memory-mapped window |
@@ -129,6 +131,14 @@ pub mod dma2d;
 #[cfg(feature = "dev-stm32-dma2d")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-stm32-dma2d")))]
 pub mod jpeg;
+
+#[cfg(feature = "dev-stm32-dma2d")]
+#[cfg_attr(docsrs, doc(cfg(feature = "dev-stm32-dma2d")))]
+pub mod gfxmmu;
+
+#[cfg(feature = "dev-stm32-dma2d")]
+#[cfg_attr(docsrs, doc(cfg(feature = "dev-stm32-dma2d")))]
+pub mod gpu2d;
 
 #[cfg(feature = "dev-stm32-dma")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-stm32-dma")))]
@@ -437,6 +447,10 @@ pub fn register_classes(registry: &mut crate::core::Registry) -> Result<()> {
     dma2d::register(registry)?;
     #[cfg(feature = "dev-stm32-dma2d")]
     jpeg::register(registry)?;
+    #[cfg(feature = "dev-stm32-dma2d")]
+    gfxmmu::register(registry)?;
+    #[cfg(feature = "dev-stm32-dma2d")]
+    gpu2d::register(registry)?;
     #[cfg(feature = "dev-stm32-dma")]
     mdma::register(registry)?;
     #[cfg(feature = "dev-stm32-ltdc")]
@@ -554,6 +568,10 @@ pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
     dma2d::bind(bindings)?;
     #[cfg(feature = "dev-stm32-dma2d")]
     jpeg::bind(bindings)?;
+    #[cfg(feature = "dev-stm32-dma2d")]
+    gfxmmu::bind(bindings)?;
+    #[cfg(feature = "dev-stm32-dma2d")]
+    gpu2d::bind(bindings)?;
     #[cfg(feature = "dev-stm32-dma")]
     mdma::bind(bindings)?;
     #[cfg(feature = "dev-stm32-ltdc")]
@@ -672,6 +690,10 @@ pub fn schemas() -> Vec<ClassSchema> {
     out.push(dma2d::schema());
     #[cfg(feature = "dev-stm32-dma2d")]
     out.push(jpeg::schema());
+    #[cfg(feature = "dev-stm32-dma2d")]
+    out.push(gfxmmu::schema());
+    #[cfg(feature = "dev-stm32-dma2d")]
+    out.push(gpu2d::schema());
     #[cfg(feature = "dev-stm32-dma")]
     out.push(mdma::schema());
     #[cfg(feature = "dev-stm32-ltdc")]

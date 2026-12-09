@@ -3,7 +3,10 @@
 //! One class, `st.gtzc`, for each of the U5's two instances (RM0456 Rev 7
 //! §5.3, Tables 28–30): `variant = "u5-gtzc1"` at `0x4003_2400` (TZSC, TZIC
 //! and MPCBB1–3, for SRAM1–3) and `variant = "u5-gtzc2"` at `0x4602_3000`
-//! (TZSC, TZIC and MPCBB4, for SRAM4). Each is three things:
+//! (TZSC, TZIC and MPCBB4, for SRAM4). An STM32U5F9/U5G9's GTZC1 is
+//! `variant = "u5g9-gtzc1"`: the same instance with the larger parts'
+//! securable peripherals and MPCBB1, 2, 3, 5 and 6 for SRAM1–3, SRAM5 and
+//! SRAM6 (its GTZC2 is `"u5-gtzc2"`). Each is three things:
 //!
 //! * the **TZSC**, the registers that say which securable peripheral is
 //!   Secure and which is privileged-only (`SECCFGRx`, `PRIVCFGRx`) and the
@@ -112,10 +115,15 @@
 //! Non-secure and flags only if it tried to move one whose peripheral is
 //! Secure.
 //!
-//! Only the bits a U575/U585 has are writable: the I2C5/I2C6/USART6, LTDC,
-//! GFXTIM, DSI, HSPI1, JPEG, GPU2D and GFXMMU positions of the larger parts
-//! read zero, as does everything about MPCBB5/6, and `CFGLOCKR2` (SRAM3's
-//! thirty-two super-blocks fit `CFGLOCKR1`).
+//! Only the bits the part has are writable. On `u5-gtzc1` (a U575/U585) the
+//! I2C5/I2C6/USART6, LTDC, GFXTIM, DSI, HSPI1, JPEG, GPU2D and GFXMMU
+//! positions of the larger parts read zero, as does everything about
+//! MPCBB5/6, and `CFGLOCKR2` (SRAM3's thirty-two super-blocks fit
+//! `CFGLOCKR1`). On `u5g9-gtzc1` they are all there, and SRAM1, SRAM3 and
+//! SRAM5 — forty-eight, fifty-two and fifty-two super-blocks — have
+//! `CFGLOCKR2` for the super-blocks past thirty-one. The TZSC's sixth
+//! watermark pair (`MPCWM6`, HSPI1's) is not: it reads zero, as HSPI1 is not
+//! modelled.
 //!
 //! # Reset
 //!
@@ -236,6 +244,7 @@ const MPCBB_BASE: u64 = 0x800;
 const MPCBB_STRIDE: u64 = 0x400;
 const MPCBB_CR: u64 = 0x000;
 const MPCBB_CFGLOCKR1: u64 = 0x010;
+const MPCBB_CFGLOCKR2: u64 = 0x014;
 const MPCBB_SECCFGR0: u64 = 0x100;
 const MPCBB_PRIVCFGR0: u64 = 0x200;
 /// `MPCBBz_CR.SRWILADIS`: Secure data accesses to Non-secure blocks allowed.
@@ -258,13 +267,19 @@ pub enum Variant {
     /// watermark registers, a TZIC of four registers, MPCBB1–3.
     U5Gtzc1,
     /// GTZC2 of an STM32U575/U585: TZSC with one `SECCFGR` (the APB3
-    /// peripherals), a TZIC of two registers, MPCBB4.
+    /// peripherals), a TZIC of two registers, MPCBB4. The STM32U5Fx/5Gx's
+    /// GTZC2 is the same instance.
     U5Gtzc2,
+    /// GTZC1 of an STM32U5F9/U5G9: GTZC1 with the larger parts' securable
+    /// peripherals (USART6, I2C5/I2C6, LTDC, DSI, GFXTIM, GPU2D, GFXMMU,
+    /// HSPI1, DCACHE2, JPEG) and MPCBB1, 2, 3, 5 and 6 over SRAM1 768 KiB,
+    /// SRAM2 64 KiB, SRAM3 832 KiB, SRAM5 832 KiB and SRAM6 512 KiB.
+    U5g9Gtzc1,
 }
 
 impl Variant {
     /// Every spelling a machine file may write.
-    pub const NAMES: &'static [&'static str] = &["u5-gtzc1", "u5-gtzc2"];
+    pub const NAMES: &'static [&'static str] = &["u5-gtzc1", "u5-gtzc2", "u5g9-gtzc1"];
 
     /// The spelling a machine file writes.
     #[must_use]
@@ -272,6 +287,7 @@ impl Variant {
         match self {
             Variant::U5Gtzc1 => "u5-gtzc1",
             Variant::U5Gtzc2 => "u5-gtzc2",
+            Variant::U5g9Gtzc1 => "u5g9-gtzc1",
         }
     }
 
@@ -279,6 +295,7 @@ impl Variant {
         match name {
             "u5-gtzc1" => Some(Variant::U5Gtzc1),
             "u5-gtzc2" => Some(Variant::U5Gtzc2),
+            "u5g9-gtzc1" => Some(Variant::U5g9Gtzc1),
             _ => None,
         }
     }
@@ -301,6 +318,11 @@ impl Variant {
             // SPI3 0, LPUART1 1, I2C3 2, LPTIM1 3, LPTIM3 4, LPTIM4 5, OPAMP 6,
             // COMP 7, ADC4 8, VREFBUF 9, DAC1 11, ADF1 12.
             Variant::U5Gtzc2 => [0x0000_1bff, 0, 0],
+            // The U5Fx/5Gx column: CFGR1 adds USART6 21, I2C5 22, I2C6 23;
+            // CFGR2 LTDC 9, DSI 10, GFXTIM 11; CFGR3 GPU2D 23, GFXMMU 24,
+            // GFXMMU_REG 25, HSPI1_REG 26, DCACHE2_REG 27, JPEG 28
+            // (`stm32u5g9xx.h`; RM0456 §5.6.2-§5.6.4).
+            Variant::U5g9Gtzc1 => [0x00ff_ffff, 0x0000_0fff, 0x1fff_ffff],
         }
     }
 
@@ -316,13 +338,16 @@ impl Variant {
             // IER2: SYSCFG 0, RTC 1, TAMP 2, PWR 3, RCC 4, LPDMA1 5, EXTI 6,
             // TZSC2 14, TZIC2 15, SRAM4 24, MPCBB4_REG 25 (§5.10.2).
             Variant::U5Gtzc2 => [tzsc[0], 0x0300_c07f, 0, 0],
+            // IER4 as GTZC1's, plus HSPI1_MEM 20, SRAM6 22, MPCBB6_REG 23,
+            // SRAM5 30, MPCBB5_REG 31 (`GTZC_CFGR4_*_Pos`).
+            Variant::U5g9Gtzc1 => [tzsc[0], tzsc[1], tzsc[2], 0xffdf_c01f],
         }
     }
 
     /// The TZIC flag for an illegal access to this instance's own TZSC.
     const fn tzsc_flag(self) -> Flag {
         match self {
-            Variant::U5Gtzc1 => Flag { reg: 3, bit: 14 },
+            Variant::U5Gtzc1 | Variant::U5g9Gtzc1 => Flag { reg: 3, bit: 14 },
             Variant::U5Gtzc2 => Flag { reg: 1, bit: 14 },
         }
     }
@@ -330,7 +355,7 @@ impl Variant {
     /// The TZIC flag for an illegal access to the TZIC itself.
     const fn tzic_flag(self) -> Flag {
         match self {
-            Variant::U5Gtzc1 => Flag { reg: 3, bit: 15 },
+            Variant::U5Gtzc1 | Variant::U5g9Gtzc1 => Flag { reg: 3, bit: 15 },
             Variant::U5Gtzc2 => Flag { reg: 1, bit: 15 },
         }
     }
@@ -338,20 +363,20 @@ impl Variant {
     /// How many `SECCFGR`s the TZSC has.
     const fn tzsc_regs(self) -> usize {
         match self {
-            Variant::U5Gtzc1 => 3,
+            Variant::U5Gtzc1 | Variant::U5g9Gtzc1 => 3,
             Variant::U5Gtzc2 => 1,
         }
     }
 
     /// Whether the TZSC has the watermark registers.
     const fn has_mpcwm(self) -> bool {
-        matches!(self, Variant::U5Gtzc1)
+        matches!(self, Variant::U5Gtzc1 | Variant::U5g9Gtzc1)
     }
 
     /// How many TZIC registers of each kind.
     const fn tzic_regs(self) -> usize {
         match self {
-            Variant::U5Gtzc1 => 4,
+            Variant::U5Gtzc1 | Variant::U5g9Gtzc1 => 4,
             Variant::U5Gtzc2 => 2,
         }
     }
@@ -362,6 +387,7 @@ impl Variant {
         match self {
             Variant::U5Gtzc1 => GTZC1_PORTS,
             Variant::U5Gtzc2 => GTZC2_PORTS,
+            Variant::U5g9Gtzc1 => GTZC1_U5G9_PORTS,
         }
     }
 
@@ -371,6 +397,7 @@ impl Variant {
         match self {
             Variant::U5Gtzc1 => GTZC1_SRAMS,
             Variant::U5Gtzc2 => GTZC2_SRAMS,
+            Variant::U5g9Gtzc1 => GTZC1_U5G9_SRAMS,
         }
     }
 }
@@ -400,6 +427,12 @@ pub struct Port {
     pub reg: u8,
     /// The bit.
     pub bit: u8,
+    /// The region of the linked object the gate forwards to: `""`, its own,
+    /// for every port but the GFXMMU's virtual buffers (`"vb"`).
+    pub region: &'static str,
+    /// How many bytes the gate decodes: [`PORT_BYTES`] for a register
+    /// block, 16 MiB for the GFXMMU's virtual buffers.
+    pub bytes: u64,
 }
 
 /// An SRAM behind an MPCBB.
@@ -440,7 +473,13 @@ impl Sram {
 }
 
 const fn port(name: &'static str, reg: u8, bit: u8) -> Port {
-    Port { name, reg, bit }
+    Port {
+        name,
+        reg,
+        bit,
+        region: "",
+        bytes: PORT_BYTES,
+    }
 }
 
 /// GTZC1's securable peripherals on a U575/U585: `GTZC_CFGR1..3_*_Pos`.
@@ -546,6 +585,123 @@ const GTZC2_SRAMS: &[Sram] = &[Sram {
     tzic_bit: 24,
 }];
 
+/// GTZC1's securable peripherals on a U5F9/U5G9: the U575/U585's, then the
+/// larger parts' (`GTZC_CFGR1..3_*_Pos` of `stm32u5g9xx.h`). `ltdc` is the
+/// `LTDCUSB` bit, which "is secure for the LTDC on STM32U59x/5Ax/5Fx/5Gx"
+/// (RM0456 §5.6.3). The GFXMMU has two: its registers (`GFXMMU_REG`, the
+/// `gfxmmu` port) and its virtual buffers (`GFXMMU`, `gfxmmu-vb`, which
+/// forwards to the linked object's `vb` region).
+const GTZC1_U5G9_PORTS: &[Port] = &[
+    port("tim2", 0, 0),
+    port("tim3", 0, 1),
+    port("tim4", 0, 2),
+    port("tim5", 0, 3),
+    port("tim6", 0, 4),
+    port("tim7", 0, 5),
+    port("wwdg", 0, 6),
+    port("iwdg", 0, 7),
+    port("spi2", 0, 8),
+    port("usart2", 0, 9),
+    port("usart3", 0, 10),
+    port("uart4", 0, 11),
+    port("uart5", 0, 12),
+    port("i2c1", 0, 13),
+    port("i2c2", 0, 14),
+    port("crs", 0, 15),
+    port("i2c4", 0, 16),
+    port("lptim2", 0, 17),
+    port("fdcan1", 0, 18),
+    port("ucpd1", 0, 19),
+    port("usart6", 0, 21),
+    port("i2c5", 0, 22),
+    port("i2c6", 0, 23),
+    port("tim1", 1, 0),
+    port("spi1", 1, 1),
+    port("tim8", 1, 2),
+    port("usart1", 1, 3),
+    port("tim15", 1, 4),
+    port("tim16", 1, 5),
+    port("tim17", 1, 6),
+    port("sai1", 1, 7),
+    port("sai2", 1, 8),
+    port("ltdc", 1, 9),
+    port("dsi", 1, 10),
+    port("gfxtim", 1, 11),
+    port("mdf1", 2, 0),
+    port("cordic", 2, 1),
+    port("fmac", 2, 2),
+    port("crc", 2, 3),
+    port("tsc", 2, 4),
+    port("dma2d", 2, 5),
+    port("icache", 2, 6),
+    port("dcache1", 2, 7),
+    port("adc12", 2, 8),
+    port("dcmi", 2, 9),
+    port("otg", 2, 10),
+    port("aes", 2, 11),
+    port("hash", 2, 12),
+    port("rng", 2, 13),
+    port("pka", 2, 14),
+    port("saes", 2, 15),
+    port("octospim", 2, 16),
+    port("sdmmc1", 2, 17),
+    port("sdmmc2", 2, 18),
+    port("fmc", 2, 19),
+    port("octospi1", 2, 20),
+    port("octospi2", 2, 21),
+    port("ramcfg", 2, 22),
+    port("gpu2d", 2, 23),
+    Port {
+        name: "gfxmmu-vb",
+        reg: 2,
+        bit: 24,
+        region: "vb",
+        bytes: 0x100_0000,
+    },
+    port("gfxmmu", 2, 25),
+    port("hspi1", 2, 26),
+    port("dcache2", 2, 27),
+    port("jpeg", 2, 28),
+];
+
+/// MPCBB1, 2, 3, 5 and 6 of a U5F9/U5G9, in register order (MPCBB5 at
+/// `0x1400`, MPCBB6 at `0x1800` within the instance: `GTZC_MPCBB5_BASE`,
+/// `GTZC_MPCBB6_BASE`). SRAM1 768 KiB, SRAM2 64 KiB, SRAM3 and SRAM5
+/// 832 KiB, SRAM6 512 KiB (`SRAMx_SIZE`); the flags are `TZIC_SR4` bits
+/// 24–31 and 22–23 (`GTZC_CFGR4_SRAMx_Pos`).
+const GTZC1_U5G9_SRAMS: &[Sram] = &[
+    Sram {
+        name: "sram1",
+        super_blocks: 48,
+        tzic_reg: 3,
+        tzic_bit: 24,
+    },
+    Sram {
+        name: "sram2",
+        super_blocks: 4,
+        tzic_reg: 3,
+        tzic_bit: 26,
+    },
+    Sram {
+        name: "sram3",
+        super_blocks: 52,
+        tzic_reg: 3,
+        tzic_bit: 28,
+    },
+    Sram {
+        name: "sram5",
+        super_blocks: 52,
+        tzic_reg: 3,
+        tzic_bit: 30,
+    },
+    Sram {
+        name: "sram6",
+        super_blocks: 32,
+        tzic_reg: 3,
+        tzic_bit: 22,
+    },
+];
+
 // ---------------------------------------------------------------------------
 // State
 // ---------------------------------------------------------------------------
@@ -554,7 +710,9 @@ const GTZC2_SRAMS: &[Sram] = &[Sram {
 #[derive(Debug)]
 struct Mpcbb {
     cr: AtomicU32,
-    cfglock: AtomicU32,
+    /// `CFGLOCKR1` and `CFGLOCKR2`: one bit per super-block. Only an SRAM of
+    /// more than thirty-two super-blocks has the second.
+    cfglock: [AtomicU32; 2],
     sec: Box<[AtomicU32]>,
     privc: Box<[AtomicU32]>,
 }
@@ -564,7 +722,7 @@ impl Mpcbb {
         let words = sram.super_blocks as usize;
         Mpcbb {
             cr: AtomicU32::new(0),
-            cfglock: AtomicU32::new(0),
+            cfglock: [AtomicU32::new(0), AtomicU32::new(0)],
             sec: (0..words).map(|_| AtomicU32::new(0)).collect(),
             privc: (0..words).map(|_| AtomicU32::new(0)).collect(),
         }
@@ -572,19 +730,35 @@ impl Mpcbb {
 
     fn reset(&self, tzen: bool) {
         self.cr.store(0, Ordering::Relaxed);
-        self.cfglock.store(0, Ordering::Relaxed);
+        for w in &self.cfglock {
+            w.store(0, Ordering::Relaxed);
+        }
         let fill = if tzen { u32::MAX } else { 0 };
         for w in self.sec.iter().chain(self.privc.iter()) {
             w.store(fill, Ordering::Relaxed);
         }
     }
 
-    /// `CFGLOCKR1`'s writable bits: one per super-block.
-    fn lock_mask(&self) -> u32 {
-        match self.sec.len() {
-            n if n >= 32 => u32::MAX,
-            n => (1u32 << n) - 1,
+    /// `CFGLOCKRn`'s writable bits (`n` 0 for `CFGLOCKR1`): one per
+    /// super-block.
+    fn lock_mask(&self, n: usize) -> u32 {
+        match self.sec.len().saturating_sub(32 * n) {
+            0 => 0,
+            k if k >= 32 => u32::MAX,
+            k => (1u32 << k) - 1,
         }
+    }
+
+    /// Whether super-block `x` is locked (`SPLCKx`).
+    fn locked(&self, x: usize) -> bool {
+        self.cfglock[x / 32].load(Ordering::Relaxed) & (1 << (x % 32)) != 0
+    }
+
+    /// Whether the SRAM has a `CFGLOCKR2`: more than thirty-two
+    /// super-blocks. Its snapshot carries the second word only then, so a
+    /// U575/U585 snapshot keeps its encoding.
+    fn has_cfglock2(&self) -> bool {
+        self.sec.len() > 32
     }
 }
 
@@ -871,8 +1045,13 @@ impl Shared {
                         m.cr.load(Ordering::Relaxed)
                     }),
                     MPCBB_CFGLOCKR1 => self.secure_privileged(attrs, sram.register_flag(), || {
-                        m.cfglock.load(Ordering::Relaxed)
+                        m.cfglock[0].load(Ordering::Relaxed)
                     }),
+                    MPCBB_CFGLOCKR2 if m.has_cfglock2() => {
+                        self.secure_privileged(attrs, sram.register_flag(), || {
+                            m.cfglock[1].load(Ordering::Relaxed)
+                        })
+                    }
                     r if (MPCBB_SECCFGR0..MPCBB_SECCFGR0 + 4 * words).contains(&r) => {
                         m.sec[((r - MPCBB_SECCFGR0) / 4) as usize].load(Ordering::Relaxed)
                     }
@@ -1047,11 +1226,15 @@ impl Shared {
                         }
                         None
                     }
-                    MPCBB_CFGLOCKR1 => {
+                    MPCBB_CFGLOCKR1 | MPCBB_CFGLOCKR2 => {
+                        let n = ((r - MPCBB_CFGLOCKR1) / 4) as usize;
+                        if n == 1 && !m.has_cfglock2() {
+                            return None;
+                        }
                         if let Err(flag) = sp(sram.register_flag()) {
                             return flag;
                         }
-                        m.cfglock.fetch_or(value & m.lock_mask(), Ordering::Relaxed);
+                        m.cfglock[n].fetch_or(value & m.lock_mask(n), Ordering::Relaxed);
                         None
                     }
                     r if (MPCBB_SECCFGR0..MPCBB_SECCFGR0 + 4 * words).contains(&r) => {
@@ -1062,7 +1245,7 @@ impl Shared {
                         if !secure {
                             return Some(sram.register_flag());
                         }
-                        if m.cfglock.load(Ordering::Relaxed) & (1 << x) != 0 {
+                        if m.locked(x) {
                             return None;
                         }
                         let mut writable = u32::MAX;
@@ -1075,7 +1258,7 @@ impl Shared {
                     }
                     r if (MPCBB_PRIVCFGR0..MPCBB_PRIVCFGR0 + 4 * words).contains(&r) => {
                         let x = ((r - MPCBB_PRIVCFGR0) / 4) as usize;
-                        if !privileged || m.cfglock.load(Ordering::Relaxed) & (1 << x) != 0 {
+                        if !privileged || m.locked(x) {
                             return None;
                         }
                         let old = m.privc[x].load(Ordering::Relaxed);
@@ -1268,6 +1451,11 @@ impl MemOps for Gate {
 
     fn constraints(&self) -> AccessConstraints {
         match self.kind {
+            // Memory behind a peripheral gate — the GFXMMU's virtual
+            // buffers — is memory to its masters: an LTDC line in one read.
+            GateKind::Port(i) if !self.shared.variant.ports()[i].region.is_empty() => {
+                AccessConstraints::ANY
+            }
             // A peripheral's own rules apply behind the gate.
             GateKind::Port(_) => AccessConstraints::IO,
             // Memory: any width, and the loader's bulk writes.
@@ -1317,7 +1505,7 @@ impl Gtzc {
             if props.contains(other) && !has_link(variant, other) {
                 return Err(Error::Property(format!(
                     "st.gtzc: `{other}` is not behind {} (variant \"{}\")",
-                    if variant == Variant::U5Gtzc1 {
+                    if variant != Variant::U5Gtzc2 {
                         "GTZC1"
                     } else {
                         "GTZC2"
@@ -1349,7 +1537,7 @@ impl Gtzc {
             .chain((0..variant.srams().len()).map(GateKind::Sram));
         for kind in kinds {
             let (name, len) = match kind {
-                GateKind::Port(i) => (variant.ports()[i].name, PORT_BYTES),
+                GateKind::Port(i) => (variant.ports()[i].name, variant.ports()[i].bytes),
                 GateKind::Sram(i) => (variant.srams()[i].name, variant.srams()[i].bytes()),
             };
             let gate = Arc::new(Gate {
@@ -1420,9 +1608,8 @@ impl Gtzc {
                 };
                 if region.len() < sram.bytes() {
                     return Err(Error::Property(format!(
-                        "st.gtzc: `{name}` is {:#x} bytes; MPCBB{} guards {:#x}",
+                        "st.gtzc: `{name}` is {:#x} bytes; its MPCBB guards {:#x}",
                         region.len(),
-                        i + 1,
                         sram.bytes()
                     )));
                 }
@@ -1464,13 +1651,88 @@ impl Gtzc {
 
 /// Every link property `st.gtzc` knows, across both instances.
 const ALL_LINKS: &[&str] = &[
-    "tim2", "tim3", "tim4", "tim5", "tim6", "tim7", "wwdg", "iwdg", "spi2", "usart2", "usart3",
-    "uart4", "uart5", "i2c1", "i2c2", "crs", "i2c4", "lptim2", "fdcan1", "ucpd1", "tim1", "spi1",
-    "tim8", "usart1", "tim15", "tim16", "tim17", "sai1", "sai2", "mdf1", "cordic", "fmac", "crc",
-    "tsc", "dma2d", "icache", "dcache1", "adc12", "dcmi", "otg", "aes", "hash", "rng", "pka",
-    "saes", "octospim", "sdmmc1", "sdmmc2", "fmc", "octospi1", "octospi2", "ramcfg", "spi3",
-    "lpuart1", "i2c3", "lptim1", "lptim3", "lptim4", "opamp", "comp", "adc4", "vrefbuf", "dac1",
-    "adf1", "sram1", "sram2", "sram3", "sram4",
+    "tim2",
+    "tim3",
+    "tim4",
+    "tim5",
+    "tim6",
+    "tim7",
+    "wwdg",
+    "iwdg",
+    "spi2",
+    "usart2",
+    "usart3",
+    "uart4",
+    "uart5",
+    "i2c1",
+    "i2c2",
+    "crs",
+    "i2c4",
+    "lptim2",
+    "fdcan1",
+    "ucpd1",
+    "tim1",
+    "spi1",
+    "tim8",
+    "usart1",
+    "tim15",
+    "tim16",
+    "tim17",
+    "sai1",
+    "sai2",
+    "mdf1",
+    "cordic",
+    "fmac",
+    "crc",
+    "tsc",
+    "dma2d",
+    "icache",
+    "dcache1",
+    "adc12",
+    "dcmi",
+    "otg",
+    "aes",
+    "hash",
+    "rng",
+    "pka",
+    "saes",
+    "octospim",
+    "sdmmc1",
+    "sdmmc2",
+    "fmc",
+    "octospi1",
+    "octospi2",
+    "ramcfg",
+    "spi3",
+    "lpuart1",
+    "i2c3",
+    "lptim1",
+    "lptim3",
+    "lptim4",
+    "opamp",
+    "comp",
+    "adc4",
+    "vrefbuf",
+    "dac1",
+    "adf1",
+    "sram1",
+    "sram2",
+    "sram3",
+    "sram4",
+    "usart6",
+    "i2c5",
+    "i2c6",
+    "ltdc",
+    "dsi",
+    "gfxtim",
+    "gpu2d",
+    "gfxmmu-vb",
+    "gfxmmu",
+    "hspi1",
+    "dcache2",
+    "jpeg",
+    "sram5",
+    "sram6",
 ];
 
 fn has_link(variant: Variant, name: &str) -> bool {
@@ -1507,7 +1769,10 @@ impl Device for Gtzc {
         }
         for m in &s.mpcbb {
             w.write_u32(m.cr.load(Ordering::Relaxed))?;
-            w.write_u32(m.cfglock.load(Ordering::Relaxed))?;
+            w.write_u32(m.cfglock[0].load(Ordering::Relaxed))?;
+            if m.has_cfglock2() {
+                w.write_u32(m.cfglock[1].load(Ordering::Relaxed))?;
+            }
             for word in m.sec.iter().chain(m.privc.iter()) {
                 w.write_u32(word.load(Ordering::Relaxed))?;
             }
@@ -1529,7 +1794,7 @@ impl Device for Gtzc {
             + s.sr.len()
             + s.mpcbb
                 .iter()
-                .map(|m| 2 + m.sec.len() + m.privc.len())
+                .map(|m| 2 + usize::from(m.has_cfglock2()) + m.sec.len() + m.privc.len())
                 .sum::<usize>();
         for _ in 0..count {
             words.push(r.read_u32()?);
@@ -1551,7 +1816,10 @@ impl Device for Gtzc {
             }
             for m in &s.mpcbb {
                 m.cr.store(next(), Ordering::Relaxed);
-                m.cfglock.store(next(), Ordering::Relaxed);
+                m.cfglock[0].store(next(), Ordering::Relaxed);
+                if m.has_cfglock2() {
+                    m.cfglock[1].store(next(), Ordering::Relaxed);
+                }
                 for word in m.sec.iter().chain(m.privc.iter()) {
                     word.store(next(), Ordering::Relaxed);
                 }
@@ -1600,7 +1868,12 @@ impl Instance for Gtzc {
             let Some(link) = link else {
                 continue;
             };
-            let region = ctx.region(link, "")?;
+            let within = variant
+                .ports()
+                .iter()
+                .find(|p| p.name == name)
+                .map_or("", |p| p.region);
+            let region = ctx.region(link, within)?;
             self.attach(name, &region).map_err(|e| Error::Config {
                 at: ctx.path().to_string(),
                 message: e.to_string(),
@@ -1628,8 +1901,9 @@ macro_rules! links {
                 name: "variant",
                 kind: ValueKind::Str,
                 required: true,
-                summary: "which instance: \"u5-gtzc1\" (TZSC, TZIC, MPCBB1-3) or \"u5-gtzc2\" \
-                          (TZSC, TZIC, MPCBB4)",
+                summary: "which instance: \"u5-gtzc1\" (TZSC, TZIC, MPCBB1-3), \"u5-gtzc2\" \
+                          (TZSC, TZIC, MPCBB4) or \"u5g9-gtzc1\" (a U5F9/U5G9's GTZC1: \
+                          MPCBB1-3, 5 and 6)",
             },
             PropertySpec {
                 name: "tzen",
@@ -1650,14 +1924,89 @@ macro_rules! links {
     };
 }
 
-static PROPERTIES: [PropertySpec; 70] = links!(
-    "tim2", "tim3", "tim4", "tim5", "tim6", "tim7", "wwdg", "iwdg", "spi2", "usart2", "usart3",
-    "uart4", "uart5", "i2c1", "i2c2", "crs", "i2c4", "lptim2", "fdcan1", "ucpd1", "tim1", "spi1",
-    "tim8", "usart1", "tim15", "tim16", "tim17", "sai1", "sai2", "mdf1", "cordic", "fmac", "crc",
-    "tsc", "dma2d", "icache", "dcache1", "adc12", "dcmi", "otg", "aes", "hash", "rng", "pka",
-    "saes", "octospim", "sdmmc1", "sdmmc2", "fmc", "octospi1", "octospi2", "ramcfg", "spi3",
-    "lpuart1", "i2c3", "lptim1", "lptim3", "lptim4", "opamp", "comp", "adc4", "vrefbuf", "dac1",
-    "adf1", "sram1", "sram2", "sram3", "sram4",
+static PROPERTIES: [PropertySpec; 84] = links!(
+    "tim2",
+    "tim3",
+    "tim4",
+    "tim5",
+    "tim6",
+    "tim7",
+    "wwdg",
+    "iwdg",
+    "spi2",
+    "usart2",
+    "usart3",
+    "uart4",
+    "uart5",
+    "i2c1",
+    "i2c2",
+    "crs",
+    "i2c4",
+    "lptim2",
+    "fdcan1",
+    "ucpd1",
+    "tim1",
+    "spi1",
+    "tim8",
+    "usart1",
+    "tim15",
+    "tim16",
+    "tim17",
+    "sai1",
+    "sai2",
+    "mdf1",
+    "cordic",
+    "fmac",
+    "crc",
+    "tsc",
+    "dma2d",
+    "icache",
+    "dcache1",
+    "adc12",
+    "dcmi",
+    "otg",
+    "aes",
+    "hash",
+    "rng",
+    "pka",
+    "saes",
+    "octospim",
+    "sdmmc1",
+    "sdmmc2",
+    "fmc",
+    "octospi1",
+    "octospi2",
+    "ramcfg",
+    "spi3",
+    "lpuart1",
+    "i2c3",
+    "lptim1",
+    "lptim3",
+    "lptim4",
+    "opamp",
+    "comp",
+    "adc4",
+    "vrefbuf",
+    "dac1",
+    "adf1",
+    "sram1",
+    "sram2",
+    "sram3",
+    "sram4",
+    "usart6",
+    "i2c5",
+    "i2c6",
+    "ltdc",
+    "dsi",
+    "gfxtim",
+    "gpu2d",
+    "gfxmmu-vb",
+    "gfxmmu",
+    "hspi1",
+    "dcache2",
+    "jpeg",
+    "sram5",
+    "sram6",
 );
 
 /// The `st.gtzc` device class.

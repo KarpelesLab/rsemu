@@ -334,8 +334,13 @@
 //!   U5 with TrustZone", below. The OEM key registers are write-only and
 //!   their `OEMxLOCK` flags never set.
 //! * **Geometry.** Always two banks of `size / 2` (1 MiB each on a 2 MiB
-//!   U575/U585, 512 KiB on a 1 MiB U575), 8 KiB pages, `PNB[6:0]` counting
-//!   within the bank `BKER` names (RM0456 §7.3.1). `SWAP_BANK` is stored and
+//!   U575/U585, 512 KiB on a 1 MiB U575, 2 MiB on a 4 MiB U5G9), 8 KiB
+//!   pages, `PNB[6:0]` counting within the bank `BKER` names (RM0456
+//!   §7.3.1). A 4 MiB part's banks have 256 pages, so there every page field
+//!   is eight bits — `PNB[7:0]`, the watermarks' and the `WRP` areas' start
+//!   and end — and the "no area" factory value is a start of `0xFF`
+//!   (`stm32u5g9xx.h`'s `FLASH_NSCR_PNB_Msk`, `FLASH_SECWM1R1_*_Msk`,
+//!   `FLASH_WRP1AR_*_Msk`). `SWAP_BANK` is stored and
 //!   does not swap the banks' addresses.
 //! * **Quad-word programming** (RM0456 §7.3.7). Four 32-bit stores into one
 //!   aligned 16-byte quad-word are collected in a write buffer and committed
@@ -400,8 +405,8 @@
 //! Secure when `SECWMx_PSTRT` ≤ *n* ≤ `SECWMx_PEND` in `SECWMxR1` (none when
 //! the start is above the end), read from the live register as the `WRP`
 //! areas are. A part leaves the factory with `TZEN` set and both watermarks
-//! `0`…`0x7F`, every page Secure, and that is what `tzen = true` gives. A
-//! set programs and erases only the pages of its own world — the Secure set,
+//! `0`…`0x7F` (`0xFF` on a 4 MiB part), every page Secure, and that is what
+//! `tzen = true` gives. A set programs and erases only the pages of its own world — the Secure set,
 //! with `SECCR.INV`, only the Non-secure ones instead — so a Non-secure
 //! program or erase of a Secure page, or a Secure one of a Non-secure page,
 //! is refused with `WRPERR` in that set's status register, and a bank erase
@@ -1074,6 +1079,12 @@ const U5_SR_WDW: u32 = 1 << 17;
 const U5_CR_BWR: u32 = 1 << 14;
 /// U5 `NSCR.PNB[6:0]`, at bit 3.
 const U5_CR_PNB: u32 = 0x7f << 3;
+/// `NSCR.PNB[7]` on a 4 MiB part, whose banks have 256 pages (RM0456 §7.3.1;
+/// `FLASH_NSCR_PNB_Msk` is `0xFF << 3` in `stm32u5g9xx.h`).
+const U5_CR_PNB7: u32 = 1 << 10;
+/// The extra top bit of every 8-bit page field on a 4 MiB part: the
+/// watermarks' and the `WRP` areas' start (bit 7) and end (bit 23) pages.
+const U5_PAGE_FIELDS7: u32 = 0x0080_0080;
 /// U5 `OPTR.TZEN`: fixed by the board's `tzen` property, never by a write.
 const U5_OPTR_TZEN: u32 = 1 << 31;
 /// U5 `SECCR.INV`: the Secure register set programs and erases the
@@ -1082,6 +1093,8 @@ const U5_SECCR_INV: u32 = 1 << 29;
 /// U5 `SECWMxR1` on a `TZEN = 1` part from the factory: `SECWMx_PSTRT` = 0,
 /// `SECWMx_PEND` = 0x7F, every page of the bank Secure.
 const U5_SECWM_ALL_SECURE: u32 = 0x007f_0000;
+/// The same on a 4 MiB part, whose `SECWMx_PEND` is eight bits: 0xFF.
+const U5_SECWM_ALL_SECURE_4M: u32 = 0x00ff_0000;
 /// U5 `OPTR` bits a write may change: everything defined but `TZEN`
 /// (bit 11 is reserved).
 const U5_OPTR_WRITABLE: u32 = 0x7fff_f7ff;
@@ -1669,6 +1682,13 @@ impl State {
 }
 
 /// The default option-byte storage for a variant.
+/// Whether a U5 array of `size` bytes has 256-page banks — a 4 MiB part, an
+/// STM32U59x/5Ax/5Fx/5Gx — and so eight-bit page fields where a 2 MiB
+/// U575/U585 has seven (`stm32u5g9xx.h` against `stm32u585xx.h`).
+const fn u5_wide(size: u64) -> bool {
+    size / 2 / U5_PAGE > 128
+}
+
 fn default_option_bytes(variant: Variant) -> [u32; OPT_WORDS] {
     let mut out = [0u32; OPT_WORDS];
     match variant {
@@ -2676,6 +2696,31 @@ impl Shared {
         }
     }
 
+    /// A U5 page field's mask: `0x7F`, or `0xFF` on a 4 MiB part.
+    fn u5_page_field(&self) -> u32 {
+        if u5_wide(self.size) { 0xff } else { 0x7f }
+    }
+
+    /// The extra page-field bits of a 4 MiB part's option registers, or none.
+    fn u5_wide_fields(&self) -> u32 {
+        if u5_wide(self.size) {
+            U5_PAGE_FIELDS7
+        } else {
+            0
+        }
+    }
+
+    /// `NSCR.PNB[7]`, on a 4 MiB part only.
+    fn u5_pnb7(&self) -> u32 {
+        if u5_wide(self.size) { U5_CR_PNB7 } else { 0 }
+    }
+
+    /// The bits of `NSCR`/`SECCR` that `LOCK` protects, `PNB[7]` included
+    /// where the part has it.
+    fn u5_cr_operation(&self) -> u32 {
+        U5_CR_OPERATION | self.u5_pnb7()
+    }
+
     /// `WRPxAR`/`WRPxBR` on a U5: two inclusive page ranges per bank in
     /// `PSTRT[6:0]`/`PEND[22:16]`, disabled when the start page is above the
     /// end page (RM0456 §7.6, `FLASH_WRP1AR`).
@@ -2689,7 +2734,8 @@ impl Shared {
             (U5_WRP2BR, 1),
         ] {
             let value = state.word(reg);
-            let (strt, stop) = (u64::from(value & 0x7f), u64::from((value >> 16) & 0x7f));
+            let field = self.u5_page_field();
+            let (strt, stop) = (u64::from(value & field), u64::from((value >> 16) & field));
             if strt > stop {
                 continue;
             }
@@ -3422,7 +3468,8 @@ impl Shared {
         };
         let page = within / self.page;
         let value = state.word(reg);
-        let (strt, end) = (u64::from(value & 0x7f), u64::from((value >> 16) & 0x7f));
+        let field = self.u5_page_field();
+        let (strt, end) = (u64::from(value & field), u64::from((value >> 16) & field));
         strt <= end && (strt..=end).contains(&page)
     }
 
@@ -3939,9 +3986,9 @@ impl Shared {
             U5_OPTR => U5_OPTR_WRITABLE,
             U5_NSBOOTADD0R | U5_NSBOOTADD1R => U5_BOOTADD_MASK,
             U5_SECBOOTADD0R => U5_BOOTADD_MASK | U5_BOOT_LOCK,
-            U5_SECWM1R1 | U5_SECWM2R1 => U5_SECWM_R1_MASK,
-            U5_SECWM1R2 | U5_SECWM2R2 => U5_SECWM_R2_MASK,
-            _ => U5_WRP_MASK,
+            U5_SECWM1R1 | U5_SECWM2R1 => U5_SECWM_R1_MASK | self.u5_wide_fields(),
+            U5_SECWM1R2 | U5_SECWM2R2 => U5_SECWM_R2_MASK | (self.u5_wide_fields() & 0x00ff_0000),
+            _ => U5_WRP_MASK | self.u5_wide_fields(),
         };
         let mut new = (old & !mask) | (value & mask);
         if matches!(offset, U5_WRP1AR | U5_WRP1BR | U5_WRP2AR | U5_WRP2BR) {
@@ -3967,7 +4014,8 @@ impl Shared {
         // RM0456 describes them as two independent set-only bits.
         let mut next = before;
         if !locked {
-            next = (next & !U5_CR_OPERATION) | (value & U5_CR_OPERATION);
+            let operation = self.u5_cr_operation();
+            next = (next & !operation) | (value & operation);
         }
         next = (next & !(CR_EOPIE | CR_ERRIE)) | (value & (CR_EOPIE | CR_ERRIE));
         next |= value & (CR_LOCK | L4_CR_OPTLOCK);
@@ -3998,7 +4046,7 @@ impl Shared {
     fn write_seccr_u5(&self, state: &mut State, value: u32) {
         let before = state.word(U5_SECCR);
         let locked = before & CR_LOCK != 0;
-        let operation = U5_CR_OPERATION | U5_SECCR_INV;
+        let operation = self.u5_cr_operation() | U5_SECCR_INV;
         let mut next = before;
         if !locked {
             next = (next & !operation) | (value & operation);
@@ -4088,7 +4136,7 @@ impl Shared {
         } else if value & L4_CR_MER2 != 0 {
             Some((bank_len, bank_len))
         } else if value & L4_CR_PER != 0 {
-            let pnb = u64::from((value & U5_CR_PNB) >> 3);
+            let pnb = u64::from((value & (U5_CR_PNB | self.u5_pnb7())) >> 3);
             let within = pnb * self.page;
             let bank = if value & L4_CR_BKER != 0 { bank_len } else { 0 };
             (within + self.page <= bank_len).then_some((bank + within, self.page))
@@ -4898,9 +4946,9 @@ impl Flash {
                 "a flash of {size} byte(s) is larger than this host's address space"
             )));
         }
-        if variant.is_u5() && (!size.is_multiple_of(2 * U5_PAGE) || size / 2 / U5_PAGE > 128) {
+        if variant.is_u5() && (!size.is_multiple_of(2 * U5_PAGE) || size / 2 / U5_PAGE > 256) {
             return Err(config(format!(
-                "a U5 array is two banks of up to 128 8 KiB pages (RM0456 §7.3.1), and {size} \
+                "a U5 array is two banks of up to 256 8 KiB pages (RM0456 §7.3.1), and {size} \
                  byte(s) is not"
             )));
         }
@@ -4936,6 +4984,25 @@ impl Flash {
         }
 
         let mut stored = default_option_bytes(variant);
+        if variant.is_u5() && u5_wide(size) {
+            // A 4 MiB part's page fields are eight bits, so "no area" (start
+            // above end) is a start of 0xFF rather than 0x7F.
+            for offset in [
+                U5_SECWM1R1,
+                U5_WRP1AR,
+                U5_WRP1BR,
+                U5_SECWM2R1,
+                U5_WRP2AR,
+                U5_WRP2BR,
+            ] {
+                let slot = variant
+                    .option_words()
+                    .iter()
+                    .position(|&o| o == offset)
+                    .expect("a U5 option word");
+                stored[slot] |= 0xff;
+            }
+        }
         if let Some(optr) = optr {
             stored[0] = u32::try_from(optr).map_err(|_| {
                 config(format!(
@@ -5041,7 +5108,11 @@ impl Flash {
                     .iter()
                     .position(|&o| o == offset)
                     .expect("SECWMxR1 is a U5 option word");
-                stored[slot] = U5_SECWM_ALL_SECURE;
+                stored[slot] = if u5_wide(size) {
+                    U5_SECWM_ALL_SECURE_4M
+                } else {
+                    U5_SECWM_ALL_SECURE
+                };
             }
         }
 

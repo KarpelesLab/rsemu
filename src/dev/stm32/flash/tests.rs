@@ -1920,10 +1920,14 @@ fn a_u5_comes_out_of_reset_locked_with_tzen_clear_and_rdp_level_0() {
         .with("size", Value::Uint(U5_SIZE))
         .with("pcrop1sr", Value::Uint(0));
     assert!(Flash::new(&props).is_err());
-    // 4 MiB would be 256 pages a bank, past `PNB[6:0]`.
+    // 4 MiB is 256 pages a bank, a U5G9's `PNB[7:0]`; 8 MiB is past it.
     let props = Props::new()
         .with("variant", Value::Str(String::from("u5")))
         .with("size", Value::Uint(2 * U5_SIZE));
+    assert!(Flash::new(&props).is_ok());
+    let props = Props::new()
+        .with("variant", Value::Str(String::from("u5")))
+        .with("size", Value::Uint(4 * U5_SIZE));
     assert!(Flash::new(&props).is_err());
 }
 
@@ -2100,6 +2104,39 @@ fn a_u5_page_erase_takes_8_kib_of_the_bank_bker_names() {
         .poke(U5_NSCR, L4_CR_PER | (64 << 3) | CR_STRT)
         .unwrap();
     assert_eq!(sr(&small) & SR_PGSERR, SR_PGSERR);
+}
+
+#[test]
+fn a_4_mib_u5_counts_256_pages_a_bank_in_eight_bit_page_fields() {
+    // `stm32u5g9xx.h`: `FLASH_NSCR_PNB_Msk` is 0xFF << 3, the watermark and
+    // WRP page fields 0xFF.
+    let size = 2 * U5_SIZE;
+    let flash = build(Variant::U5, size, None);
+    flash
+        .load_image(0, &alloc::vec![0u8; size as usize])
+        .unwrap();
+    unlock(&flash);
+    flash
+        .poke(U5_NSCR, L4_CR_PER | L4_CR_BKER | (200 << 3) | CR_STRT)
+        .unwrap();
+    settle(&flash);
+    assert_eq!(sr(&flash) & SR_PGSERR, 0);
+    let page = (size / 2 + 200 * U5_PAGE) as usize;
+    let contents = flash.contents();
+    assert!(contents[page..page + 8192].iter().all(|&b| b == 0xff));
+    assert_eq!(contents[page - 1], 0);
+    // The factory "no area": a start page of 0xFF above an end of 0.
+    assert_eq!(flash.peek(U5_WRP1AR), 0x8000_00ff);
+    assert_eq!(flash.peek(U5_SECWM2R1), 0x0000_00ff);
+    // With TZEN, every page of both banks is Secure: 0..=0xFF.
+    let tz = Flash::new(
+        &Props::new()
+            .with("variant", Value::Str(String::from("u5")))
+            .with("size", Value::Uint(size))
+            .with("tzen", Value::Bool(true)),
+    )
+    .expect("a 4 MiB TrustZone U5");
+    assert_eq!(tz.peek(U5_SECWM1R1), 0x00ff_0000);
 }
 
 #[test]
