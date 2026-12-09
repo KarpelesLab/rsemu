@@ -509,3 +509,167 @@ fn a_usb_frame_interval_write_lands_where_the_core_made_it() {
         );
     }
 }
+
+/// Thumb halfwords, from the encodings in the ARMv7-M Architecture Reference
+/// Manual (DDI 0403, A7.7).
+struct Thumb(Vec<u8>);
+
+impl Thumb {
+    fn op(&mut self, halfwords: &[u16]) {
+        for h in halfwords {
+            self.0.extend_from_slice(&h.to_le_bytes());
+        }
+    }
+
+    /// `movw rd, #lo16` then `movt rd, #hi16` (T3 and T1, A7.7.76/A7.7.79).
+    fn mov32(&mut self, rd: u16, value: u32) {
+        for (op, imm) in [(0xf240u16, value & 0xffff), (0xf2c0, value >> 16)] {
+            let imm = imm as u16;
+            self.op(&[
+                op | (imm >> 11 & 1) << 10 | imm >> 12,
+                (imm >> 8 & 7) << 12 | rd << 8 | (imm & 0xff),
+            ]);
+        }
+    }
+
+    /// `ldr rt, [rn, #off]` (T1, A7.7.42).
+    fn ldr(&mut self, rt: u16, rn: u16, off: u16) {
+        self.op(&[0x6800 | (off / 4) << 6 | rn << 3 | rt]);
+    }
+
+    /// `str rt, [rn, #off]` (T1, A7.7.158).
+    fn str(&mut self, rt: u16, rn: u16, off: u16) {
+        self.op(&[0x6000 | (off / 4) << 6 | rn << 3 | rt]);
+    }
+
+    /// `subs r2, #1 ; bne .-2`, `trips` times round.
+    fn burn(&mut self, trips: u32) {
+        self.mov32(2, trips);
+        self.op(&[0x3a01, 0xd1fd]);
+    }
+}
+
+/// Turn the OTG clock on, set `HFIR` to [`SOF_FRIVL`], then take the clock
+/// away for `gap` trips of a burn loop and give it back, reading `HFNUM`
+/// before, straight after and [`GATE_SPAN`] clocks after:
+///
+/// ```text
+///         r4 = OTG_FS, r6 = RESULT, r1 = RCC_AHB2ENR, r3 = OTG_HFIR
+///         ldr  r0, [r1] ; r2 = 1 << 12 ; orrs r0, r2
+///         str  r0, [r1]           @ OTGFSEN set
+///         mov  r7, r0 ; bics r7, r2
+///         r2 = 1100 ; str r2, [r3] @ FRIVL
+///         <burn 300>
+///         ldr  r5, [r3, #4]       @ HFNUM before the gap
+///         str  r5, [r6, #0]
+///         <burn 543>              @ past the frames at 1 100 and 2 200
+///         str  r7, [r1]           @ OTGFSEN clear: frames stop
+///         <burn gap>
+///         str  r0, [r1]           @ OTGFSEN set: frames go on
+///         ldr  r5, [r3, #4]       @ HFNUM straight after
+///         str  r5, [r6, #4]
+///         <burn 600>
+///         ldr  r5, [r3, #4]       @ HFNUM at the end
+///         str  r5, [r6, #8]
+///         movs r5, #1 ; str r5, [r6, #12]
+///         b    .
+/// ```
+fn gate_loop(gap: u32) -> Vec<u8> {
+    let mut t = Thumb(vec![0x00, 0x80, 0x01, 0x20, 0x09, 0x00, 0x00, 0x08]);
+    t.mov32(4, OTG_FS as u32);
+    t.mov32(6, RESULT as u32);
+    t.mov32(1, RCC_AHB2ENR as u32);
+    t.mov32(3, (OTG_FS + 0x404) as u32);
+    t.ldr(0, 1, 0);
+    t.mov32(2, 1 << 12);
+    t.op(&[0x4310]); // orrs r0, r2
+    t.str(0, 1, 0);
+    t.op(&[0x4607, 0x4397]); // mov r7, r0 ; bics r7, r2
+    t.mov32(2, SOF_FRIVL as u32);
+    t.str(2, 3, 0);
+    t.burn(300);
+    t.ldr(5, 3, 4);
+    t.str(5, 6, 0);
+    t.burn(543);
+    t.str(7, 1, 0);
+    t.burn(gap);
+    t.str(0, 1, 0);
+    t.ldr(5, 3, 4);
+    t.str(5, 6, 4);
+    t.burn(600);
+    t.ldr(5, 3, 4);
+    t.str(5, 6, 8);
+    t.op(&[0x2501]); // movs r5, #1
+    t.str(5, 6, 12);
+    t.op(&[0xe7fe]); // b .
+    t.0
+}
+
+/// Core clocks between [`gate_loop`]'s last two `HFNUM` reads: 600 trips of
+/// a four-clock burn loop, its `movw`/`movt` and the `str` before it.
+const GATE_SPAN: u64 = 2_404;
+
+/// `(FRNUM, FTREM)` out of an `OTG_HFNUM` value (RM0351 §47.15.25).
+fn hfnum(value: u64) -> (u64, u64) {
+    (value & 0xffff, value >> 16)
+}
+
+/// The OTG block's clock gate stops and restarts its frames on the
+/// instructions that write `RCC_AHB2ENR.OTGFSEN`, at every quantum, with a
+/// DMA channel enabled as without one.
+///
+/// RM0351 §6.4.17: "Bit 12 OTGFSEN: OTG full speed clock enable ... 0: USB
+/// OTG full speed clock disabled 1: USB OTG full speed clock enabled". With
+/// the clock away no frame starts, so `FRNUM` — "This field increments when
+/// a new SOF is transmitted on the USB" (§47.15.25) — counts only the frames
+/// that began while the block was clocked. This model's frames fall on the
+/// multiples of `FRIVL` from the block's tick zero (`usb.dwc2`'s *Time*), a
+/// PHY clock is a core clock here, and so, for each length of the gap:
+///
+/// * before it, the block is 125 clocks into its first frame: `FRNUM` 0,
+///   `FTREM` 975;
+/// * straight after it, `FRNUM` is 2, the frames at 1 100 and 2 200 that
+///   began before the clock went away, and none of those the gap spans;
+/// * a gap 25 trips (100 clocks) longer reads `FTREM` 100 lower then;
+/// * [`GATE_SPAN`] clocks later `FRNUM` has counted the multiples of 1 100
+///   crossed in between, and `FTREM` is that much further on.
+///
+/// Gaps from 1 300 to 1 600 trips put the returning edge at every phase of
+/// a five-microsecond round. The gate arrives on a wire from `st.rcc`, which
+/// carries no requester. The block took neither edge before it
+/// (`Dwc2::reach_input`): at the millisecond quantum a gap read as clocked,
+/// four frames after the gap where there are two. Then with a channel enabled
+/// (`st.dma` shares the core's crystal) catch-up alone takes the block to
+/// where the round began, and at the millisecond quantum it still read six:
+/// `LazyHandle::input_tick` places each edge where the store stands.
+#[test]
+fn the_usb_clock_gate_stops_frames_at_the_instruction_that_moved_it() {
+    let mut first_ftrem = None;
+    for (step, gap) in (1_300..=1_600).step_by(25).enumerate() {
+        for dma in [false, true] {
+            for quantum in QUANTA_NS {
+                let what = format!("gap {gap}, quantum {quantum} ns, DMA channel enabled: {dma}");
+                let mut m = boot(&gate_loop(gap), quantum, dma);
+                run_to(&mut m, 1);
+                assert_eq!(rd(&m, RESULT + 12), 1, "the program finished: {what}");
+                assert_eq!(hfnum(rd(&m, RESULT)), (0, 975), "before the gap: {what}");
+                let (frnum, ftrem) = hfnum(rd(&m, RESULT + 4));
+                assert_eq!(frnum, 2, "frames straight after the gap: {what}");
+                let first = *first_ftrem.get_or_insert(ftrem);
+                assert_eq!(
+                    (first + SOF_FRIVL - ftrem) % SOF_FRIVL,
+                    100 * step as u64 % SOF_FRIVL,
+                    "FTREM straight after the gap ({ftrem}; {first} at the first): {what}"
+                );
+                let into = SOF_FRIVL - ftrem;
+                let crossed = (into + GATE_SPAN) / SOF_FRIVL;
+                let left = SOF_FRIVL - (into + GATE_SPAN) % SOF_FRIVL;
+                assert_eq!(
+                    hfnum(rd(&m, RESULT + 8)),
+                    (frnum + crossed, left),
+                    "{GATE_SPAN} clocks after the gap: {what}"
+                );
+            }
+        }
+    }
+}

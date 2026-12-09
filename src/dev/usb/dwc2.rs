@@ -204,7 +204,9 @@
 //! and counts nothing, `reset`'s rising edge puts the register file back —
 //! and are spelled out again in [`gate`] rather than imported, because that
 //! module lives behind the `dev-stm32-*` features and this controller is not
-//! an ST part.
+//! an ST part. The block is brought to each edge of either pin before the
+//! level changes, at the instruction that wrote the clock controller, so the
+//! frames stop and go on there ([`Dwc2::reach_input`]).
 //!
 //! # Sources
 //!
@@ -1914,6 +1916,39 @@ impl Dwc2 {
     /// its clock. A gated block counts nothing ([`gate`]).
     fn ticking(&self, state: &State) -> bool {
         Dwc2::running(state) && self.gate.live()
+    }
+
+    /// Bring the block to where a level a wire is delivering was driven,
+    /// before the level changes what its ticks mean. Called by [`gate`],
+    /// with no lock held, on an edge of `enable` or `reset`.
+    ///
+    /// A gated block counts no frames, so the ticks before the edge have to
+    /// be counted by the level they had: left to the next access, a clock
+    /// taken away lost every frame since the block was last looked at, and
+    /// one given back counted the frames it was away — at a millisecond
+    /// quantum, whether or not anything shares the core's crystal.
+    ///
+    /// Catch-up alone stops short on a crystal the core shares (a DMA
+    /// channel enabled): the block stands where the round began
+    /// (`Scheduler::arm_live_cursors`, *Not on a shared crystal*). The wire
+    /// from the clock controller carries no requester for
+    /// [`LazyHandle::writer_tick`], so the edge is placed by
+    /// [`LazyHandle::input_tick`], the position of the runnable inside its
+    /// `run` call — the concession [`Dwc2::sync_for`] makes for an access.
+    /// The catch-up is a guest one, which also notes the block as reached,
+    /// so the core that wrote the clock controller looks at the block's
+    /// next frame again after the instruction ([`LazyHandle::event_moved`]).
+    pub(crate) fn reach_input(&self) {
+        let handle = self.lazy.lock().clone();
+        let Some(handle) = handle else {
+            return;
+        };
+        if handle.sync(AccessKind::Guest).is_err() {
+            // Catch-up is already running further up the stack: the edge
+            // is taken where the block stands, as an access would be.
+            return;
+        }
+        self.advance_to(handle.input_tick());
     }
 
     /// The gate moved: tell the scheduler whether there is a frame to wait

@@ -151,6 +151,17 @@ impl WireSink for GatePin {
         };
         // The clock controller drives these after its own critical section,
         // so taking the register lock here is in order.
+        let gate = owner.clock_gate();
+        let edge = match self.which {
+            Input::Enable => gate.clocked() != high,
+            Input::Reset => gate.in_reset() != high,
+        };
+        if edge {
+            // Not for a level that changes nothing — a board's first drive
+            // of a pin it drew, the clock controller republishing every gate
+            // after a load.
+            owner.reach_input();
+        }
         match self.which {
             Input::Enable => owner.clock_gate().set_enable(high),
             Input::Reset => {
