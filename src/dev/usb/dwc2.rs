@@ -206,7 +206,7 @@
 //! module lives behind the `dev-stm32-*` features and this controller is not
 //! an ST part. The block is brought to each edge of either pin before the
 //! level changes, at the instruction that wrote the clock controller, so the
-//! frames stop and go on there ([`Dwc2::reach_input`]).
+//! frames stop and go on there (`Dwc2::reach_input`).
 //!
 //! # Sources
 //!

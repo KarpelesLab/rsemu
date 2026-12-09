@@ -2314,7 +2314,7 @@ impl Device for Stm32SpiH7 {
     /// event moves only through a register access or an input pin, both of
     /// which catch the block up through its handle first, a crowded round
     /// (which the scheduler marks), or a new delivery decision
-    /// ([`Shared::redecide`], which says so). An idle SPI is then no longer
+    /// (`Shared::redecide`, which says so). An idle SPI is then no longer
     /// caught up at every round's close: a board has six (#219).
     fn quiet_between_events(&self) -> bool {
         true
