@@ -592,6 +592,13 @@ impl Gated for Registers {
         &self.gate
     }
 
+    /// `WWDGEN` about to move: the ticks before the edge are counted by the
+    /// level they had, and the event [`Registers::next_event_tick`] reports
+    /// appears or vanishes with it (`Gated::gate_edge`).
+    fn gate_edge(&self) {
+        self.sync_marked();
+    }
+
     // `gate_reset` keeps its default, which does nothing: this class declares
     // no `reset` pin — the name belongs to the watchdog's own output — so
     // nothing can drive the edge that would call it. The module documentation
@@ -929,6 +936,16 @@ impl Device for Wwdg {
         // (`Registers::sync`).
         handle.read_at_readers();
         self.regs.lazy.attach(handle);
+    }
+
+    /// Yes (#219). Short of its next event — the early wakeup, the reset —
+    /// a catch-up counts down and drives nothing, and the count carries
+    /// across any cut of the walk. The event moves only through a register
+    /// access (caught up and settled through the link), the debug freeze
+    /// (`set_frozen`) or `WWDGEN` ([`Registers::gate_edge`]), both caught
+    /// up and noted first.
+    fn quiet_between_events(&self) -> bool {
+        true
     }
 }
 

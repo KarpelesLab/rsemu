@@ -737,18 +737,12 @@ impl Gated for Registers {
         self.refresh_irq();
     }
 
-    fn gate_enable(&self, high: bool) {
-        if self.gate.clocked() == high {
-            // Not an edge: a board's first drive of the pin, or RCC
-            // republishing every gate after a load.
-            self.gate.set_enable(high);
-            return;
-        }
-        // The ticks before the edge are counted by the level they had. With
-        // no event published the block can stand well behind the edge, and
-        // caught up after it would count those ticks under the new level.
+    /// The ticks before an edge of either level are counted by the level
+    /// they had. With no event published the block can stand well behind
+    /// the edge, and caught up after it would count those ticks under the
+    /// new level; a reset also drops the word that may be the next event.
+    fn gate_edge(&self) {
         self.lazy.sync_marked(self.tick.load(Ordering::Relaxed));
-        self.gate.set_enable(high);
     }
 }
 
@@ -1009,8 +1003,15 @@ impl Rng {
     #[doc(hidden)]
     pub fn set_eager_events(&self, on: bool) {
         self.regs.eager.store(on, Ordering::Relaxed);
-        let state = self.regs.state.lock();
-        self.regs.publish(&state);
+        {
+            let state = self.regs.state.lock();
+            self.regs.publish(&state);
+        }
+        // The event may have appeared or gone, and nothing reached the block
+        // through its link to say so (`Device::quiet_between_events`).
+        if let Some(handle) = self.regs.lazy.handle() {
+            handle.event_moved();
+        }
     }
 
     /// Take the interrupt output.
@@ -1169,6 +1170,19 @@ impl Device for Rng {
         // (`Registers::sync`).
         handle.read_at_readers();
         self.regs.lazy.attach(handle);
+    }
+
+    /// Yes (#219). Short of its next event a catch-up moves the tick and, at
+    /// most, lands a word nobody needed at its instant — `DRDY` set with the
+    /// interrupt off, which only a read sees, and a read catches the block
+    /// up first. A word lands on its own tick however the walk is cut, and
+    /// a gated stretch slides the deadline by what it crossed, which adds
+    /// up. The event moves only through a register access (caught up and
+    /// settled through the link), a gate edge or the reset line (both
+    /// caught up and noted first), or [`Rng::set_eager_events`], which
+    /// says so.
+    fn quiet_between_events(&self) -> bool {
+        true
     }
 }
 

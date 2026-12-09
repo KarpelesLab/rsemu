@@ -1731,6 +1731,10 @@ impl Registers {
 
     /// RCC asserted `BDCR.BDRST`: the whole backup domain goes.
     fn backup_reset(&self) {
+        // Caught up, and noted as reached, first: the reset moves the next
+        // event, and the write that asserted the line was to `st.rcc`
+        // (`Device::quiet_between_events`).
+        self.lazy.sync_marked(self.tick.load(Ordering::Relaxed));
         let out = {
             let mut state = self.state.lock();
             let tick = state.tick;
@@ -2617,6 +2621,18 @@ impl Device for Rtc {
         // (`Registers::sync`).
         handle.read_at_readers();
         self.regs.lazy.attach(handle);
+    }
+
+    /// Yes (#219). Short of its next event — a second edge, an armed
+    /// sub-second alarm, the wakeup timer, a pending shadow or `INITF` —
+    /// a catch-up moves the prescalers and drives the outputs to the levels
+    /// they already had; the prescalers carry across any cut of the walk.
+    /// The event moves only through a register access (caught up and
+    /// settled through the link), `RTCEN` and the timestamp input (both
+    /// caught up and settled the same way) or `BDRST` (caught up and noted
+    /// first). `RTCAPBEN` gates the register block and not the counter.
+    fn quiet_between_events(&self) -> bool {
+        true
     }
 }
 

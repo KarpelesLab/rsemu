@@ -1658,6 +1658,16 @@ impl Device for Sysboot {
     fn attach_lazy(&self, handle: LazyHandle) {
         *self.shared.lazy.lock() = Some(handle);
     }
+
+    /// Yes (#219). The one event is a Go's hand-over to the jumped-to code;
+    /// short of it a catch-up moves the tick and nothing else. A Go is armed
+    /// by the host's I²C read of the last answer byte, which says so
+    /// (`LazyHandle::event_moved`), placed where the domain stands rather
+    /// than where the device was last caught up. `BOOT0` is a level read at
+    /// reset.
+    fn quiet_between_events(&self) -> bool {
+        true
+    }
 }
 
 /// The machine layer's half: the flash it programs and the space it reads.

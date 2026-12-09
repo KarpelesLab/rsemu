@@ -672,6 +672,13 @@ impl Gated for Shared {
         &self.gate
     }
 
+    /// Either level about to move: the ticks before the edge count by the
+    /// level they had, and a reset drops the work whose end is the next
+    /// event (`Gated::gate_edge`).
+    fn gate_edge(&self) {
+        self.lazy.sync_marked(self.tick.load(Ordering::Relaxed));
+    }
+
     fn gate_reset(&self) {
         self.reset_state();
     }
@@ -681,8 +688,7 @@ impl Gated for Shared {
             self.gate.set_enable(high);
             return;
         }
-        // The ticks before the edge count by the level they had.
-        self.lazy.sync_marked(self.tick.load(Ordering::Relaxed));
+        // Caught up by `gate_edge`, before the level moved.
         self.gate.set_enable(high);
         {
             let st = self.state.lock();
@@ -958,6 +964,17 @@ impl Device for Jpeg {
 
     fn attach_lazy(&self, handle: LazyHandle) {
         self.shared.lazy.attach(handle);
+    }
+
+    /// Yes (#219). The next event is where the credit pays for the next
+    /// piece of work — a header, an MCU — and short of it a catch-up only
+    /// banks ticks: the FIFOs, flags and the six request outputs move when
+    /// a piece is done or when the MDMA or the core reaches the registers,
+    /// and banked credit adds up however the walk is cut. The event moves
+    /// only through a register access (caught up and settled through the
+    /// link) or a gate edge (caught up and noted first, `Gated::gate_edge`).
+    fn quiet_between_events(&self) -> bool {
+        true
     }
 }
 

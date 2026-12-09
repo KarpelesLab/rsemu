@@ -1592,8 +1592,17 @@ impl Shared {
     fn redecide(&self) {
         self.delivery.store(DELIVERY_UNKNOWN, Ordering::Relaxed);
         self.decide();
-        let mut state = self.state.lock();
-        self.publish(&mut state);
+        {
+            let mut state = self.state.lock();
+            self.publish(&mut state);
+        }
+        // The event may have moved with the delivery, and nothing reached
+        // the peripheral through its handle to say so
+        // (`Device::quiet_between_events`).
+        let handle = self.lazy.lock().clone();
+        if let Some(handle) = handle {
+            handle.event_moved();
+        }
     }
 
     /// Decide how a wired frame's edges reach the nets, if that is not
@@ -2381,6 +2390,14 @@ impl Shared {
 impl Gated for Shared {
     fn clock_gate(&self) -> &ClockGate {
         &self.gate
+    }
+
+    /// `RCC_xxRSTR` falling as well as rising: the block is deaf while the
+    /// line stands, so the edges before it moves go by the state they had
+    /// (`Gated::gate_edge`). The other edges are caught up below as well,
+    /// which then finds nothing left to do.
+    fn gate_edge(&self) {
+        self.catch_up_now();
     }
 
     /// Catch up first, so the ticks before the bit moved are clocked or not
@@ -3343,6 +3360,20 @@ impl Device for Stm32Spi {
         // turns in (`Shared::scheduled_event`).
         handle.mirror_crowded(Arc::clone(&self.shared.crowded));
         *self.shared.lazy.lock() = Some(handle);
+    }
+
+    /// Yes (#219), on the H7 block's terms (`stm32.spi-h7`). Short of its
+    /// next event a catch-up moves only the peripheral's own tick — but for
+    /// a frame's edges on a link delivering frames whole, which may fall
+    /// due unwatched by definition (module docs, *Frame-level delivery*)
+    /// and which every part's own pins catch up before they act. An edge or
+    /// a frame end lands on its own tick however the walk is cut. The event
+    /// moves only through a register access or `nss-in` (both caught up
+    /// through the handle first), a gate edge (likewise), a crowded round
+    /// (which the scheduler marks) or a new delivery decision
+    /// ([`Shared::redecide`], which says so).
+    fn quiet_between_events(&self) -> bool {
+        true
     }
 }
 

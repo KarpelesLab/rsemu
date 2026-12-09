@@ -3745,6 +3745,22 @@ impl Device for Dwc2Controller {
     fn attach_lazy(&self, handle: LazyHandle) {
         self.core.attach_lazy(handle);
     }
+
+    /// Yes (#219). The next event is the next frame boundary of a host that
+    /// is running, or the next delayed effect of the device half; short of
+    /// it a catch-up moves the tick and nothing else, and both land on their
+    /// own ticks however the walk is cut — a frame boundary is a multiple of
+    /// the frame length, not a count from the last catch-up. The event
+    /// moves only through a register access (caught up through the handle,
+    /// [`Dwc2::sync_for`]), a gate edge (caught up and noted first,
+    /// [`Dwc2::reach_input`], then republished), or the controller's own
+    /// frames. The far side of the bus reaches the device half with
+    /// transfers, resets and SOFs, which move flags, FIFOs and `irq` and
+    /// take back delayed effects at most — never a new one, so never an
+    /// event a round's close would have to look for.
+    fn quiet_between_events(&self) -> bool {
+        true
+    }
 }
 
 /// A `space =`, when there is one, is what buffer DMA masters.

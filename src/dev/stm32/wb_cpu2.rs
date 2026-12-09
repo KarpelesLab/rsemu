@@ -1274,6 +1274,20 @@ impl Shared {
         self.wake.fetch_min(at, Ordering::Relaxed);
     }
 
+    /// [`Shared::wake_at`] for an edge on an input pin: the wake is a new
+    /// event, and nothing reached CPU2 through its handle to say so
+    /// (`Device::quiet_between_events`). The note is atomics only, which is
+    /// what an IPCC inside its own register write needs.
+    fn wake_from_pin(&self, at: u64) {
+        let was = self.wake.fetch_min(at, Ordering::Relaxed);
+        if at < was {
+            let handle = self.lazy.lock().clone();
+            if let Some(handle) = handle {
+                handle.event_moved();
+            }
+        }
+    }
+
     fn set_boot(&self, high: bool) {
         let was = self.boot_level.swap(high, Ordering::Relaxed);
         if high && !was {
@@ -1281,7 +1295,7 @@ impl Shared {
             self.boot_provisional.store(false, Ordering::Relaxed);
             let now = self.now();
             self.boot_rise.fetch_min(now, Ordering::Relaxed);
-            self.wake_at(now);
+            self.wake_from_pin(now);
         } else if !high && was && self.boot_provisional.swap(false, Ordering::Relaxed) {
             // The level the reset saw was the previous boot's `C2BOOT`, and
             // the PWR's reset has just cleared it: CPU2 stays held. The wake
@@ -1292,7 +1306,7 @@ impl Shared {
 
     fn ring(&self, high: bool) {
         if high {
-            self.wake_at(self.now().saturating_add(self.latency));
+            self.wake_from_pin(self.now().saturating_add(self.latency));
         }
     }
 
@@ -1778,6 +1792,16 @@ impl Device for WbCpu2 {
 
     fn attach_lazy(&self, handle: LazyHandle) {
         *self.shared.lazy.lock() = Some(handle);
+    }
+
+    /// Yes (#219). The event is the next service pass; short of it a
+    /// catch-up moves the tick and nothing else — the mailbox is read and
+    /// written, and the IPCC rung, only in a pass. A pass lands on its own
+    /// tick however the walk is cut. The event moves only through a pass
+    /// (which asks for the next), an IPCC or `C2BOOT` edge, which says so
+    /// (`Shared::wake_from_pin`), or a reset.
+    fn quiet_between_events(&self) -> bool {
+        true
     }
 }
 

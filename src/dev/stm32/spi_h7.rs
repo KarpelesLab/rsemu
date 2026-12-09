@@ -1690,6 +1690,14 @@ impl Gated for Shared {
         &self.gate
     }
 
+    /// `RCC_xxRSTR` falling as well as rising: the block is deaf while the
+    /// line stands, so the edges before it moves go by the state they had
+    /// (`Gated::gate_edge`). The other edges are caught up below as well,
+    /// which then finds nothing left to do.
+    fn gate_edge(&self) {
+        self.catch_up_now();
+    }
+
     fn gate_enable(&self, high: bool) {
         self.catch_up_now();
         self.gate.set_enable(high);

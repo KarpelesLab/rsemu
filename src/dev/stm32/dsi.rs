@@ -866,6 +866,12 @@ impl Gated for Shared {
         &self.gate
     }
 
+    /// Either level about to move: the deadlines before the edge are met
+    /// by the level they had, and a reset clears them (`Gated::gate_edge`).
+    fn gate_edge(&self) {
+        self.lazy.sync_marked(self.tick.load(Ordering::Relaxed));
+    }
+
     fn gate_reset(&self) {
         self.reset_state();
     }
@@ -875,7 +881,7 @@ impl Gated for Shared {
             self.gate.set_enable(high);
             return;
         }
-        self.lazy.sync_marked(self.tick.load(Ordering::Relaxed));
+        // Caught up by `gate_edge`, before the level moved.
         self.gate.set_enable(high);
         {
             let st = self.state.lock();
@@ -1154,6 +1160,17 @@ impl Device for Dsi {
 
     fn attach_lazy(&self, handle: LazyHandle) {
         self.shared.lazy.attach(handle);
+    }
+
+    /// Yes (#219). The events are the regulator and PLL locking and a
+    /// command-mode refresh ending; short of them a catch-up moves the tick
+    /// and nothing else, and each lands on its own tick however the walk is
+    /// cut. A video-mode panel reads the pixel source itself. The event
+    /// moves only through a register access (caught up and settled through
+    /// the link) or a gate edge (caught up and noted first,
+    /// `Gated::gate_edge`, then republished).
+    fn quiet_between_events(&self) -> bool {
+        true
     }
 }
 

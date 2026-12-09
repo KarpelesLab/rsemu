@@ -1445,6 +1445,16 @@ impl Device for FlashH7 {
     fn attach_lazy(&self, handle: LazyHandle) {
         self.shared.lazy.attach(handle);
     }
+
+    /// Yes (#219). Short of an operation's end a catch-up moves the tick and
+    /// nothing else — `irq` is re-driven to the level every state change
+    /// already drove it to, which a wire does not deliver — and an end lands
+    /// on its own tick however the walk is cut. The ends move only through
+    /// a register access or a store into the array, both caught up and
+    /// settled through the link. No clock gate, no input pin.
+    fn quiet_between_events(&self) -> bool {
+        true
+    }
 }
 
 fn save_op(w: &mut ChunkWriter<'_>, op: Op) -> Result<()> {

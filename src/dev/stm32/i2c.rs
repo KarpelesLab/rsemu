@@ -1487,9 +1487,37 @@ impl Shared {
     }
 }
 
+impl Shared {
+    /// Catch up, and note the controller as reached, before an input that is
+    /// not a register access moves it: the ticks before the input go by the
+    /// state they had, and the controller's next event may move with it.
+    fn catch_up_now(&self) {
+        let handle = self.lazy.lock().clone();
+        if let Some(handle) = handle {
+            let _ = handle.sync(AccessKind::Guest);
+        }
+    }
+}
+
 impl Gated for Shared {
     fn clock_gate(&self) -> &ClockGate {
         &self.gate
+    }
+
+    /// Either level about to move: the half periods before the edge go by
+    /// the level they had, and the transfer in flight — whose next edge is
+    /// the next event — may stop, resume or be dropped (`Gated::gate_edge`).
+    fn gate_edge(&self) {
+        self.catch_up_now();
+    }
+
+    /// `I2CxEN` moved. Then the stretch is looked at again: a block with no
+    /// clock holds no SCL down, and that release waited for the next
+    /// catch-up before — which on a controller a round's close passes by
+    /// (`Device::quiet_between_events`) may be any number of rounds later.
+    fn gate_enable(&self, high: bool) {
+        self.gate.set_enable(high);
+        self.refresh_stretch();
     }
 
     fn gate_reset(&self) {
@@ -2315,6 +2343,18 @@ impl Device for Stm32I2c {
         // edge this controller arms mid-round (`LazySlot::places_writes_for`).
         handle.read_at_readers();
         *self.shared.lazy.lock() = Some(handle);
+    }
+
+    /// Yes (#219), on `st.i2c-v2`'s terms: the next event is the next SCL
+    /// half period of a transfer in flight, and short of it a catch-up moves
+    /// the tick and nothing else — the stretch it looks at again was already
+    /// where every register access and gate edge left it, and the slave
+    /// face's acknowledges, flags and stalls happen on the bus's own edges.
+    /// The event moves only through a register access (caught up through the
+    /// handle), a gate edge (caught up and noted first, `Gated::gate_edge`)
+    /// or the controller's own half periods.
+    fn quiet_between_events(&self) -> bool {
+        true
     }
 }
 

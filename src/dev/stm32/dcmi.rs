@@ -638,6 +638,30 @@ impl Gated for Shared {
         &self.gate
     }
 
+    /// Either level about to move: caught up through the handle, which
+    /// notes the interface as reached, so that what fell due before the
+    /// edge is raised under the level it had (`Gated::gate_edge`) and a
+    /// reset's new event is looked at.
+    fn gate_edge(&self) {
+        if self.advancing.load(Ordering::Relaxed) {
+            return;
+        }
+        let handle = self.lazy.lock().clone();
+        if let Some(handle) = handle {
+            let _ = handle.sync(AccessKind::Guest);
+        }
+    }
+
+    /// `DCMIEN` moved: `irq` and `dma` read low without a clock
+    /// ([`Shared::drive_outputs`]) and from the flags with one, so they
+    /// follow the level now — not at the next catch-up, which on an
+    /// interface a round's close passes by
+    /// (`Device::quiet_between_events`) may be any number of rounds later.
+    fn gate_enable(&self, high: bool) {
+        self.gate.set_enable(high);
+        self.drive_outputs(false);
+    }
+
     fn gate_reset(&self) {
         {
             let mut s = self.state.lock();
@@ -1540,6 +1564,20 @@ impl Device for Dcmi {
         // So that an access is applied where its maker stands.
         handle.read_at_readers();
         *self.shared.lazy.lock() = Some(handle);
+    }
+
+    /// Yes (#219). Short of its next boundary a catch-up raises only what
+    /// nothing is waiting for — a line end with its interrupt off, words
+    /// into a FIFO a controller serves on demand — and drives `irq` and
+    /// `dma` to the levels they had, since anything that would move either
+    /// is a boundary ([`Shared::next_boundary`]). A boundary lands on its
+    /// own tick however the walk is cut. The event moves only through a
+    /// register access (caught up through the handle, and said so on the
+    /// way out), a `DR` beat of the controller it asked to serve (inside
+    /// its own catch-up or that access), or a gate edge (caught up and
+    /// noted first, `Gated::gate_edge`).
+    fn quiet_between_events(&self) -> bool {
+        true
     }
 }
 

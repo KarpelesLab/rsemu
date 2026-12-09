@@ -967,6 +967,15 @@ impl Gated for Shared {
         &self.gate
     }
 
+    /// Either level about to move: what crosses DAT before the edge goes by
+    /// the level it had, and a reset drops the transfer whose next word is
+    /// the next event (`Gated::gate_edge`).
+    fn gate_edge(&self) {
+        if self.clocked {
+            self.lazy.sync_marked(self.tick.load(Ordering::Relaxed));
+        }
+    }
+
     fn gate_reset(&self) {
         // `RCC_APB2RSTR.SDIORST`: the register block, the FIFO and the DPSM go
         // back to their reset values and the two outputs follow. The **card**
@@ -987,10 +996,13 @@ impl Gated for Shared {
             self.gate.set_enable(high);
             return;
         }
-        // The ticks before the edge are counted by the level they had: caught
-        // up after it, a paced transfer would count them under the new one.
-        self.lazy.sync_marked(self.tick.load(Ordering::Relaxed));
+        // Caught up by `gate_edge`, before the level moved. Both outputs
+        // read low without a clock and from the flags with one, so they
+        // follow the level now rather than at the next catch-up — which on a
+        // block a round's close passes by (`Device::quiet_between_events`)
+        // may be any number of rounds later.
         self.gate.set_enable(high);
+        self.refresh_outputs();
     }
 }
 
@@ -1881,6 +1893,19 @@ impl Device for Sdio {
         // So that an access can be placed where its maker stands.
         handle.read_at_readers();
         self.shared.lazy.attach(handle);
+    }
+
+    /// Yes (#219), on `stm32.sdmmc`'s terms. A catch-up lands the words a
+    /// paced transfer has reached into the FIFO, which only a read sees (and
+    /// a read catches the block up first); anything the interrupt or the DMA
+    /// request waits on is an event ([`Shared::publish`]), so both outputs
+    /// are driven to the levels they had. Each word and block end lands on
+    /// its own instant however the walk is cut, and a gated stretch slides
+    /// the phase by what it crossed. The event moves only through a
+    /// register access (caught up and settled through the link) or a gate
+    /// edge (caught up and noted first, `Gated::gate_edge`).
+    fn quiet_between_events(&self) -> bool {
+        true
     }
 }
 

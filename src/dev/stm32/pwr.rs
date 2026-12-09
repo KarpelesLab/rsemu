@@ -1034,6 +1034,12 @@ impl Gated for Registers {
         &self.gate
     }
 
+    /// A gated stretch slides the deadlines, so a gate edge is where that
+    /// starts or stops, and a reset clears them (`Gated::gate_edge`).
+    fn gate_edge(&self) {
+        self.lazy.sync_marked(self.tick.load(Ordering::Relaxed));
+    }
+
     fn gate_reset(&self) {
         // `RCC_APB1RSTR.PWRRST`: the register file and the three transition
         // deadlines go back to their reset values, and `dbp` is republished
@@ -2114,6 +2120,17 @@ impl Device for Pwr {
 
     fn attach_lazy(&self, handle: LazyHandle) {
         self.regs.lazy.attach(handle);
+    }
+
+    /// Yes (#219). Short of a deadline a catch-up moves the tick and, while
+    /// the gate is shut, slides the deadlines by what it crossed: no pin, no
+    /// interrupt, nothing outside, and two catch-ups add up to one. The
+    /// deadlines move only through a register access (caught up and settled
+    /// through the link), a gate edge or the reset line (both caught up and
+    /// noted first, [`Registers::gate_edge`]); a WB's input pins change
+    /// the mode and the wake latches, which no deadline depends on.
+    fn quiet_between_events(&self) -> bool {
+        true
     }
 }
 

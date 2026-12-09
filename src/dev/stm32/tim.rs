@@ -3353,11 +3353,33 @@ impl Device for Tim {
     fn attach_lazy(&self, handle: LazyHandle) {
         Tim::attach_lazy(self, handle);
     }
+
+    /// Yes (#219). Short of its next event a catch-up moves the counter, the
+    /// prescaler's phase and — when nothing outside can see them
+    /// ([`Shared::visible`]) — the flags and `OCxREF`: no wired pin, no
+    /// interrupt, no DMA request and no `TRGO` moves, because any of those
+    /// makes every update and match an event. The counter arithmetic is
+    /// exact, so a walk cut anywhere lands where one walk does. The event
+    /// moves only through a register access (the timer's own or a DMA
+    /// burst's, caught up and settled through the link), an input pin
+    /// (`ti`, `etr`, `itr`), `TIMxEN` or `TIMxRST`, each of which catches
+    /// the timer up and notes it first.
+    fn quiet_between_events(&self) -> bool {
+        true
+    }
 }
 
 impl Gated for Shared {
     fn clock_gate(&self) -> &ClockGate {
         &self.gate
+    }
+
+    /// Either level about to move, caught up and noted where the writer
+    /// stands, as [`Gated::gate_enable`] below explains for `TIMxEN`: a
+    /// reset moves the next event too, and the write that pulled `TIMxRST`
+    /// was to `st.rcc` (`Device::quiet_between_events`).
+    fn gate_edge(&self) {
+        self.sync_input();
     }
 
     fn gate_reset(&self) {

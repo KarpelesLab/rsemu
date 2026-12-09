@@ -298,6 +298,13 @@ impl Gated for Registers {
         &self.gate
     }
 
+    /// Either level about to move: a gated stretch slides the deadlines,
+    /// so an edge is where that starts or stops, and a reset clears them
+    /// (`Gated::gate_edge`).
+    fn gate_edge(&self) {
+        self.lazy.sync_marked(self.tick.load(Ordering::Relaxed));
+    }
+
     fn gate_reset(&self) {
         {
             let mut state = self.state.lock();
@@ -692,6 +699,16 @@ impl Device for Icache {
 
     fn attach_lazy(&self, handle: LazyHandle) {
         self.regs.lazy.attach(handle);
+    }
+
+    /// Yes (#219). Short of an invalidation's or a command's end a
+    /// catch-up moves the tick (and, gated, slides the deadlines by what it
+    /// crossed), driving `irq` to the level every state change already
+    /// drove it to. The deadlines move only through a register access
+    /// (caught up and settled through the link) or a gate edge (caught up
+    /// and noted first, `Gated::gate_edge`).
+    fn quiet_between_events(&self) -> bool {
+        true
     }
 }
 

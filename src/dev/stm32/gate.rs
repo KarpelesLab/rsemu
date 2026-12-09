@@ -87,7 +87,15 @@
 //! Making that uniform wants a device to act on the `enable` pin's edge,
 //! which [`Gated::gate_enable`] now offers: [`tim`](super::tim) takes it,
 //! because a counter has to be brought to the edge before the level
-//! changes what its ticks mean. No device drops its outputs there yet.
+//! changes what its ticks mean. [`sdio`](super::sdio),
+//! [`sdmmc`](super::sdmmc) and [`dcmi`](super::dcmi) re-drive theirs there,
+//! low without the clock and from the flags with it, because a device a
+//! round's close may pass by (`Device::quiet_between_events`) is otherwise
+//! not looked at again until something reaches it.
+//!
+//! Every lazily advanced device that asks the gate how to advance is also
+//! caught up *before* either level moves ([`Gated::gate_edge`]): the ticks
+//! before the edge go by the level they had.
 //!
 //! # Why the level is not serialized
 //!
@@ -224,6 +232,24 @@ pub trait Gated: Send + Sync {
     fn gate_enable(&self, high: bool) {
         self.clock_gate().set_enable(high);
     }
+
+    /// One of the two levels is about to change — `enable` either way, or
+    /// `reset` either way — and [`gate_enable`](Gated::gate_enable) or
+    /// [`gate_reset`](Gated::gate_reset), if either, comes next.
+    ///
+    /// Called with no lock held, before the level is recorded, and not for a
+    /// delivery that changes neither level (a board's first drive, `st.rcc`
+    /// republishing every gate after a load). The default does nothing. A
+    /// lazily advanced device that asks the gate how to advance catches
+    /// itself up here and notes itself reached (`LazyLink::sync_marked`):
+    /// the ticks before the edge go by the level they had, and its next
+    /// event may move with the level — through a write to `st.rcc`, which
+    /// no access of the device's own notes. Left to its next catch-up, the
+    /// whole span since it was last caught up would go by the new level, and
+    /// a device a round's close may pass by
+    /// (`Device::quiet_between_events`) is caught up any number of rounds
+    /// later.
+    fn gate_edge(&self) {}
 }
 
 /// Which of the two gate inputs a pin is.
@@ -263,6 +289,14 @@ impl WireSink for GatePin {
         let Some(owner) = self.owner.upgrade() else {
             return;
         };
+        let gate = owner.clock_gate();
+        let moves = match self.which {
+            Input::Enable => gate.clocked() != high,
+            Input::Reset => gate.in_reset() != high,
+        };
+        if moves {
+            owner.gate_edge();
+        }
         match self.which {
             Input::Enable => owner.gate_enable(high),
             Input::Reset => {

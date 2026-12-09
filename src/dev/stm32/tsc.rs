@@ -788,6 +788,13 @@ impl Gated for Registers {
         &self.gate
     }
 
+    /// Either level about to move: an acquisition counts, or slides, by
+    /// the level it had before the edge, its end appears or vanishes as the
+    /// event with the clock, and a reset drops it (`Gated::gate_edge`).
+    fn gate_edge(&self) {
+        self.lazy.sync_marked(self.tick.load(Ordering::Relaxed));
+    }
+
     fn gate_reset(&self) {
         {
             let mut state = self.state.lock();
@@ -1431,6 +1438,17 @@ impl Device for Tsc {
 
     fn attach_lazy(&self, handle: LazyHandle) {
         self.regs.lazy.attach(handle);
+    }
+
+    /// Yes (#219). Short of an acquisition's end a catch-up moves the tick
+    /// (and, gated, slides the end by what it crossed) and nothing else;
+    /// the electrodes are read when an acquisition begins, at a register
+    /// write or a `sync` edge, never in a catch-up. The event moves only
+    /// through a register access (caught up and settled through the link),
+    /// the `sync` input (caught up and noted first, `set_sync`) or a gate
+    /// edge (likewise, `Gated::gate_edge`).
+    fn quiet_between_events(&self) -> bool {
+        true
     }
 }
 

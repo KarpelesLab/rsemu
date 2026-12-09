@@ -1768,6 +1768,14 @@ impl Gated for Usbfs {
     fn clock_gate(&self) -> &ClockGate {
         &self.gate
     }
+
+    /// Either level about to move: the frame timer counts, or slides, by
+    /// the level it had before the edge, and a reset moves its deadline
+    /// (`Gated::gate_edge`).
+    fn gate_edge(&self) {
+        self.sync();
+    }
+
     fn gate_reset(&self) {
         self.do_reset();
     }
@@ -2361,6 +2369,15 @@ impl Device for UsbfsPeripheral {
 
     fn attach_lazy(&self, handle: LazyHandle) {
         *self.core.lazy.lock() = Some(handle);
+    }
+
+    /// Yes (#219). The event is the next expected-SOF deadline; short of it
+    /// a catch-up moves the tick (and, stopped, slides the deadline by what
+    /// it crossed) and nothing else. The deadline moves only through a
+    /// register access or a bus event, both caught up through the handle
+    /// first (`Usbfs::sync`), or a gate edge (likewise, `Gated::gate_edge`).
+    fn quiet_between_events(&self) -> bool {
+        true
     }
 }
 

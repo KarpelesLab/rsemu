@@ -4460,6 +4460,17 @@ impl Device for Rcc {
         self.regs.lazy.attach(handle);
     }
 
+    /// Yes (#219). Short of a ready, switch or prescaler deadline a
+    /// catch-up moves the tick and returns: every pin and rate is a function
+    /// of the register file, which only a deadline changes. A deadline lands
+    /// on its own tick however the walk is cut. The deadlines move only
+    /// through a register access, caught up and settled through the link;
+    /// the input pins latch `CSR` flags, `DBP` and `SMPSEN`, which no
+    /// deadline depends on.
+    fn quiet_between_events(&self) -> bool {
+        true
+    }
+
     fn attach_clock_control(&self, control: Arc<ClockControl>) {
         *self.regs.control.lock() = Some(control);
         // The rates were computed before this arrived — at construction, and

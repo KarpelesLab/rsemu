@@ -1034,6 +1034,17 @@ impl Device for Iwdg {
         handle.read_at_readers();
         self.regs.lazy.attach(handle);
     }
+
+    /// Yes (#219). Short of its next event — the reset, the early wakeup,
+    /// a register update landing — a catch-up counts down and nothing else:
+    /// the reset pulse and `irq` move only at those events, and the count
+    /// and the prescaler's phase carry across any cut of the walk. The
+    /// event moves only through a register access (caught up and settled
+    /// through the link) or the debug freeze (`set_frozen`, caught up and
+    /// noted first).
+    fn quiet_between_events(&self) -> bool {
+        true
+    }
 }
 
 impl Instance for Iwdg {}
