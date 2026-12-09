@@ -1129,11 +1129,21 @@ fn a_restore_sets_every_rating_including_the_ones_nobody_asks_for() {
     assert_eq!(g.unit_multiplier(osc).unwrap(), 6);
 }
 
-/// `ClockControl` stays `UnwindSafe` and `RefUnwindSafe` with a turn-ending
-/// callback in it: the split crates are released under semver, and losing an
-/// auto trait is a breaking change there.
+/// `ClockControl` stays `UnwindSafe` and, over the std-backed locks,
+/// `RefUnwindSafe` with a turn-ending callback in it: the split crates are
+/// released under semver, and losing an auto trait is a breaking change there.
+/// (Over the `single` backend its `Mutex` is a bare `UnsafeCell`, which was
+/// never `RefUnwindSafe`.)
 #[test]
 fn clock_control_keeps_its_auto_traits() {
-    fn assert_traits<T: Send + Sync + ::core::panic::UnwindSafe + ::core::panic::RefUnwindSafe>() {}
-    assert_traits::<ClockControl>();
+    fn unwind_safe<T: Send + Sync + ::core::panic::UnwindSafe>() {}
+    unwind_safe::<ClockControl>();
+    #[cfg(all(
+        feature = "std",
+        any(not(target_family = "wasm"), feature = "wasm-threads")
+    ))]
+    {
+        fn ref_unwind_safe<T: ::core::panic::RefUnwindSafe>() {}
+        ref_unwind_safe::<ClockControl>();
+    }
 }
