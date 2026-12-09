@@ -414,10 +414,16 @@ answering is the sign that it may. `st.tim` (`Shared::take_input`: `TIMxEN`,
 `tests/stm32_timer_position.rs` and `tests/stm32l4_poll_timing.rs` hold both to
 the deterministic numbers in dispatched rounds.
 
-A test of this needs real workers. With `SchedulerConfig::workers` at zero a
-dispatched round runs its jobs inline, nothing is contended, `target`
-answers, and the deterministic path is the one exercised. Those tests set two
-workers and assert the pool has them. They do not assert
+`target` answers `None` in every dispatched round, workers or not. With
+`SchedulerConfig::workers` at zero the round runs its jobs inline, one after
+another, and nothing is contended, but the views were armed for the whole
+round before any of them ran: a view in a slot is its owner's, not
+necessarily the asker's, so the link keeps no target there
+(`LazyState::dispatched`). Inline rounds therefore exercise the record path
+too, and a program reads the same counters in deterministic rounds and in
+dispatched ones with and without workers (`tests/stm32_timer_position.rs`).
+What only real workers exercise is contention itself, so the tests run both:
+two workers, asserting the pool has them, and none. They do not assert
 `Scheduler::most_in_flight`: whether two `run` calls overlap in a short run
 is the host's to decide, and a check on it failed most runs at a 1 ms
 quantum.
