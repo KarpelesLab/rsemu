@@ -942,7 +942,7 @@ impl Device for Wwdg {
     /// a catch-up counts down and drives nothing, and the count carries
     /// across any cut of the walk. The event moves only through a register
     /// access (caught up and settled through the link), the debug freeze
-    /// (`set_frozen`) or `WWDGEN` ([`Registers::gate_edge`]), both caught
+    /// (`set_frozen`) or `WWDGEN` (`Registers::gate_edge`), both caught
     /// up and noted first.
     fn quiet_between_events(&self) -> bool {
         true

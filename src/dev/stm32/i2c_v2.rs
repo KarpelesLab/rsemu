@@ -2739,7 +2739,7 @@ impl Device for Stm32I2cV2 {
     /// in flight, and none without one. Short of it a catch-up moves the
     /// tick and nothing else: the stretch it looks at again was already
     /// where every register access, DMA beat and gate edge left it
-    /// ([`RegisterPort::finish`], [`Gated::gate_enable`]), and the target
+    /// (`RegisterPort::finish`, [`Gated::gate_enable`]), and the target
     /// face's acknowledges, flags and stalls happen on the bus's own edges,
     /// not in a catch-up. Half periods land on their own ticks however the
     /// walk is cut. The event moves only through a register access (caught

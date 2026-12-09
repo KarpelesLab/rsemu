@@ -1570,7 +1570,7 @@ impl Device for Dcmi {
     /// nothing is waiting for — a line end with its interrupt off, words
     /// into a FIFO a controller serves on demand — and drives `irq` and
     /// `dma` to the levels they had, since anything that would move either
-    /// is a boundary ([`Shared::next_boundary`]). A boundary lands on its
+    /// is a boundary (`Shared::next_boundary`). A boundary lands on its
     /// own tick however the walk is cut. The event moves only through a
     /// register access (caught up through the handle, and said so on the
     /// way out), a `DR` beat of the controller it asked to serve (inside

@@ -3753,7 +3753,7 @@ impl Device for Dwc2Controller {
     /// the frame length, not a count from the last catch-up. The event
     /// moves only through a register access (caught up through the handle,
     /// [`Dwc2::sync_for`]), a gate edge (caught up and noted first,
-    /// [`Dwc2::reach_input`], then republished), or the controller's own
+    /// `Dwc2::reach_input`, then republished), or the controller's own
     /// frames. The far side of the bus reaches the device half with
     /// transfers, resets and SOFs, which move flags, FIFOs and `irq` and
     /// take back delayed effects at most — never a new one, so never an

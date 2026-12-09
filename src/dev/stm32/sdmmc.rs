@@ -2205,7 +2205,7 @@ impl Device for Sdmmc {
     /// Yes (#219). A catch-up lands the words a paced transfer has reached
     /// into the FIFO, which only a read of the block sees (and a read
     /// catches it up first); anything an interrupt waits on is an event
-    /// ([`Shared::publish`]), so `irq` is driven to the level it had. Each
+    /// (`Shared::publish`), so `irq` is driven to the level it had. Each
     /// word and block end lands on its own instant however the walk is cut,
     /// and a gated stretch slides the phase by what it crossed. The event
     /// moves only through a register access (caught up and settled through

@@ -2127,7 +2127,7 @@ impl Device for Pwr {
     /// interrupt, nothing outside, and two catch-ups add up to one. The
     /// deadlines move only through a register access (caught up and settled
     /// through the link), a gate edge or the reset line (both caught up and
-    /// noted first, [`Registers::gate_edge`]); a WB's input pins change
+    /// noted first, `Registers::gate_edge`); a WB's input pins change
     /// the mode and the wake latches, which no deadline depends on.
     fn quiet_between_events(&self) -> bool {
         true

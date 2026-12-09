@@ -3356,7 +3356,7 @@ impl Device for Tim {
 
     /// Yes (#219). Short of its next event a catch-up moves the counter, the
     /// prescaler's phase and — when nothing outside can see them
-    /// ([`Shared::visible`]) — the flags and `OCxREF`: no wired pin, no
+    /// (`Shared::visible`) — the flags and `OCxREF`: no wired pin, no
     /// interrupt, no DMA request and no `TRGO` moves, because any of those
     /// makes every update and match an event. The counter arithmetic is
     /// exact, so a walk cut anywhere lands where one walk does. The event

@@ -1898,7 +1898,7 @@ impl Device for Sdio {
     /// Yes (#219), on `stm32.sdmmc`'s terms. A catch-up lands the words a
     /// paced transfer has reached into the FIFO, which only a read sees (and
     /// a read catches the block up first); anything the interrupt or the DMA
-    /// request waits on is an event ([`Shared::publish`]), so both outputs
+    /// request waits on is an event (`Shared::publish`), so both outputs
     /// are driven to the levels they had. Each word and block end lands on
     /// its own instant however the walk is cut, and a gated stretch slides
     /// the phase by what it crossed. The event moves only through a

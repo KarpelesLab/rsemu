@@ -3371,7 +3371,7 @@ impl Device for Stm32Spi {
     /// moves only through a register access or `nss-in` (both caught up
     /// through the handle first), a gate edge (likewise), a crowded round
     /// (which the scheduler marks) or a new delivery decision
-    /// ([`Shared::redecide`], which says so).
+    /// (`Shared::redecide`, which says so).
     fn quiet_between_events(&self) -> bool {
         true
     }
