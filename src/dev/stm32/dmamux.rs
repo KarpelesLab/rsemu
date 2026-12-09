@@ -422,21 +422,26 @@ impl State {
 /// lock, and hands it to [`Shared::apply`].
 #[derive(Debug, Default, Clone, Copy)]
 struct Update {
-    /// Re-drive every channel's request level from `forwarding`.
-    levels: bool,
+    /// The channels whose request level is re-driven from `forwarding`, one
+    /// bit each.
+    levels: u32,
     /// How many extra request pulses each channel owes — a generator's doing.
     pulses: [u32; MAX_CHANNELS],
     /// Channels whose `evt` output should pulse, one bit each.
     events: u32,
+    /// The overrun interrupt cannot have moved, so it is not driven again:
+    /// a request line's level changes no overrun flag ([`Shared::line_moved`]).
+    irq_steady: bool,
 }
 
 impl Update {
-    /// An update that only re-drives the levels.
+    /// An update that only re-drives the levels, every channel's.
     const fn levels() -> Update {
         Update {
-            levels: true,
+            levels: u32::MAX,
             pulses: [0; MAX_CHANNELS],
             events: 0,
+            irq_steady: false,
         }
     }
 }
@@ -520,11 +525,22 @@ impl Shared {
     /// the channel's output becomes the line's level — gated, when `SE` is set,
     /// by the credit the last sync event granted.
     fn line_moved(&self, state: &mut State, line: usize) -> Update {
-        let mut update = Update::levels();
+        // Only the channels listening to `line` can forward anything new,
+        // and a request moves no overrun flag: every other output is where
+        // it was, and driving it again would deliver nothing (`Wire::set`).
+        // A peripheral's request moves twice a frame on an H7 SPI's DMA
+        // path, and re-driving all sixteen channels each time was a fifth
+        // of that path's host time (#219).
+        let mut update = Update {
+            levels: 0,
+            irq_steady: true,
+            ..Update::default()
+        };
         for c in 0..self.channels {
             if state.source_line(c) != line {
                 continue;
             }
+            update.levels |= 1 << c;
             if !state.request[line] {
                 // The peripheral dropped its line: stop forwarding, whatever
                 // mode the channel is in.
@@ -685,13 +701,15 @@ impl Shared {
     /// to a new level and owes generator pulses does not deliver the pulses
     /// into a stale level and lose them.
     fn apply(&self, update: Update) {
-        if update.levels {
+        if update.levels != 0 {
             let levels = {
                 let state = self.state.lock();
                 self.levels(&state)
             };
             for (c, &level) in levels.iter().enumerate().take(self.channels) {
-                self.drive(&self.ch[c], level);
+                if update.levels & (1 << c) != 0 {
+                    self.drive(&self.ch[c], level);
+                }
             }
         }
         for c in 0..self.channels {
@@ -714,7 +732,9 @@ impl Shared {
                 }
             }
         }
-        self.refresh_irq();
+        if !update.irq_steady {
+            self.refresh_irq();
+        }
     }
 
     /// Drive one output with nothing of ours held.

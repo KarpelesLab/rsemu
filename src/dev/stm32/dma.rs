@@ -1183,26 +1183,37 @@ impl Shared {
     /// RM0090 §10.3.2: the software priority `PL` decides, and units of equal
     /// priority go in ascending unit number.
     fn candidates(&self, state: &State) -> ([Candidate; MAX_UNITS], usize) {
-        let mut out = [Candidate::NONE; MAX_UNITS];
-        let mut len = 0;
-        for prio in (0..4u8).rev() {
-            for unit in 0..self.units {
-                let u = &state.unit[unit];
-                if !u.running || u.cur_ndtr == 0 {
-                    continue;
-                }
-                let Some(cfg) = self.config(state, unit) else {
-                    continue;
-                };
-                if cfg.prio != prio {
-                    continue;
-                }
-                out[len] = Candidate {
+        // Each running unit's control register decoded once, then taken out
+        // a priority level at a time: this runs before every beat, and
+        // decoding every unit at every level was four decodes a unit (#219).
+        let mut found = [(0u8, Candidate::NONE); MAX_UNITS];
+        let mut running = 0;
+        for unit in 0..self.units {
+            let u = &state.unit[unit];
+            if !u.running || u.cur_ndtr == 0 {
+                continue;
+            }
+            let Some(cfg) = self.config(state, unit) else {
+                continue;
+            };
+            found[running] = (
+                cfg.prio,
+                Candidate {
                     unit,
                     needs_request: !cfg.mem2mem,
                     sel: cfg.sel,
-                };
-                len += 1;
+                },
+            );
+            running += 1;
+        }
+        let mut out = [Candidate::NONE; MAX_UNITS];
+        let mut len = 0;
+        for prio in (0..4u8).rev() {
+            for &(p, cand) in &found[..running] {
+                if p == prio {
+                    out[len] = cand;
+                    len += 1;
+                }
             }
         }
         (out, len)
