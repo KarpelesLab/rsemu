@@ -1568,3 +1568,34 @@ Once the leaf crates are published (in `crates.toml` order):
 4. Drop the `patch` step from `rsemu/.github` once nothing is unpublished,
    and switch each crate to crates.io trusted publishing.
 5. B45 (§8.4): hide or drop the compatibility re-exports.
+
+### 16.6 Released (2026-12-10)
+
+All 44 crates are on crates.io. Before publication every repository was
+resynced from rsemu master (b356dcea, then ec67ebe7/85641903 for
+`rsemu-core`) with rsemu-dev's `split/` tooling, as ordinary commits on top
+of each repository's history: the MDMA/JPEG, C011 bridge, DMA `EN`, H7
+USART DMAMUX/clock, ULPI, OPTIGA pin, v7-M JIT, scheduler clock-change and
+timer fixes, the KVM backend through `oscall`, and the 1.95 MSRV.
+
+* **Versions.** `rsemu-float`, `-core`, `-ir` and `-bus`, already published
+  at 0.1.0, are at **0.1.1**; the other 40 are at **0.1.0**.
+  `rsemu-cpu-arm` and `rsemu-dev-stm32` ask for `rsemu-core = "0.1.1"`, whose
+  API (the space's aliasing and forwarding passages) they use.
+* **Order as executed**: `crates.toml`'s, as a topological order over normal
+  *and* dev-dependencies (crates.io refuses an upload whose dev-dependency it
+  does not know), which moved `rsemu-dev-storage` ahead of
+  `rsemu-dev-platform` and `rsemu-accel` after both. A crate was merged as
+  soon as everything it names was published, so the tiers overlapped: the
+  CPU cores that need only `rsemu-core`/`rsemu-float`, `rsemu-fw-pcbios`
+  and the small families went out alongside `rsemu-ir`/`-jit`/`-bus`;
+  `rsemu-host`, `rsemu-dev-nes` and `rsemu-ffi` were last, in that order.
+* **What it took.** crates.io's new-crate limit (one about every ten
+  minutes after a short burst) paced the run; a release whose upload got a
+  429 or a 5xx was retried by rerunning its release job, one at a time, so
+  the release PR stayed the only path to a publish. cargo-semver-checks
+  found `ClockControl` had lost `UnwindSafe`/`RefUnwindSafe` to the
+  turn-ending callback, which would have made `rsemu-core` 0.2.0 under
+  dependents asking for 0.1; ec67ebe7 restored them. The shared CI's MSRV
+  job builds on 1.95, and its dependency policy permits `oscall`
+  (Linux x86-64 only and optional in `rsemu-accel`).
