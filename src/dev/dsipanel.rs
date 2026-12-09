@@ -515,11 +515,10 @@ impl Panel for Inner {
 
     fn generation(&self) -> u64 {
         let own = self.state.lock().generation;
-        let fed = self
-            .feed
-            .lock()
-            .as_ref()
-            .map_or(0, |f| f.source.generation());
+        // Taken out first, as `read_row` does: the source's count takes its
+        // own locks (an `st.ltdc` counts its frames forward to the present).
+        let feed = self.feed.lock().clone();
+        let fed = feed.map_or(0, |f| f.source.generation());
         own.wrapping_add(fed)
     }
 

@@ -84,7 +84,16 @@
 //! | `AVBP + 1` | the first active line: each enabled layer's fetch begins, which is where a transfer error or a FIFO underrun is found |
 //!
 //! The scheduler is asked to stop on the ones whose interrupt is enabled (or,
-//! for the reload, while one is pending), so each rises on its own tick.
+//! for the reload, while one is pending), so each rises on its own tick — and
+//! on the first active line whenever a layer is enabled, interrupt or not,
+//! because the fetch there reads guest memory over the bus, and a read is
+//! something that has to happen on its own tick rather than wherever a
+//! catch-up happens to cross the line (#219).
+//!
+//! The frame count is not an event: it is read by the host and a DSI panel
+//! between the controller's catch-ups, and [`Panel::generation`] counts the
+//! frames up to where the scheduler last published the controller's domain
+//! (`Shared::frames_now`) rather than to where the controller last stood.
 //!
 //! ## What the fetch can find wrong
 //!
@@ -705,7 +714,28 @@ impl State {
         }
     }
 
-    /// The pixel clock the next interrupt-worthy line starts on.
+    /// How many vertical blankings the timing generator passes in its next
+    /// `elapsed` pixel clocks: what [`State::run`] would add to `frames`,
+    /// worked out without walking. Running is the caller's to check.
+    fn frames_within(&self, elapsed: u64) -> u64 {
+        let timing = self.timing();
+        let (x, y) = if self.x >= timing.tw || self.y >= timing.th {
+            (timing.tw - 1, timing.th - 1)
+        } else {
+            (self.x, self.y)
+        };
+        // In `1..=frame`: standing on the line's first pixel, it was counted.
+        let first = timing.ticks_to_line(x, y, timing.vbl);
+        if elapsed < first {
+            0
+        } else {
+            1 + (elapsed - first) / timing.frame_ticks()
+        }
+    }
+
+    /// The pixel clock the next line with something to do starts on: one
+    /// whose interrupt is enabled, the reload pending, or the fetch's first
+    /// line while a layer is enabled (see the module docs).
     fn next_event(&self) -> Option<u64> {
         if !self.running() {
             return None;
@@ -723,7 +753,9 @@ impl State {
         if self.srcr & SRCR_VBR != 0 {
             lines.push(timing.vbl);
         }
-        if self.ier & ERR_FLAGS != 0 && self.any_layer_enabled() {
+        if self.any_layer_enabled() {
+            // The fetch probes guest memory there (`Followup::probe`), with
+            // the error interrupt enabled or not.
             lines.push(timing.first);
         }
         lines
@@ -760,8 +792,6 @@ struct Shared {
     /// The lock-free half of the lazy contract.
     tick: AtomicU64,
     next_event: AtomicU64,
-    /// Frames completed, for a host that asks every redraw.
-    frames: AtomicU64,
     lazy: LazyLink,
     /// `RCC_APB3ENR.LTDCEN` and `RCC_APB3RSTR.LTDCRST`.
     gate: ClockGate,
@@ -786,7 +816,6 @@ impl Shared {
             bus: Mutex::with_rank(LockRank::LEAF, None),
             tick: AtomicU64::new(0),
             next_event: AtomicU64::new(NO_EVENT),
-            frames: AtomicU64::new(0),
             lazy: LazyLink::new(),
             gate: ClockGate::new(),
         }
@@ -889,7 +918,6 @@ impl Shared {
 
     fn republish(&self, st: &State) {
         self.tick.store(st.tick, Ordering::Relaxed);
-        self.frames.store(st.frames, Ordering::Relaxed);
         let next = if self.gate.live() {
             st.next_event()
         } else {
@@ -897,6 +925,33 @@ impl Shared {
         };
         self.next_event
             .store(next.unwrap_or(NO_EVENT), Ordering::Relaxed);
+    }
+
+    /// Frames completed up to where the scheduler last published this
+    /// controller's domain, or to where the controller stands if an access
+    /// took it further: where a controller caught up at every round's close
+    /// would stand, and what it would have counted.
+    ///
+    /// The count moves at every vertical blanking, which is no event of the
+    /// controller's ([`State::next_event`]), so a round's close that passes
+    /// the controller by (`Device::quiet_between_events`) leaves `frames`
+    /// behind; a host redrawing on a new generation would then see the
+    /// picture freeze. Counted forward here instead, by arithmetic and
+    /// without moving anything: a reader is never a catch-up. The gate
+    /// cannot have moved since the controller last stood anywhere — an edge
+    /// catches it up first (`Gated::gate_edge`).
+    ///
+    /// Takes the handle's lock, the slot's and then the state's, one at a
+    /// time: call it with no lock of the caller's held at `LEAF`.
+    fn frames_now(&self) -> u64 {
+        let present = self.lazy.handle().map(|h| h.present_tick());
+        let st = self.state.lock();
+        match present {
+            Some(present) if present > st.tick && self.gate.live() && st.running() => {
+                st.frames.wrapping_add(st.frames_within(present - st.tick))
+            }
+            _ => st.frames,
+        }
     }
 
     /// Simulate forward to `tick`.
@@ -1003,6 +1058,13 @@ impl Gated for Shared {
         &self.gate
     }
 
+    /// Either level about to move: the pixel clocks before the edge are
+    /// counted by the level they had, and a reset moves the next event
+    /// (`Gated::gate_edge`).
+    fn gate_edge(&self) {
+        self.lazy.sync_marked(self.tick.load(Ordering::Relaxed));
+    }
+
     fn gate_reset(&self) {
         // `RCC_APB3RSTR.LTDCRST`: "It resets the three clock domains."
         self.reset_state();
@@ -1013,8 +1075,7 @@ impl Gated for Shared {
             self.gate.set_enable(high);
             return;
         }
-        // The pixel clocks before the edge are counted by the level they had.
-        self.lazy.sync_marked(self.tick.load(Ordering::Relaxed));
+        // Caught up by `gate_edge`, before the level moved.
         self.gate.set_enable(high);
         {
             let st = self.state.lock();
@@ -1277,7 +1338,7 @@ impl Ltdc {
     /// Frames completed — vertical blanking reached — since reset.
     #[must_use]
     pub fn frames(&self) -> u64 {
-        self.shared.frames.load(Ordering::Relaxed)
+        self.shared.frames_now()
     }
 
     /// One frame in pixel clocks, as the timing registers stand:
@@ -1381,7 +1442,7 @@ impl crate::bus::dsi::PixelSource for Output {
     }
 
     fn generation(&self) -> u64 {
-        self.shared.frames.load(Ordering::Relaxed)
+        self.shared.frames_now()
     }
 
     fn read_line(&self, y: u32, dst: &mut [[u8; 3]]) {
@@ -1612,6 +1673,23 @@ impl Device for Ltdc {
 
     fn attach_lazy(&self, handle: LazyHandle) {
         self.shared.lazy.attach(handle);
+    }
+
+    /// Yes (#219). The events are the lines with something to do — an
+    /// enabled `LIF`, a pending reload, the fetch's first line while a layer
+    /// is enabled ([`State::next_event`]) — and short of them a catch-up
+    /// walks the position, counts frames and sets flags whose interrupt is
+    /// off, all of which a register access catches it up to read, and
+    /// re-drives `irq` and `err` to the levels they had. The fetch's read of
+    /// guest memory happens only on its own line, an event, however the walk
+    /// is cut; the frame count a host or a DSI panel reads is counted forward
+    /// to the present ([`Shared::frames_now`]); the picture is composed from
+    /// registers that move only through accesses and the reload, an event.
+    /// The event moves only through a register access (caught up and settled
+    /// through the link) or a gate edge (caught up and noted first,
+    /// `Gated::gate_edge`, then said so).
+    fn quiet_between_events(&self) -> bool {
+        true
     }
 }
 
