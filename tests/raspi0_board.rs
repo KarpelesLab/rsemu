@@ -267,8 +267,10 @@ fn a_bare_metal_usb_host_enumerates_a_mouse_by_buffer_dma() {
 ///
 /// The card here is a buffer (`medium::from_bytes`), whose snapshot policy is
 /// to capture, so `sd.card` (chunk version 4) carries its megabyte and its
-/// geometry rather than an empty reference.
-const END_STATE_HASH: u64 = 0x2b43_de85_95e0_3e0f;
+/// geometry rather than an empty reference. `usb.dwc2` is chunk version 8,
+/// which appends an empty ULPI PHY sequence on a core with no PHY, as the
+/// Zero's has none.
+const END_STATE_HASH: u64 = 0x82e0_54ad_1474_a0d0;
 
 /// The core's sixteen registers and the CPSR, read out of its snapshot chunk
 /// (`cpu.arm` writes them first), for a progress line on a long boot.
