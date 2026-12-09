@@ -43,7 +43,6 @@ exclude = [
     # Test-only modules that are not named `tests`: each is declared under
     # `cfg(test)` (or `cfg(all(test, ...))`), so a dependent never compiles it.
     "/src/usermode/proof.rs",
-    "/src/cpu/arm/v7m/liftdiff.rs",
     "/src/cpu/arm/v7m/corpus.rs",
     "/src/cpu/arm/v7m/differential.rs",
     "/src/**/conformance.rs",
