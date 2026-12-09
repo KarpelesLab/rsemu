@@ -587,6 +587,46 @@ fn a_net_of_frame_level_parts_is_clocked_a_frame_at_a_time() {
     assert_eq!(frame_peers(nets, &nobody).map(|p| p.len()), Some(0));
 }
 
+/// [`Framed`], saying too that nothing but its master sees it.
+#[derive(Debug)]
+struct Unseen(Framed);
+
+impl SpiSlave for Unseen {
+    fn format(&self) -> Format {
+        self.0.format()
+    }
+    fn select(&self, selected: bool) {
+        self.0.select(selected);
+    }
+    fn transfer(&self, mosi: u32) -> u32 {
+        self.0.transfer(mosi)
+    }
+    fn frame_level(&self) -> bool {
+        true
+    }
+    fn seen_only_through_master(&self) -> bool {
+        true
+    }
+}
+
+#[test]
+fn a_frame_end_is_heard_unless_every_part_says_nobody_else_sees_it() {
+    let (_, framed) = framed_pins();
+    let unseen = || {
+        let echo = Echo::new(Format::DEFAULT, &[]);
+        Arc::new(SlavePins::new(
+            Arc::new(Unseen(Framed(echo))) as Arc<dyn SpiSlave>
+        ))
+    };
+    assert!(!frame_end_heard(&[]), "no parts hear nothing");
+    assert!(!frame_end_heard(&[unseen(), unseen()]));
+    assert!(
+        frame_end_heard(&[Arc::clone(&framed)]),
+        "the default is heard"
+    );
+    assert!(frame_end_heard(&[unseen(), framed]), "one part is enough");
+}
+
 #[test]
 fn anything_else_on_a_net_keeps_the_edges() {
     let (_, pins) = framed_pins();

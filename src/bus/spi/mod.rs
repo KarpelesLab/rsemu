@@ -108,6 +108,21 @@
 //! with such a pin of its own (the SSD1306's `D/C̅`) calls it itself; the
 //! chip select is [`SlavePins`]' and it calls it there.
 //!
+//! **A frame's end is an event only if something hears it.** Frame-level
+//! delivery still wakes the master at each frame's end, so a part stands
+//! where per-edge delivery would put it at every frame boundary. A part needs
+//! that only if something other than its master can look at it there: a
+//! display the host draws, a memory a second controller maps, a timer the
+//! frame starts. When every part on the link says no one can
+//! ([`SpiSlave::seen_only_through_master`], tested by [`frame_end_heard`]),
+//! the master may let the end pass too, and a part's state then lags by
+//! whole frames until the next thing that catches the master up — a
+//! register access, a chip select or other pin of the part's own, a
+//! snapshot, a reset, the part's own flush. Each of those is exactly where
+//! something can look, so each sees what per-edge delivery would have shown.
+//! Whether the master's *own* frame end is heard — its interrupt line, its
+//! DMA requests — is the master's question, not the part's.
+//!
 //! **Where rounds end is behaviour on a shared crystal.** When two runnables
 //! take turns on the master's crystal — a processor and a DMA controller with
 //! a channel enabled — each executes a whole round before the other, so a
@@ -592,6 +607,36 @@ pub trait SpiSlave: Send + Sync + fmt::Debug {
     /// `false`, the default, keeps a wired master at one event per edge
     /// whenever this part is on its nets, which is always correct.
     fn frame_level(&self) -> bool {
+        false
+    }
+
+    /// Whether nothing but its master can see what a frame did to this part,
+    /// so a frame's end need not be a scheduler event on its account.
+    ///
+    /// Meaningful only beside [`frame_level`](SpiSlave::frame_level), whose
+    /// three promises it keeps, and it adds the rest of what makes a late
+    /// frame invisible. Between one catch-up of its master and the next the
+    /// part's state may lag the present by whole frames, and nothing may be
+    /// able to tell:
+    ///
+    /// * **no timed behaviour starts at a frame** — no busy period, latch
+    ///   timeout or watchdog — because the fabric gives a part no tick: a
+    ///   frame delivered late is delivered undated;
+    /// * **no other reader of the state frames move** — no second master on
+    ///   a [`SpiBus`], no [`memory`](SpiSlave::memory) door a mapper reads,
+    ///   no picture or file the host takes outside a snapshot;
+    /// * and **whatever the host does read catches the master up first**: a
+    ///   [`Device::flush`](crate::core::device::Device::flush) that writes
+    ///   the part back calls [`SlavePins::catch_up`] before it reads.
+    ///
+    /// A machine snapshot and a machine reset catch every lazily advanced
+    /// device up already, and a register read catches the master up before
+    /// it answers, so those need nothing from the part. The module docs'
+    /// *Frame-level delivery* says what a master does with the answer.
+    ///
+    /// `false`, the default, keeps every frame end a scheduler event while
+    /// this part is on a frame-level link, which is always correct.
+    fn seen_only_through_master(&self) -> bool {
         false
     }
 }
@@ -1748,4 +1793,15 @@ pub fn frame_peers(
         return None;
     }
     Some(peers)
+}
+
+/// Whether anything but the master sees a frame's end on a frame-level link
+/// to `peers`, as [`frame_peers`] returned them: some part that has not said
+/// [`SpiSlave::seen_only_through_master`].
+///
+/// No parts at all hear nothing. What the master itself raises at a frame's
+/// end — an interrupt, a DMA request — is the master's to add.
+#[must_use]
+pub fn frame_end_heard(peers: &[Arc<SlavePins>]) -> bool {
+    peers.iter().any(|p| !p.slave.seen_only_through_master())
 }
