@@ -42,6 +42,12 @@
 //! read in the next five milliseconds finds busy, and is refused — all
 //! happen while the round's close leaves the quiet ones where they stand.
 //!
+//! A second firmware (`DISPLAY_CODE`) does the same for USART2, which the
+//! host types at between two rounds, and the LTDC scanning out, with DMA2D
+//! and MDMA — which are not quiet — moving memory the core reads as they
+//! go; it is held to the reference after every round, and through the
+//! record/replay seam.
+//!
 //! Register addresses and bits: ST RM0433 Rev 9 §6 (PWR), §8 (RCC), §34
 //! (RNG), §38-§39 (TIM2, TIM3), §45 (IWDG), §47 (I2C), with
 //! `stm32h753xx.h` (cmsis-device-h7, Apache-2.0); Microchip AT24C datasheet
@@ -54,10 +60,13 @@ use std::sync::Arc;
 
 use rsemu::core::Captured;
 use rsemu::core::clock::GlobalTime;
+use rsemu::core::record::{InputLog, Recorder};
 use rsemu::core::space::MemAttrs;
 use rsemu::core::value::Width;
 use rsemu::cpu::arm::v7m::ArmV7m;
 use rsemu::dev::stm32::i2c_v2::Stm32I2cV2;
+use rsemu::dev::stm32::ltdc::Ltdc;
+use rsemu::host::chardev::{CharPort, ports};
 use rsemu::machine::{Machine, catalog};
 
 const BOARD: &str = "stm32h753";
@@ -103,19 +112,28 @@ const RNG_VECTOR: usize = 16 + 80;
 const OUT: u64 = 0x2000_0000;
 
 fn firmware() -> Vec<u8> {
-    let mut image = vec![0u8; RESET as usize + 2 * CODE.len()];
+    image(
+        CODE,
+        &[(TIM2_VECTOR, TIM2_ISR), (RNG_VECTOR, RNG_ISR)],
+        FAULT,
+    )
+}
+
+/// A flash image: the vector table, `code` at [`RESET`], every vector not in
+/// `handlers` going to `fault`.
+fn image(code: &[u16], handlers: &[(usize, u32)], fault: u32) -> Vec<u8> {
+    let mut image = vec![0u8; RESET as usize + 2 * code.len()];
     let mut word = |at: usize, value: u32| image[at..at + 4].copy_from_slice(&value.to_le_bytes());
     word(0, 0x2002_0000);
     word(4, FLASH + RESET + 1);
     for vector in 2..(16 + 150) {
-        let handler = match vector {
-            TIM2_VECTOR => TIM2_ISR,
-            RNG_VECTOR => RNG_ISR,
-            _ => FAULT,
-        };
+        let handler = handlers
+            .iter()
+            .find(|(v, _)| *v == vector)
+            .map_or(fault, |(_, h)| *h);
         word(4 * vector, FLASH + handler + 1);
     }
-    for (i, h) in CODE.iter().enumerate() {
+    for (i, h) in code.iter().enumerate() {
         let at = RESET as usize + 2 * i;
         image[at..at + 2].copy_from_slice(&h.to_le_bytes());
     }
@@ -142,13 +160,27 @@ struct Board {
     machine: Machine,
     cpu: Arc<ArmV7m>,
     i2cs: Vec<Arc<Stm32I2cV2>>,
+    ltdc: Arc<Ltdc>,
+    /// The host end of USART2's character port.
+    usart2: Arc<CharPort>,
 }
 
 /// The board, with every lazily advanced device caught up at every round's
 /// close when `every_round` is set, and every I²C v2 kept to one event per
 /// wired edge when `per_edge` is (`Stm32I2cV2::deliver_per_edge`).
 fn boot(every_round: bool, per_edge: bool) -> Board {
+    boot_with(firmware(), every_round, per_edge, None)
+}
+
+/// [`boot`], running `image`, built onto `recorder` if one is given.
+fn boot_with(
+    image: Vec<u8>,
+    every_round: bool,
+    per_edge: bool,
+    recorder: Option<&Arc<Recorder>>,
+) -> Board {
     let cores: Arc<Captured<ArmV7m>> = Arc::new(Captured::new());
+    let ltdcs: Arc<Captured<Ltdc>> = Arc::new(Captured::new());
     let i2cs: Arc<Captured<Stm32I2cV2>> = Arc::new(Captured::new());
     let mut options = catalog::build_options().expect("the catalog agrees with itself");
     let kept = Arc::clone(&cores);
@@ -164,16 +196,26 @@ fn boot(every_round: bool, per_edge: bool) -> Board {
         kept.push(&i2c);
         Ok(i2c)
     });
-    options.realize.media.insert("firmware", firmware());
+    let kept = Arc::clone(&ltdcs);
+    options.bindings.replace("st.ltdc", move |props| {
+        let ltdc = Arc::new(Ltdc::new(props)?);
+        kept.push(&ltdc);
+        Ok(ltdc)
+    });
+    options.realize.media.insert("firmware", image);
     options.realize.catch_up_every_round = every_round;
+    options.realize.recorder = recorder.cloned();
     let registry = catalog::registry().expect("a registry");
     let machine = rsemu::machine::build(BOARD, &source(), &registry, &options)
         .unwrap_or_else(|e| panic!("{BOARD} does not realize: {e}"));
     let cpu = cores.all().pop().expect("one core");
+    let usart2 = ports::open(&options.realize.hosts, "usart2").expect("USART2 opened its port");
     Board {
         machine,
         cpu,
         i2cs: i2cs.all(),
+        ltdc: ltdcs.all().pop().expect("one LTDC"),
+        usart2,
     }
 }
 
@@ -299,6 +341,10 @@ fn side_by_side(boards: &mut [Board; 2], same_rounds: bool) {
     if !same_rounds {
         assert!(compared > 100, "compared {compared} times");
     }
+}
+
+/// What the first firmware counted, the same on both boards and enough of it.
+fn first_firmware_counted(boards: &[Board; 2]) {
     let (reference, other) = (&boards[0], &boards[1]);
     let counts: Vec<u64> = (0..7).map(|i| peek(&other.machine, OUT + 4 * i)).collect();
     let expected: Vec<u64> = (0..7)
@@ -337,6 +383,7 @@ fn quiet_devices_are_devices_caught_up_every_round() {
         assert!(quiet.contains(&device), "{device} is quiet: {quiet:?}");
     }
     side_by_side(&mut boards, true);
+    first_firmware_counted(&boards);
 }
 
 /// I2C2 delivering an operation's edges whole where the EEPROM allows, and
@@ -346,6 +393,7 @@ fn quiet_devices_are_devices_caught_up_every_round() {
 fn whole_operations_are_edges() {
     let mut boards = [boot(false, true), boot(false, false)];
     side_by_side(&mut boards, false);
+    first_firmware_counted(&boards);
     let whole = |b: &Board| b.i2cs.iter().map(|i| i.whole_operations()).sum::<u64>();
     assert!(whole(&boards[1]) > 100, "I2C2 delivered operations whole");
     assert_eq!(whole(&boards[0]), 0);
@@ -355,4 +403,285 @@ fn whole_operations_are_edges() {
         whole_ops < per_edge,
         "{whole_ops} rounds against {per_edge} one edge at a time"
     );
+}
+
+/// The second firmware (GNU as `-mcpu=cortex-m7 -mthumb`, linked at
+/// `0x0800_0000`), from `reset` on at `0x0800_0300`: a serial line the host
+/// types at, a display scanning out, and the two blitters moving memory the
+/// core reads while they move it.
+///
+/// ```text
+/// reset @ 0x300:  RCC APB1LENR |= USART2EN; APB3ENR |= LTDCEN
+///                 RCC AHB3ENR |= DMA2DEN|MDMAEN
+///                 USART2 BRR = 64; CR1 = UE|RE|TE         @ 1 MBd at 64 MHz
+///                 LTDC SSCR = 1/1; BPCR = 3/3; AWCR = 35/19; TWCR = 39/23
+///                 L1WHPCR = 35/4; L1WVPCR = 19/4; L1PFCR = RGB565
+///                 L1CFBAR = 0x24000000; L1CFBLR = 64/71; L1CFBLNR = 16
+///                 L1CR = LEN; SRCR = IMR; LIPCR = 10; IER = LIE; GCR = LTDCEN
+///                 DMA2D OPFCCR = ARGB8888; OOR = 0
+///                 MDMA C0TCR = SWRM|TRGM block|TLEN 128|words, both incrementing
+///                 ISER2 = 1<<24 (LTDC); cpsie i
+/// main:           if USART2 ISR & RXNE { b = RDR; TDR = b; OUT[1]++; OUT[2] = b ^ ror(OUT[2], 5) }
+///                 if OUT[0] % 16 == 0 {
+///                     OUT[3] ^= LTDC CPSR
+///                     if !(DMA2D CR & START) {                @ a 128 x 64 fill
+///                         IFCR = 0x3f; OCOLR = OUT[0]; OMAR = 0x24010000
+///                         NLR = 128/64; CR = R2M|START; OUT[4]++
+///                     }
+///                     if !(MDMA C0CR & EN) {                  @ 16 KiB of it, copied
+///                         C0IFCR = 0x1f; C0BNDTR = 16384
+///                         C0SAR = 0x24010000; C0DAR = 0x24020000
+///                         C0CR = EN|SWRQ; OUT[5]++
+///                     }
+///                     OUT[7] = (*0x24014000 ^ *0x24022000) ^ ror(OUT[7], 3)
+///                 }
+///                 a 20-iteration arithmetic loop
+///                 OUT[0]++; b main
+/// ltdc_isr:       LTDC ICR = CLIF; OUT[6]++; dsb; bx lr
+/// ```
+///
+/// Register addresses and bits: ST RM0433 Rev 9 §8 (RCC), §14 (MDMA), §19
+/// (DMA2D), §32 (LTDC), §48 (USART), with `stm32h753xx.h` (cmsis-device-h7,
+/// Apache-2.0). The encodings are the assembler's.
+const DISPLAY_CODE: &[u16] = &[
+    0x4854, 0xf8d0, 0x10e8, 0xf441, 0x3100, 0xf8c0, 0x10e8, 0xf8d0, //
+    0x10e4, 0xf041, 0x0108, 0xf8c0, 0x10e4, 0xf8d0, 0x10d4, 0xf041, //
+    0x0111, 0xf8c0, 0x10d4, 0x484c, 0x2140, 0x60c1, 0x210d, 0x6001, //
+    0x484a, 0xf04f, 0x1101, 0x6081, 0xf04f, 0x1103, 0x60c1, 0x4948, //
+    0x6101, 0x4948, 0x6141, 0x4948, 0xf8c0, 0x1088, 0x4947, 0xf8c0, //
+    0x108c, 0x2102, 0xf8c0, 0x1094, 0xf04f, 0x5110, 0xf8c0, 0x10ac, //
+    0x4943, 0xf8c0, 0x10b0, 0x2110, 0xf8c0, 0x10b4, 0x2101, 0xf8c0, //
+    0x1084, 0x6241, 0x210a, 0x6401, 0x2101, 0x6341, 0x6181, 0x483d, //
+    0x2100, 0x6341, 0x6401, 0xf04f, 0x40a4, 0x493b, 0x6501, 0x483b, //
+    0xf04f, 0x7180, 0x6001, 0xb662, 0xf04f, 0x5400, 0x482e, 0x69c2, //
+    0xf012, 0x0f20, 0xd008, 0x6a41, 0x6281, 0x6863, 0x3301, 0x6063, //
+    0x68a3, 0xea81, 0x1373, 0x60a3, 0x6823, 0xf013, 0x0f0f, 0xd133, //
+    0x4826, 0x6c41, 0x68e2, 0x404a, 0x60e2, 0x482a, 0x6801, 0xf011, //
+    0x0f01, 0xd10b, 0x213f, 0x6081, 0x6383, 0x4929, 0x63c1, 0x4929, //
+    0x6441, 0x4929, 0x6001, 0x6921, 0x3101, 0x6121, 0xf04f, 0x40a4, //
+    0x6cc1, 0xf011, 0x0f01, 0xd10e, 0x211f, 0x6441, 0xf44f, 0x4180, //
+    0x6541, 0x491f, 0x6581, 0x4921, 0x65c1, 0xf04f, 0x1101, 0x64c1, //
+    0x6961, 0x3101, 0x6161, 0x481e, 0x6801, 0x481e, 0x6802, 0x4051, //
+    0x69e2, 0xea81, 0x02f2, 0x61e2, 0x2314, 0x441f, 0xea87, 0x07f7, //
+    0x3b01, 0xd1fa, 0x6823, 0x3301, 0x6023, 0xe7af, 0x4807, 0x2101, //
+    0x63c1, 0xf04f, 0x5200, 0x6991, 0x3101, 0x6191, 0xf3bf, 0x8f4f, //
+    0x4770, 0xe7fe, 0x4400, 0x5802, 0x4400, 0x4000, 0x1000, 0x5000, //
+    0x0013, 0x0023, 0x0017, 0x0027, 0x0004, 0x0023, 0x0004, 0x0013, //
+    0x0047, 0x0040, 0x1000, 0x5200, 0x0aaa, 0x51fc, 0xe108, 0xe000, //
+    0x0000, 0x2401, 0x0040, 0x0080, 0x0001, 0x0003, 0x0000, 0x2402, //
+    0x4000, 0x2401, 0x2000, 0x2402, //
+];
+
+const LTDC_ISR: u32 = 0x43c;
+const DISPLAY_FAULT: u32 = 0x452;
+/// The LTDC is IRQ 88 (RM0433 Table 145).
+const LTDC_VECTOR: usize = 16 + 88;
+
+fn display_firmware() -> Vec<u8> {
+    image(DISPLAY_CODE, &[(LTDC_VECTOR, LTDC_ISR)], DISPLAY_FAULT)
+}
+
+/// How many scheduler rounds [`serial_and_display_are_devices_caught_up_every_round`]
+/// runs one at a time.
+const QUANTA: u64 = 12_000;
+
+/// USART2 and the LTDC left behind by a round's close, against every device
+/// caught up at every close — held to each other **after every round**, not
+/// only where a run hands the machine back.
+///
+/// That is the point of driving it with `run_quantum`: `step_until` and
+/// `run_until` catch every device up before they return, so a host reading
+/// between two of them sees nothing a quiet device left behind. Between two
+/// rounds it does. So after each round the core and the round count must
+/// agree, and so must [`Ltdc::frames`] — the count a host redraws on and a
+/// DSI panel reads, which moves at every vertical blanking whether or not
+/// the controller was caught up there. And it is between two rounds that the
+/// host types at USART2: a byte's frame starts no earlier than where the
+/// receiver last found the port empty, so the receiver must have looked
+/// where a round's close would have made it look (the port's arrival
+/// notice, `CharDevice::listen`).
+///
+/// DMA2D and MDMA are not quiet — they move memory between their events,
+/// and the core reads it here while they do — and are in the firmware so
+/// that the two boards are held to each other with them running too.
+#[test]
+fn serial_and_display_are_devices_caught_up_every_round() {
+    let mut boards = [
+        boot_with(display_firmware(), true, false, None),
+        boot_with(display_firmware(), false, false, None),
+    ];
+    let quiet = |name: &str| {
+        boards[1]
+            .machine
+            .devices()
+            .iter()
+            .find(|d| d.path() == name)
+            .is_some_and(|d| d.lazy().is_some() && d.device().quiet_between_events())
+    };
+    for device in ["usart1", "usart2", "usart3", "uart4", "lpuart1", "ltdc"] {
+        assert!(quiet(device), "{device} is quiet");
+    }
+    for device in ["dma2d", "mdma"] {
+        assert!(!quiet(device), "{device} is caught up every round");
+    }
+
+    let mut typed = 0u32;
+    let mut echoed: [Vec<u8>; 2] = [Vec::new(), Vec::new()];
+    let mut snapshots = 0;
+    for q in 0..QUANTA {
+        for b in boards.iter_mut() {
+            b.machine.run_quantum().expect("it runs");
+        }
+        let (reference, other) = (&boards[0], &boards[1]);
+        assert_eq!(
+            (other.cpu.cycles(), other.cpu.pc()),
+            (reference.cpu.cycles(), reference.cpu.pc()),
+            "(cycles, pc) after round {q}"
+        );
+        assert_eq!(
+            other.machine.scheduler().round_stats().0,
+            reference.machine.scheduler().round_stats().0,
+            "rounds after round {q}"
+        );
+        assert_eq!(
+            other.ltdc.frames(),
+            reference.ltdc.frames(),
+            "frames after round {q}"
+        );
+        if q % 211 == 37 {
+            // A burst the receiver takes a frame at a time, longer than its
+            // one-byte `RDR` — so some land while the core is busy elsewhere
+            // and wait, and some are typed while the line is still busy.
+            let burst: Vec<u8> = (0..5).map(|i| (q as u8).wrapping_add(i * 37)).collect();
+            for b in &boards {
+                assert_eq!(b.usart2.feed(&burst), burst.len());
+            }
+            typed += 5;
+        }
+        if q % 1499 == 0 {
+            let (a, b) = (snapshot(&boards[0].machine), snapshot(&boards[1].machine));
+            assert!(
+                a.0 == b.0,
+                "the state after round {q}; chunks that differ: {:?}",
+                differing(&a.1, &b.1)
+            );
+            snapshots += 1;
+        }
+        for (b, out) in boards.iter().zip(echoed.iter_mut()) {
+            b.usart2.drain_into(out);
+        }
+        assert_eq!(echoed[1], echoed[0], "what USART2 echoed after round {q}");
+    }
+    assert!(snapshots >= 8);
+
+    let (reference, other) = (&boards[0], &boards[1]);
+    let counts: Vec<u64> = (0..8).map(|i| peek(&other.machine, OUT + 4 * i)).collect();
+    let expected: Vec<u64> = (0..8)
+        .map(|i| peek(&reference.machine, OUT + 4 * i))
+        .collect();
+    assert_eq!(counts, expected);
+    assert!(
+        counts[0] > 1000,
+        "the firmware got round its loop: {counts:?}"
+    );
+    assert!(
+        counts[1] > u64::from(typed) / 2,
+        "USART2 received {} of the {typed} bytes typed: {counts:?}",
+        counts[1]
+    );
+    assert!(echoed[0].len() as u64 > u64::from(typed) / 2);
+    assert!(counts[4] > 3, "DMA2D filled: {counts:?}");
+    assert!(counts[5] > 3, "MDMA copied: {counts:?}");
+    assert!(
+        counts[6] > 20,
+        "the LTDC raised its line interrupt: {counts:?}"
+    );
+    assert!(
+        reference.ltdc.frames() > 20,
+        "the LTDC scanned out {} frames",
+        reference.ltdc.frames()
+    );
+}
+
+/// What the host types at USART2 through the record/replay seam, and the
+/// microsecond it is posted before.
+const TYPED: [(u64, &[u8]); 5] = [
+    (95, b"A"),
+    (410, b"zq"),
+    (1_045, b"hello"),
+    (1_730, b"\xff\x00\x7f"),
+    (2_455, b"!"),
+];
+
+/// How long [`typed_input_replays_on_a_quiet_receiver`] runs, and where it
+/// compares.
+const REPLAY_END_US: u64 = 3_000;
+const REPLAY_CHECKPOINT_US: u64 = 125;
+
+/// Run to [`REPLAY_END_US`] in `slice_us` slices, posting [`TYPED`] when
+/// `post` is set; at every checkpoint, the instant, the state hash and what
+/// USART2 has echoed so far.
+fn drive_typed(
+    b: &mut Board,
+    recorder: &Recorder,
+    slice_us: u64,
+    post: bool,
+) -> Vec<(GlobalTime, u64, Vec<u8>)> {
+    let channel = ports::channel("usart2");
+    let mut echoed = Vec::new();
+    let mut checkpoints = Vec::new();
+    let mut at = 0u64;
+    while at < REPLAY_END_US {
+        if post {
+            for (when, bytes) in TYPED {
+                if (at..at + slice_us).contains(&when) {
+                    assert!(recorder.post(&channel, bytes).expect("USART2 is a channel"));
+                }
+            }
+        }
+        let next = (at / REPLAY_CHECKPOINT_US + 1) * REPLAY_CHECKPOINT_US;
+        at = (at + slice_us).min(next);
+        b.machine
+            .run_until(GlobalTime::from_nanos(at * 1_000))
+            .expect("it runs");
+        b.usart2.drain_into(&mut echoed);
+        if at == next {
+            checkpoints.push((
+                b.machine.now(),
+                b.machine.state_hash().expect("a hash"),
+                echoed.clone(),
+            ));
+        }
+    }
+    checkpoints
+}
+
+/// Typed input reaches a quiet USART2 between two rounds, from the
+/// record/replay seam (`Machine::pump_inputs`) — and a replay, cut into other
+/// slices, on a board that passes the receiver by and on one that catches
+/// every device up every round, is the recording.
+#[test]
+fn typed_input_replays_on_a_quiet_receiver() {
+    let recorder = Arc::new(Recorder::recording());
+    let mut recorded = boot_with(display_firmware(), false, false, Some(&recorder));
+    let timeline = drive_typed(&mut recorded, &recorder, 7, true);
+    let log = InputLog::decode(&recorder.log().encode().expect("it encodes")).expect("it decodes");
+    let typed: usize = TYPED.iter().map(|(_, b)| b.len()).sum();
+    assert_eq!(
+        timeline.last().map(|c| c.2.len()),
+        Some(typed),
+        "every byte typed was received and echoed"
+    );
+    for (every_round, slice_us) in [(false, 23), (true, 13)] {
+        let replay = Arc::new(Recorder::replaying(log.clone()));
+        let mut b = boot_with(display_firmware(), every_round, false, Some(&replay));
+        let again = drive_typed(&mut b, &replay, slice_us, false);
+        for (n, (x, y)) in timeline.iter().zip(&again).enumerate() {
+            assert_eq!(
+                x, y,
+                "checkpoint {n}, replayed at {slice_us} us, every round {every_round}"
+            );
+        }
+        assert_eq!(again.len(), timeline.len());
+    }
 }

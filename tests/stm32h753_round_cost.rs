@@ -467,7 +467,7 @@ fn quiet_devices_are_devices_caught_up_every_round() {
         .collect();
     for device in [
         "rcc", "pwr", "eflash", "tim2", "tim3", "i2c2", "eeprom", "iwdg", "wwdg", "rng", "rtc",
-        "otg1", "spi4",
+        "otg1", "spi4", "usart1", "usart3", "lpuart1", "ltdc",
     ] {
         assert!(quiet.contains(&device), "{device} is quiet: {quiet:?}");
     }
