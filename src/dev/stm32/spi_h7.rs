@@ -1068,6 +1068,11 @@ impl Stm32SpiH7 {
 // the engine
 // ---------------------------------------------------------------------------
 
+/// `SCK` and `MOSI`, looked up at the first edge a catch-up drives rather
+/// than at every one: a wired frame is sixteen edges and more.
+#[derive(Default)]
+struct EdgePorts(Option<(Option<WireSource>, Option<WireSource>)>);
+
 /// A wire or bus action, performed once the state lock is released.
 #[derive(Debug, Clone, Copy)]
 enum Out {
@@ -1158,8 +1163,17 @@ impl Shared {
     fn redecide(&self) {
         self.delivery.store(DELIVERY_UNKNOWN, Ordering::Relaxed);
         self.decide();
-        let state = self.state.lock();
-        self.publish(&state);
+        {
+            let state = self.state.lock();
+            self.publish(&state);
+        }
+        // The event may have moved with the delivery, and nothing reached
+        // the block through its handle to say so
+        // (`Device::quiet_between_events`).
+        let handle = self.lazy.lock().clone();
+        if let Some(handle) = handle {
+            handle.event_moved();
+        }
     }
 
     /// Decide how a wired frame's edges reach the nets, if that is not
@@ -1271,16 +1285,17 @@ impl Shared {
         }
     }
 
-    fn emit(&self, out: Out) {
+    fn emit(&self, out: Out, ports: &mut EdgePorts) {
         match out {
             Out::Sck(level) | Out::Mosi(level) => {
-                let pin = {
+                let (sck, mosi) = ports.0.get_or_insert_with(|| {
                     let pins = self.pins.lock();
-                    if matches!(out, Out::Sck(_)) {
-                        pins.sck.clone()
-                    } else {
-                        pins.mosi.clone()
-                    }
+                    (pins.sck.clone(), pins.mosi.clone())
+                });
+                let pin = if matches!(out, Out::Sck(_)) {
+                    sck
+                } else {
+                    mosi
                 };
                 if let Some(pin) = pin {
                     pin.set(level);
@@ -1294,9 +1309,13 @@ impl Shared {
         }
     }
 
-    fn emit_all(&self, outs: Vec<Out>) {
-        for out in outs {
-            self.emit(out);
+    fn emit_all(&self, outs: &[Out]) {
+        self.emit_with(outs, &mut EdgePorts::default());
+    }
+
+    fn emit_with(&self, outs: &[Out], ports: &mut EdgePorts) {
+        for &out in outs {
+            self.emit(out, ports);
         }
     }
 
@@ -1307,6 +1326,15 @@ impl Shared {
             let state = self.state.lock();
             (state.irq(), state.dma())
         };
+        if !force
+            && self.irq_level.load(Ordering::Relaxed) == irq
+            && self.rx_level.load(Ordering::Relaxed) == rx
+            && self.tx_level.load(Ordering::Relaxed) == tx
+        {
+            // Nothing moved, so nothing is driven: skip the pin lock and the
+            // three port copies every catch-up and status read would pay.
+            return (rx, tx);
+        }
         let (irq_pin, rx_pin, tx_pin) = {
             let pins = self.pins.lock();
             (pins.irq.clone(), pins.dma_rx.clone(), pins.dma_tx.clone())
@@ -1406,7 +1434,7 @@ impl Shared {
             (state.format().mode.idle_level(), state.nss_active)
         };
         if self.link == Link::Wired {
-            self.emit(Out::Sck(sck));
+            self.emit_all(&[Out::Sck(sck)]);
         }
         let active_high = self.state.lock().cfg2 & CFG2_SSIOP != 0;
         let pin = self.pins.lock().nss.clone();
@@ -1532,19 +1560,25 @@ impl Shared {
             self.publish(&state);
             return;
         }
+        // One buffer and one look-up of the edge pins for the whole
+        // catch-up, which on a wired link delivering frames whole is every
+        // edge of a frame (module docs, *Frame-level delivery on a wired
+        // link*).
+        let mut out = Vec::new();
+        let mut ports = EdgePorts::default();
         loop {
             enum Step {
                 Done,
-                Emit(Vec<Out>),
+                Emit,
                 Word(u32),
             }
+            out.clear();
             let step = {
                 let mut state = self.state.lock();
-                let mut out = Vec::new();
                 if !state.busy {
                     if Shared::begin(&mut state, self.link, &mut out) {
                         self.publish(&state);
-                        Step::Emit(out)
+                        Step::Emit
                     } else {
                         state.ticks = state.ticks.max(target);
                         self.publish(&state);
@@ -1602,7 +1636,7 @@ impl Shared {
                                     Shared::finish(&mut state, received, &mut out);
                                 }
                                 self.publish(&state);
-                                Step::Emit(out)
+                                Step::Emit
                             }
                         }
                     }
@@ -1610,17 +1644,16 @@ impl Shared {
             };
             match step {
                 Step::Done => return,
-                Step::Emit(out) => self.emit_all(out),
+                Step::Emit => self.emit_with(&out, &mut ports),
                 Step::Word(word) => {
                     // Outward, with no lock of ours held.
                     let reply = self.bus.as_ref().map_or(u32::MAX, |bus| bus.transfer(word));
-                    let mut out = Vec::new();
                     {
                         let mut state = self.state.lock();
                         Shared::finish(&mut state, reply, &mut out);
                         self.publish(&state);
                     }
-                    self.emit_all(out);
+                    self.emit_with(&out, &mut ports);
                 }
             }
         }
@@ -1914,7 +1947,7 @@ impl RegisterBlock {
     }
 
     fn settle(&self, out: Vec<Out>) {
-        self.shared.emit_all(out);
+        self.shared.emit_all(&out);
         self.shared.kick();
         self.shared.publish_lines(false);
     }
@@ -2027,7 +2060,7 @@ impl WireSink for InputSink {
             self.shared.publish(&state);
             out
         };
-        self.shared.emit_all(out);
+        self.shared.emit_all(&out);
         self.shared.publish_lines(false);
     }
 
@@ -2269,6 +2302,21 @@ impl Device for Stm32SpiH7 {
     }
 
     fn is_lazy(&self) -> bool {
+        true
+    }
+
+    /// Yes: the three promises hold. Short of its next event a catch-up
+    /// moves only the block's own tick — but for a frame's edges on a link
+    /// delivering frames whole, which may fall due unwatched by definition
+    /// (module docs, *Frame-level delivery on a wired link*) and which every
+    /// part's own pins catch up before they act. Catch-ups compose: an edge
+    /// or a frame end lands on its tick however the walk is cut. And the
+    /// event moves only through a register access or an input pin, both of
+    /// which catch the block up through its handle first, a crowded round
+    /// (which the scheduler marks), or a new delivery decision
+    /// ([`Shared::redecide`], which says so). An idle SPI is then no longer
+    /// caught up at every round's close: a board has six (#219).
+    fn quiet_between_events(&self) -> bool {
         true
     }
 

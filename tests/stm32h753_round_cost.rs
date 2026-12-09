@@ -246,6 +246,18 @@ fn host_time() {
         let mut m = boot(engine);
         m.run_for(GlobalTime::from_nanos(2_000_000))
             .expect("it boots");
+        // What a round's close catches up every time, quiet or not
+        // (`Device::quiet_between_events`).
+        let every: Vec<&str> = m
+            .devices()
+            .iter()
+            .filter(|d| d.lazy().is_some() && !d.device().quiet_between_events())
+            .map(|d| d.path())
+            .collect();
+        eprintln!(
+            "{engine}: {} lazy devices caught up every round: {every:?}",
+            every.len()
+        );
         let (rounds0, _) = m.scheduler().round_stats();
         let passes0 = peek(&m, OUT);
         let start = std::time::Instant::now();
