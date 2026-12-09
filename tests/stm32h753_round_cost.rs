@@ -177,7 +177,23 @@ fn boot(engine: &str) -> Machine {
     // `Device::quiet_between_events` saves.
     let every_round = std::env::var_os("RSEMU_EVERY_ROUND").is_some();
     let per_edge = std::env::var_os("RSEMU_PER_EDGE").is_some();
-    boot_with(engine, per_edge, every_round).machine
+    // `RSEMU_ROUND_FW=poll` runs the NOR-polling firmware
+    // ([`POLL_CODE`]) instead of the DMA-driven one.
+    let image = if std::env::var("RSEMU_ROUND_FW").is_ok_and(|v| v == "poll") {
+        poll_firmware()
+    } else {
+        firmware()
+    };
+    boot_image(
+        engine,
+        per_edge,
+        every_round,
+        &image,
+        &source(),
+        None,
+        |_| {},
+    )
+    .machine
 }
 
 struct Board {
@@ -297,8 +313,8 @@ fn round_ends(m: &Machine) -> (u64, Vec<(String, u64)>) {
     (rounds, named)
 }
 
-/// Host time per virtual millisecond, on every engine (`RSEMU_EVERY_ROUND`
-/// and `RSEMU_PER_EDGE` as [`boot`] says). `RSEMU_ROUND_MS`
+/// Host time per virtual millisecond, on every engine (`RSEMU_EVERY_ROUND`,
+/// `RSEMU_PER_EDGE` and `RSEMU_ROUND_FW` as [`boot`] says). `RSEMU_ROUND_MS`
 /// sets how many virtual milliseconds are timed (default 20), after 2 ms of
 /// boot.
 #[test]
