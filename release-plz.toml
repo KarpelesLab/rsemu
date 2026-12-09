@@ -10,9 +10,3 @@
 # the check finds.
 
 [workspace]
-# Off for one release only. The published 0.0.30 declares
-# `cpu::arm::v7m::liftdiff` under `test-support` but its package left the file
-# out, so cargo-semver-checks fails building that baseline whatever master
-# holds (master ships the file since f8c624bd). Turn this back on once 0.0.31
-# is on crates.io and is the baseline.
-semver_check = false
