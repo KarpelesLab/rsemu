@@ -26,7 +26,8 @@ is at <https://github.com/rsemu/rsemu>.
 | `src/session.js` | the frame loop, the canvas, the keyboard, the gamepads: **no Vue in here** |
 | `src/settings.js` | the visitor's settings and controller maps, kept in `localStorage` |
 | `src/gamepad.js` | the Gamepad API, read once a frame and turned into a controller mask |
-| `src/slots.js` | the quick-save slots, kept in IndexedDB and keyed by cartridge |
+| `src/slots.js` | the quick-save slots and the battery saves, kept in IndexedDB and keyed by cartridge |
+| `src/battery.js` | the battery save's keeper: written back before the first frame, filed when it settles |
 | `src/rsemu.js` | the entire JavaScript side of the wasm boundary — one class |
 | `src/jit.js` | the WebAssembly JIT's embedder: three imports, no semantics |
 | `src/components/` | `ScreenView`, `TerminalView`, `StatGrid`, `PadLegend`, `SettingsPanel`, `SaveSlots` |
@@ -117,7 +118,13 @@ Four layers, and it is what gates the Pages deploy:
    combinations — all twelve buttons among them — is pressed through
    `rsemu_set_buttons` and read back off the framebuffer as the exact colour the
    S-CPU's `$4218` would make, for NTSC and PAL. Its picture is checked at
-   256×224, its sound for two interleaved channels. The driver then plays it
+   256×224, its sound for two interleaved channels. A second generated
+   cartridge has **battery SRAM** and a program that stores SRAM byte 0 plus one
+   into byte 1, and the page's own `BatteryKeeper` carries it across a fresh
+   boot with a map standing in for IndexedDB: filed once it holds still, written
+   back before the first frame, and byte 1 proving the game read it — with
+   another cartridge's key finding nothing, a save of the wrong size refused by
+   both layers, and erase, import and export checked the same way. The driver then plays it
    with fake gamepads in the W3C standard layout: a pad's name reaches the page,
    keyboard and gamepad press together and release independently, a second pad
    is controller 2, unplugging one is noticed and lets go of what it held, F5
@@ -537,13 +544,27 @@ and `No bootable device.` comes back. No font table at either end.
   keys, Tab and Escape are reserved, so no game map can take them, and while a
   PC's picture has focus they are the guest's instead.
 
-  **Battery SRAM is not persisted on its own.** `snes.cart` keeps its SRAM in a
-  `RamStore` no export reaches — there is no route from a `dyn Device` to it,
-  by design (`core::device`'s `Export` doc) — so saving it separately would
-  need a new seam on the Rust side, which this page does not invent. A
-  snapshot carries it (the cartridge's `save` writes every SRAM byte), so a
-  quick slot or a state file keeps a game's battery save along with everything
-  else; what is missing is SRAM surviving a *fresh boot* without one.
+  **The battery save is kept on its own, too.** A cartridge whose header says
+  it has a battery — SNES SRAM, an NES board's `$6000` work RAM, a Game Boy
+  MBC's RAM — publishes that RAM as `ExportId::BATTERY_RAM`
+  (`src/core/nvram.rs`), and five exports reach it without naming a console:
+  `rsemu_nvram_count`, `_name`, `_len`, `_read` into the output buffer and
+  `_write` from the input buffer. `src/battery.js` files it in IndexedDB under
+  the **same key as the slots** — machine name plus the cartridge's SHA-256 —
+  so another game never boots on it, and a kept save whose size differs from
+  the RAM is refused rather than truncated. A boot looks the save up *first*
+  and writes it back in the same task as the boot, so it is in the RAM before
+  the first frame. The RAM cannot say it changed (most of it is written through
+  the fast path no device sees), so it is compared every two seconds and filed
+  once it has held still for one comparison, or after ten seconds of changing;
+  and straight away when the tab is hidden or closed, or the machine is about
+  to be replaced or ejected. Under the slots, **Export** writes the raw RAM as
+  a `.srm` (SNES) or `.sav` (others), **Import** takes one of exactly the RAM's
+  size and resets the machine so the game reads it, and **Erase battery save**
+  clears the RAM and the stored copy and resets. RAM with no battery behind it
+  is not a save and is not kept. A snapshot still carries the RAM as well, so
+  loading a quick slot replaces the battery save with the one in the slot — the
+  next comparison files it. An MBC3's clock is not part of the kept bytes.
 * **Step** is a *frame* step. `rsemu_run_frame` is the finest advance the ABI
   offers; there is no instruction- or cycle-step export, and the button says
   "Step frame" rather than implying one.

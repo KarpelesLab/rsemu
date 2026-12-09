@@ -497,4 +497,47 @@ export class Rsemu {
     const len = this.input(bytes);
     if (!this.e.rsemu_load(len)) throw new Error(this.error() || "load failed");
   }
+
+  // -- battery-backed RAM ---------------------------------------------------
+
+  // A cartridge's save: SNES SRAM, an NES board's $6000 work RAM, a Game Boy
+  // MBC's RAM — whatever the running machine's devices publish as battery
+  // backed (`core::nvram`). No console is named here or in the module, so a
+  // machine with no battery simply has none.
+
+  /**
+   * Every battery-backed RAM the running machine has, in the module's order.
+   * @returns {{index:number, name:string, len:number}[]}
+   */
+  nvrams() {
+    const out = [];
+    for (let i = 0; i < this.e.rsemu_nvram_count(); i++) {
+      out.push({ index: i, name: this.text(this.e.rsemu_nvram_name(i)), len: this.e.rsemu_nvram_len(i) });
+    }
+    return out;
+  }
+
+  /**
+   * A copy of battery RAM `index`, in the raw `.srm` / `.sav` layout. Reading
+   * changes nothing in the machine.
+   * @param {number} index
+   */
+  nvramRead(index) {
+    const len = this.e.rsemu_nvram_read(index);
+    if (len === 0) throw new Error(this.error() || "no battery RAM to read");
+    return this.output(len);
+  }
+
+  /**
+   * Replace battery RAM `index` with `bytes`, which must be exactly its size.
+   *
+   * Sound after a boot and before the first frame, or as a deliberate swap of
+   * the save followed by a reset — see `src/core/nvram.rs`.
+   * @param {number} index
+   * @param {Uint8Array} bytes
+   */
+  nvramWrite(index, bytes) {
+    const len = this.input(bytes);
+    if (!this.e.rsemu_nvram_write(index, len)) throw new Error(this.error() || "battery write failed");
+  }
 }

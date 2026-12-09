@@ -10,11 +10,18 @@
 // key is checked twice, once by listing only this cartridge's slots and again
 // by `getSlot` refusing a record whose key is not the one asked for.
 //
+// Beside the slots, one **battery save** per cartridge (`battery` below): the
+// raw contents of its battery-backed RAM, filed under the same key for the
+// same reason — a game must never boot on another game's save.
+//
 // Nothing here is uploaded: IndexedDB is this browser's own storage.
 
 const DB_NAME = "rsemu";
-const DB_VERSION = 1;
+// 2 added the battery store. An upgrade creates whichever store is missing, so
+// a visitor whose browser holds version 1 keeps every slot.
+const DB_VERSION = 2;
 const STORE = "slots";
+const BATTERY = "battery";
 
 /** Whether this browser offers IndexedDB at all. */
 export function slotsSupported() {
@@ -28,10 +35,22 @@ function db() {
     opening = new Promise((resolve, reject) => {
       const req = indexedDB.open(DB_NAME, DB_VERSION);
       req.onupgradeneeded = () => {
-        const store = req.result.createObjectStore(STORE, { keyPath: "id" });
-        store.createIndex("key", "key", { unique: false });
+        const names = req.result.objectStoreNames;
+        if (!names.contains(STORE)) {
+          const store = req.result.createObjectStore(STORE, { keyPath: "id" });
+          store.createIndex("key", "key", { unique: false });
+        }
+        if (!names.contains(BATTERY)) req.result.createObjectStore(BATTERY, { keyPath: "key" });
       };
-      req.onsuccess = () => resolve(req.result);
+      req.onsuccess = () => {
+        // Another tab running a newer page wants to upgrade: let it, and open
+        // afresh next time, rather than block it until this tab is closed.
+        req.result.onversionchange = () => {
+          req.result.close();
+          opening = null;
+        };
+        resolve(req.result);
+      };
       req.onerror = () => reject(req.error);
     });
     // A failed open must not poison every later attempt.
@@ -127,10 +146,51 @@ export async function putSlot(entry) {
 export async function deleteSlot(key, slot) {
   const tx = (await db()).transaction(STORE, "readwrite");
   tx.objectStore(STORE).delete(`${key}#${slot}`);
-  await new Promise((resolve, reject) => {
+  await done(tx);
+}
+
+function done(tx) {
+  return new Promise((resolve, reject) => {
     tx.oncomplete = resolve;
     tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error);
   });
+}
+
+// -- battery saves ------------------------------------------------------------
+
+/**
+ * The battery save filed under `key`, or null.
+ *
+ * `rams` is `{ [device path]: Uint8Array }` — one entry per battery the
+ * machine has, which on every console in this build is one, `cart`. Refuses a
+ * record filed under any other key, for the reason `getSlot` does.
+ * @returns {Promise<{key:string, machine:string, label:string,
+ *          rams:Object<string, Uint8Array>, saved:number}|null>}
+ */
+export async function getBattery(key) {
+  const store = (await db()).transaction(BATTERY, "readonly").objectStore(BATTERY);
+  const record = await request(store.get(key));
+  return record && record.key === key ? record : null;
+}
+
+/**
+ * File a battery save, replacing whatever was filed under its key.
+ * @param {{key:string, machine:string, label:string, rams:Object<string, Uint8Array>}} entry
+ */
+export async function putBattery(entry) {
+  const record = { ...entry, saved: Date.now() };
+  const tx = (await db()).transaction(BATTERY, "readwrite");
+  tx.objectStore(BATTERY).put(record);
+  await done(tx);
+  return record;
+}
+
+/** Forget the battery save filed under `key`. */
+export async function deleteBattery(key) {
+  const tx = (await db()).transaction(BATTERY, "readwrite");
+  tx.objectStore(BATTERY).delete(key);
+  await done(tx);
 }
 
 /** Thumbnail width in CSS pixels; the height follows a 4:3 picture. */

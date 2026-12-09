@@ -11,6 +11,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowR
 import { Session } from "./session.js";
 import { SLOT_COUNT, familyOf, loadSettings, storeSettings } from "./settings.js";
 import { cartKey, digest, getSlot, listSlots, putSlot, slotsSupported, thumbnail } from "./slots.js";
+import { BatteryKeeper, POLL_MS } from "./battery.js";
 import ScreenView from "./components/ScreenView.vue";
 import TerminalView from "./components/TerminalView.vue";
 import StatGrid from "./components/StatGrid.vue";
@@ -88,6 +89,14 @@ const gamepads = ref([]);
 const cartId = ref(null);
 const slotRecords = ref({});
 const slotsOk = slotsSupported();
+
+// The cartridge's battery save, kept in IndexedDB beside the slots and under
+// the same key (`src/battery.js`). `battery` describes it for the panel:
+// null for a machine with no battery RAM, else `{ len, restored, saved }`,
+// where `saved` is when it last reached storage.
+const keeper = new BatteryKeeper();
+const battery = ref(null);
+let batteryTimer = 0;
 
 const stats = ref({
   running: false,
@@ -304,14 +313,36 @@ onMounted(async () => {
   session.setVolume(volume.value / 100);
 
   session.listen();
+  keeper.onSaved = (record) => {
+    if (battery.value && record.key === keeper.key) battery.value = { ...battery.value, saved: record.saved };
+  };
+  keeper.onError = (e) => say(`The battery save was not kept: ${e?.message ?? e}`, true);
+  batteryTimer = setInterval(() => keeper.poll(), POLL_MS);
+  // Hidden is the last moment a page can count on: a phone discards a
+  // background tab without another event, and `pagehide` is what a closing
+  // tab or a back-forward navigation still gets.
+  document.addEventListener("visibilitychange", onVisibility);
+  window.addEventListener("pagehide", flushBattery);
   phase.value = "ready";
   say(`Ready — ${machines.value.length} machines in this build.`);
 });
 
 onBeforeUnmount(() => {
+  flushBattery();
+  clearInterval(batteryTimer);
+  document.removeEventListener("visibilitychange", onVisibility);
+  window.removeEventListener("pagehide", flushBattery);
   session.unlisten();
   session.stop();
 });
+
+function onVisibility() {
+  if (document.visibilityState === "hidden") flushBattery();
+}
+
+function flushBattery() {
+  keeper.flush();
+}
 
 // -- actions ----------------------------------------------------------------
 
@@ -331,19 +362,49 @@ function boot() {
  * buttons do not depend on a `watch` having run first.
  */
 async function bootWith(m, b) {
-  // What the boot binds, named before it happens: the slots are filed under
-  // it, so it has to describe the bytes the machine is about to run.
+  // What the boot binds, named before it happens: the slots and the battery
+  // save are filed under it, so it has to describe the bytes the machine is
+  // about to run.
   const bound = b ? null : m.media ? romBytes : null;
   const staging = staged.value.map((s) => `${s.slot}=${s.digest}`);
+  const token = (identifying += 1);
+  // The outgoing cartridge's save, read before its machine is replaced.
+  keeper.flush();
+  // The key first, and this cartridge's battery save with it: the save has to
+  // be in the RAM before the first frame, and both answers are asynchronous.
+  const key = await keyFor(m, b, bound, staging);
+  const kept = slotsOk ? await keeper.lookup(key) : null;
+  // Another boot or an eject started while those were being answered.
+  if (token !== identifying) return;
   cartId.value = null;
   slotRecords.value = {};
+  keeper.detach();
+  battery.value = null;
   try {
     session.boot(m, romBytes, b);
   } catch (e) {
     say(String(e?.message ?? e), true);
     return;
   }
-  identify(m, b, bound, staging);
+  // Same task as the boot, so still before the first frame.
+  const label = b?.name ?? rom.value?.name ?? "";
+  let restored = false;
+  if (slotsOk) {
+    try {
+      const got = keeper.attach(session.emu, { key, machine: m.name, label }, kept);
+      if (got.rams.length) {
+        restored = got.restored.length > 0;
+        battery.value = { len: got.rams[0].len, restored, saved: restored ? kept.saved : null };
+      }
+      if (got.refused.length) {
+        say(`A kept battery save did not fit this cartridge's RAM and was left alone.`, true);
+      }
+    } catch (e) {
+      say(`The battery save could not be put back: ${e?.message ?? e}`, true);
+    }
+  }
+  cartId.value = key;
+  refreshSlots();
   booted.value = true;
   running.value = { machine: m, image: b };
   hasVideo.value = session.hasVideo;
@@ -352,7 +413,7 @@ async function bootWith(m, b) {
   hasPad.value = session.hasPad;
   aspect.value = defaultAspect(session.width, session.height);
   const on = b ? ` on ${b.name}` : rom.value ? ` — ${rom.value.name}` : "";
-  say(`${m.name} running${on}.`);
+  say(`${m.name} running${on}.${restored ? " Its battery save is back." : ""}`);
   // A console machine is useless until it has focus, and asking the visitor to
   // discover that is a worse page than just giving it to them.
   if (session.hasConsole && !session.hasVideo) {
@@ -406,6 +467,9 @@ function onVolume(event) {
 }
 
 function eject() {
+  keeper.flush();
+  keeper.detach();
+  battery.value = null;
   session.shutdown();
   booted.value = false;
   running.value = null;
@@ -519,23 +583,20 @@ function onStatePicked(event) {
 // -- quick-save slots ---------------------------------------------------------
 
 /**
- * Work out the key this boot's slots are filed under, then list them.
+ * The key this boot's slots and battery save are filed under.
  *
  * A digest of the cartridge rather than its file name: the same game under
- * another name finds its slots, and a different game under the same name does
- * not. Asynchronous because `crypto.subtle` is, so a slot cannot be used until
- * it has finished — and if the machine was rebooted meanwhile, the answer
- * belongs to nothing and is dropped.
+ * another name finds its slots and its save, and a different game under the
+ * same name does not. Asynchronous because `crypto.subtle` is, which is why
+ * `bootWith` asks before booting and drops the answer if another boot or an
+ * eject started meanwhile (`identifying`).
  */
-async function identify(m, b, bound, staging) {
-  const token = (identifying += 1);
+async function keyFor(m, b, bound, staging) {
   let media;
   if (b) media = `builtin:${b.name}`;
   else if (bound) media = await digest(bound);
   else media = "none";
-  if (token !== identifying) return;
-  cartId.value = cartKey(m.name, [media, ...staging]);
-  await refreshSlots();
+  return cartKey(m.name, [media, ...staging]);
 }
 let identifying = 0;
 
@@ -602,6 +663,63 @@ async function quickLoad(slot) {
   }
   settings.slot = slot;
   say(`Loaded slot ${slot + 1} — state hash ${session.emu.stateHash()}.`);
+}
+
+// -- the battery save ---------------------------------------------------------
+
+/** What a raw save is called for this family: `.srm` on a SNES, `.sav` elsewhere. */
+function batteryExt() {
+  return family.value === "snes" ? ".srm" : ".sav";
+}
+
+function exportBattery() {
+  let bytes;
+  try {
+    bytes = keeper.exportFile();
+  } catch (e) {
+    return say(String(e?.message ?? e), true);
+  }
+  const name = running.value?.image?.name ?? rom.value?.name ?? running.value?.machine.name ?? "rsemu";
+  const url = URL.createObjectURL(new Blob([bytes], { type: "application/octet-stream" }));
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = name.replace(/\.[^.]*$/, "") + batteryExt();
+  a.click();
+  URL.revokeObjectURL(url);
+  say(`Wrote ${bytes.length} bytes of battery RAM as ${a.download}. Nothing was uploaded.`);
+}
+
+async function onBatteryPicked(event) {
+  const file = event.target.files?.[0];
+  event.target.value = ""; // so the same file can be imported twice
+  if (!file || !battery.value) return;
+  try {
+    keeper.importFile(new Uint8Array(await file.arrayBuffer()));
+    // A reset, so the game reads the save the way it would at power-on rather
+    // than finding its cells changed under it mid-frame.
+    session.reset();
+  } catch (e) {
+    return say(String(e?.message ?? e), true);
+  }
+  battery.value = { ...battery.value, restored: true };
+  say(`${file.name} is this cartridge's battery save now, and the machine was reset to read it.`);
+}
+
+async function eraseBattery() {
+  if (!battery.value) return;
+  const ok = window.confirm(
+    "Erase this cartridge's battery save? The game's own saved progress is cleared here and " +
+      "in this browser's storage. Quick-save slots are kept.",
+  );
+  if (!ok) return;
+  try {
+    await keeper.erase();
+    session.reset();
+  } catch (e) {
+    return say(String(e?.message ?? e), true);
+  }
+  battery.value = { ...battery.value, restored: false, saved: null };
+  say("Battery save erased, and the machine reset: the game finds a blank cartridge.");
 }
 
 function onHotkey(action) {
@@ -938,6 +1056,34 @@ function onHotkey(action) {
                 snapshot carries the cartridge's battery RAM with it.
               </template>
             </p>
+            <div v-if="battery" class="battery">
+              <span class="label">battery save</span>
+              <div class="row">
+                <button class="btn" type="button" @click="exportBattery">
+                  Export {{ batteryExt() }}
+                </button>
+                <label class="file">
+                  <span>Import {{ batteryExt() }}</span>
+                  <input
+                    type="file"
+                    accept=".srm,.sav,application/octet-stream"
+                    aria-label="Battery save file to import"
+                    @change="onBatteryPicked"
+                  />
+                </label>
+                <button class="btn" type="button" @click="eraseBattery">Erase battery save</button>
+              </div>
+              <p class="hint">
+                {{ bytes(battery.len) }} of battery-backed RAM, kept in this browser under this
+                cartridge's digest and put back before the first frame of every boot, so the
+                game's own save is there without a save state.
+                <template v-if="battery.saved">
+                  Last kept {{ new Date(battery.saved).toLocaleTimeString() }}.
+                </template>
+                <template v-else-if="!battery.restored">Nothing kept for this cartridge yet.</template>
+                The file is the raw RAM other emulators read and write.
+              </p>
+            </div>
           </div>
         </section>
 
@@ -1267,6 +1413,15 @@ h1 {
 
 .pads-hint {
   margin-top: 0.6rem;
+}
+
+/* The battery save sits under the quick slots, set apart from them because it
+   is a different thing: the game's own save, not a snapshot. */
+.battery {
+  display: grid;
+  gap: 0.5rem;
+  padding-top: 0.7rem;
+  border-top: 1px solid var(--line);
 }
 
 .settings-box:not([open]) > summary {

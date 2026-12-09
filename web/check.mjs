@@ -654,6 +654,116 @@ if (snesPal) {
   emu.shutdown();
 }
 
+// ---------------------------------------------------------------------------
+// 2a'. A battery save, kept across a fresh boot
+// ---------------------------------------------------------------------------
+//
+// `minimalSnesBattery` is a cartridge whose header says ROM+RAM+battery and
+// whose program reads SRAM byte 0, adds one and stores it in byte 1. So byte 1
+// is what the game *saw*: 1 on a cartridge nothing was kept for, and one more
+// than whatever was written back into byte 0 before the first frame. The
+// round trip runs through the page's own `BatteryKeeper` (`src/battery.js`)
+// with a map standing in for IndexedDB, which node has not got — so what is
+// proved is the page's path, not a second copy of it written for the test.
+
+if (snes) {
+  const { BatteryKeeper, MAX_DIRTY_MS } = await import("./src/battery.js");
+  const shelf = new Map();
+  const store = {
+    get: async (key) => shelf.get(key) ?? null,
+    put: async (entry) => {
+      const record = { ...entry, saved: Date.now() };
+      shelf.set(entry.key, record);
+      return record;
+    },
+    del: async (key) => shelf.delete(key),
+  };
+  const keeper = new BatteryKeeper(store);
+  const cart = minimalSnesBattery();
+  const id = { key: "snes-ntsc|battery-check", machine: "snes-ntsc", label: "check" };
+
+  // First visit: nothing kept, the game finds zero and saves 1.
+  emu.boot(snes.index, cart);
+  const rams = emu.nvrams();
+  check(
+    rams.length === 1 && rams[0].name === "cart" && rams[0].len === 2048,
+    `SNES battery: one RAM, ${JSON.stringify(rams)}`,
+  );
+  let got = keeper.attach(emu, id, await keeper.lookup(id.key));
+  check(got.restored.length === 0, "SNES battery: a first boot restores nothing");
+  emu.runFrames(2);
+  let sram = emu.nvramRead(0);
+  check(sram[0] === 0 && sram[1] === 1, `SNES battery: the game saved ${sram[1]}, wanted 1`);
+  check(keeper.poll(0) === null, "SNES battery: a change is not filed while it may still be changing");
+  await keeper.poll(1);
+  check(shelf.get(id.key)?.rams.cart[1] === 1, "SNES battery: and is filed once it holds still");
+
+  // Between visits the page would have nothing but storage. Change byte 0 in
+  // the kept save, as a later play session would have, and boot afresh.
+  shelf.get(id.key).rams.cart[0] = 0x41;
+  emu.boot(snes.index, cart);
+  check(emu.nvramRead(0)[1] === 0, "SNES battery: a fresh machine starts with zeroed cells");
+  got = keeper.attach(emu, id, await keeper.lookup(id.key));
+  check(got.restored.join() === "cart", "SNES battery: the kept save is written back before the first frame");
+  emu.runFrames(2);
+  sram = emu.nvramRead(0);
+  check(sram[1] === 0x42, `SNES battery: the game read the kept save (saw ${sram[1] - 1}, wanted 0x41)`);
+
+  // A change that never stops is still filed, after MAX_DIRTY_MS.
+  emu.nvramWrite(0, new Uint8Array(2048).fill(7));
+  keeper.poll(10);
+  emu.nvramWrite(0, new Uint8Array(2048).fill(8));
+  check(keeper.poll(11) === null, "SNES battery: still changing, still waiting");
+  emu.nvramWrite(0, new Uint8Array(2048).fill(9));
+  await keeper.poll(10 + MAX_DIRTY_MS);
+  check(shelf.get(id.key).rams.cart[0] === 9, "SNES battery: a RAM that never settles is filed anyway");
+
+  // Leaving: `flush` reads before the machine goes, so a shutdown loses nothing.
+  emu.nvramWrite(0, new Uint8Array(2048).fill(3));
+  const leaving = keeper.flush();
+  emu.shutdown();
+  await leaving;
+  check(shelf.get(id.key).rams.cart[0] === 3, "SNES battery: a flush keeps the last write");
+
+  // Isolation: another cartridge's key finds nothing, and a kept save of the
+  // wrong size is left alone rather than truncated into the RAM.
+  emu.boot(snes.index, cart);
+  const other = { ...id, key: "snes-ntsc|another-cartridge" };
+  got = keeper.attach(emu, other, await keeper.lookup(other.key));
+  check(
+    got.restored.length === 0 && emu.nvramRead(0).every((b) => b === 0),
+    "SNES battery: a different cartridge never gets this one's save",
+  );
+  got = keeper.attach(emu, id, { key: id.key, rams: { cart: new Uint8Array(1024) } });
+  check(got.refused.join() === "cart", "SNES battery: a save of another size is refused");
+  let threw = false;
+  try {
+    emu.nvramWrite(0, new Uint8Array(2047));
+  } catch {
+    threw = true;
+  }
+  check(threw, "SNES battery: and the module refuses one too");
+
+  // Erase clears the RAM and the shelf; import replaces both.
+  keeper.attach(emu, id, await keeper.lookup(id.key));
+  await keeper.erase();
+  check(!shelf.has(id.key) && emu.nvramRead(0).every((b) => b === 0), "SNES battery: erase forgets it");
+  const imported = new Uint8Array(2048);
+  imported[0] = 0x10;
+  await keeper.importFile(imported);
+  emu.reset();
+  emu.runFrames(2);
+  check(emu.nvramRead(0)[1] === 0x11, "SNES battery: an imported .srm is what the game reads");
+  check(keeper.exportFile()[0] === 0x10, "SNES battery: and export hands the raw RAM back");
+  keeper.detach();
+  emu.shutdown();
+
+  // A cartridge with no battery has nothing to keep.
+  emu.boot(snes.index, minimalSnes());
+  check(emu.nvrams().length === 0, "SNES battery: none on a cartridge without one");
+  emu.shutdown();
+}
+
 /** A, B, X and Y: the four a PAL check presses. */
 function faceButtons() {
   const B = Rsemu.BUTTONS;
@@ -1481,6 +1591,21 @@ function minimalSnes() {
   rom.set(new TextEncoder().encode("RSEMU WEB PAD CHECK  "), 0x7fc0);
   rom[0x7fd5] = 0x20; // LoROM, slow
   rom.set([0x15, 0x80], 0x7fea); // native NMI
+  rom.set([0x00, 0x80], 0x7ffc); // emulation reset
+  return rom;
+}
+
+// A LoROM cartridge with 2 KiB of battery SRAM: `SEI / CLC / XCE /
+// LDA $700000 / INC A / STA $700001 / BRA $`. LoROM SRAM is bank $70 (nocash,
+// fullsnes, "SNES Cart LoROM Mapping"); the type byte 2 is ROM+RAM+battery and
+// the size byte 1 is 1 KiB << 1.
+function minimalSnesBattery() {
+  const rom = new Uint8Array(0x8000);
+  rom.set([0x78, 0x18, 0xfb, 0xaf, 0x00, 0x00, 0x70, 0x1a, 0x8f, 0x01, 0x00, 0x70, 0x80, 0xfe], 0);
+  rom.set(new TextEncoder().encode("RSEMU WEB SRAM CHECK "), 0x7fc0);
+  rom[0x7fd5] = 0x20; // LoROM, slow
+  rom[0x7fd6] = 0x02; // ROM + RAM + battery
+  rom[0x7fd8] = 0x01; // 2 KiB of SRAM
   rom.set([0x00, 0x80], 0x7ffc); // emulation reset
   return rom;
 }
