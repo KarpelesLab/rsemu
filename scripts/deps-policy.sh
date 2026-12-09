@@ -32,7 +32,7 @@ set -uo pipefail
 cd "$(dirname "$0")/.."
 
 # CLAUDE.md's permitted list, verbatim.
-PERMITTED="pktkit compcol purecrypto fstool puremp noroi oxideav-png minifb"
+PERMITTED="pktkit compcol purecrypto fstool puremp noroi oscall oxideav-png minifb"
 
 fail=0
 

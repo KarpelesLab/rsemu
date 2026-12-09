@@ -1,9 +1,11 @@
 use super::*;
-use alloc::string::ToString;
 
 #[test]
-fn a_path_without_a_terminator_is_refused_before_the_syscall() {
-    assert_eq!(open(b"/dev/null", O_RDWR).unwrap_err(), Errno::EINVAL);
+fn a_path_with_a_nul_is_refused_before_the_syscall() {
+    assert_eq!(
+        open_rw("/dev/null\0").unwrap_err().raw_os_error(),
+        errno::EINVAL
+    );
 }
 
 #[test]
@@ -12,46 +14,55 @@ fn an_anonymous_mapping_is_page_aligned() {
     assert_eq!(m.addr() % PAGE_SIZE, 0);
     assert_eq!(m.len(), 2 * PAGE_SIZE);
     assert!(!m.is_empty());
+    // Zeroed, and writable through the atomic view.
+    assert_eq!(m.load_le::<8>(0), Some([0; 8]));
+    assert!(m.store_le(PAGE_SIZE, 0x1234_5678u32.to_le_bytes()));
+    assert_eq!(
+        m.load_le::<4>(PAGE_SIZE),
+        Some(0x1234_5678u32.to_le_bytes())
+    );
+    assert_eq!(m.load_u8(2 * PAGE_SIZE), None);
 }
 
 #[test]
 fn an_unaligned_length_is_refused_before_the_syscall() {
-    assert_eq!(map_anonymous(1).unwrap_err(), Errno::EINVAL);
-    assert_eq!(map_anonymous(0).unwrap_err(), Errno::EINVAL);
+    assert_eq!(map_anonymous(1).unwrap_err(), os_err(errno::EINVAL));
+    assert_eq!(map_anonymous(0).unwrap_err(), os_err(errno::EINVAL));
 }
 
 #[test]
-fn errnos_name_themselves() {
-    assert_eq!(Errno::EINTR.to_string(), "EINTR");
-    assert_eq!(Errno(1234).to_string(), "errno 1234");
-    assert!(Errno::ENOENT.is_unavailable());
-    assert!(Errno::EACCES.is_unavailable());
-    assert!(!Errno::EINVAL.is_unavailable());
-}
-
-#[test]
-fn a_negative_return_in_the_errno_window_is_an_error() {
-    assert_eq!(decode(-2), Err(Errno::ENOENT));
-    assert_eq!(decode(0), Ok(0));
-    assert_eq!(decode(7), Ok(7));
-    // A large negative value is an address, not an errno: `mmap` may
-    // legitimately return one in the top half of the address space, and a
-    // stub that tested `ret < 0` would turn it into a spurious failure.
-    assert_eq!(decode(-4096), Ok(-4096));
+fn the_unavailable_family_is_the_one_callers_skip_on() {
+    assert!(is_unavailable(os_err(errno::ENOENT)));
+    assert!(is_unavailable(os_err(errno::EACCES)));
+    assert!(is_unavailable(os_err(errno::ENODEV)));
+    assert!(!is_unavailable(os_err(errno::EINVAL)));
+    assert!(!is_unavailable(os_err(errno::EINTR)));
 }
 
 #[test]
 fn opening_a_file_that_is_not_there_says_so() {
-    assert_eq!(
-        open(b"/nonexistent/rsemu/accel\0", O_RDWR).unwrap_err(),
-        Errno::ENOENT
-    );
+    let err = open_rw("/nonexistent/rsemu/accel").unwrap_err();
+    assert_eq!(err.raw_os_error(), errno::ENOENT);
+    assert!(is_unavailable(err));
 }
 
 #[test]
 fn a_descriptor_round_trips_through_a_real_open() {
-    let fd = open(b"/dev/null\0", O_RDWR | O_CLOEXEC).expect("/dev/null opens");
-    assert!(fd.raw() >= 0);
+    let fd = open_rw("/dev/null").expect("/dev/null opens");
+    assert!(fd.as_raw() >= 0);
+}
+
+/// `/dev/null` has no `ioctl`s, so any request is `ENOTTY` — which proves the
+/// call reached the kernel on the right descriptor and that the error came
+/// back as the raw number.
+#[test]
+#[allow(unsafe_code)]
+fn an_unknown_ioctl_is_enotty() {
+    let fd = open_rw("/dev/null").expect("/dev/null opens");
+    // SAFETY: `KVM_GET_API_VERSION` takes no argument, and on a descriptor
+    // that is not KVM's it is refused before anything is read.
+    let err = unsafe { ioctl(&fd, 0xAE00, core::ptr::null_mut()) }.unwrap_err();
+    assert_eq!(err.raw_os_error(), errno::ENOTTY);
 }
 
 /// The transcription is right if the kernel accepts it, and the only way
@@ -81,7 +92,7 @@ fn a_per_thread_timer_is_created_armed_and_deleted() {
 #[test]
 fn a_zero_interval_is_refused_before_the_syscall() {
     let timer = IntervalTimer::for_this_thread(36).expect("timer_create");
-    assert_eq!(timer.arm(0), Err(Errno::EINVAL));
+    assert_eq!(timer.arm(0), Err(os_err(errno::EINVAL)));
 }
 
 /// A signal number the kernel will not take is an error rather than a
@@ -90,6 +101,6 @@ fn a_zero_interval_is_refused_before_the_syscall() {
 fn an_impossible_signal_is_refused_by_the_kernel() {
     assert_eq!(
         IntervalTimer::for_this_thread(1234).map(|_| ()),
-        Err(Errno::EINVAL)
+        Err(os_err(errno::EINVAL))
     );
 }

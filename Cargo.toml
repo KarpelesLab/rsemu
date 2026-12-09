@@ -161,6 +161,24 @@ purecrypto = { version = "0.10", default-features = false, features = [
   "cipher",
 ], optional = true }
 
+# The operating-system layer under the KVM backend (src/accel, the `accel-kvm`
+# feature): opening `/dev/kvm`, the `ioctl`s, the `mmap` of guest RAM and the
+# `kvm_run` page, and the raw `timer_create` family. First-party (Karpelès Lab,
+# MIT), zero dependencies, and on Linux it is raw `syscall` instructions with no
+# libc -- the `purestd` pattern CLAUDE.md asks for, kept in one crate instead of
+# hand-rolled here. `default-features = false` leaves it `no_std`: nothing here
+# needs its `std` conversions or its allocating calls. Optional, so the default
+# `cargo tree` is still only `rsemu`.
+#
+# Linux x86-64 only, the one target `src/accel` compiles on (lib.rs), so a
+# macOS, Windows or wasm build with the feature on fetches nothing.
+#
+# **Its MSRV is 1.95, above this crate's 1.91.** Only `accel-kvm` reaches it,
+# which is why the `msrv` CI job builds every feature but that one; a 1.91
+# toolchain that turns it on gets cargo's own rust-version error.
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+oscall = { version = "0.1", default-features = false, optional = true }
+
 [features]
 # The emulation core is always compiled and never feature-gated. Everything
 # else is one feature per component, so a NES build links a 6502 and nothing
@@ -1503,11 +1521,12 @@ usermode = []
 # same device models the interpreter does. Also the x86 register bridge, so a
 # vCPU's architectural state moves into `cpu::x86` and back.
 #
-# Reached **entirely by raw `ioctl` syscall**: no libc, no bindgen, no header,
-# no build script (ROADMAP.md §0). Adds no dependencies. It is one of the two
-# subsystems in the crate that opt back into `unsafe`, both of them on §0's
-# sanctioned list — the raw-syscall accel backends and the RAM host-pointer
-# fast path.
+# Reached **entirely by raw syscall**: no libc, no bindgen, no header, no build
+# script (ROADMAP.md §0). The syscalls themselves are `oscall`'s, the one
+# dependency this adds (first-party, zero dependencies of its own, see above).
+# It is one of the two subsystems in the crate that opt back into `unsafe`,
+# both of them on §0's sanctioned list — the raw-syscall accel backends and the
+# RAM host-pointer fast path.
 #
 # Linux on x86-64 only, and `src/accel` is `cfg`-gated to that in lib.rs: a
 # `syscall` instruction and a table of `ioctl` numbers mean nothing on another
@@ -1516,7 +1535,7 @@ usermode = []
 # Implies `std` because `accel/` lives above the `std` line with `host/` and
 # `jit/` — it uses none of it, but that is what keeps it out of the `no_std`
 # gate.
-accel-kvm = ["std"]
+accel-kvm = ["std", "dep:oscall"]
 
 # The MOS 6502 core (src/cpu/mos6502): a cycle-accurate interpreter with every
 # documented and undocumented opcode, a disassembler generated from the same

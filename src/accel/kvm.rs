@@ -115,7 +115,7 @@ use crate::core::space::{AddressSpace, HOST_PAGE, MemAttrs, RamStore, RequesterI
 use crate::core::sync::{LockRank, Mutex};
 
 use super::preempt::Kicker;
-use super::sys::{self, Errno, Fd, PAGE_SIZE, SysResult};
+use super::sys::{self, Fd, PAGE_SIZE, SysResult, errno};
 use super::{AccelError, AccelResult};
 
 // ---------------------------------------------------------------------------
@@ -892,12 +892,31 @@ const IO_OUT: u8 = 1;
 /// Perform a request whose argument is an integer.
 #[allow(unsafe_code)]
 fn ioctl_val(fd: &Fd, req: ReqVal, arg: u64) -> SysResult<i64> {
+    // The integer travels in the pointer-typed argument register, without
+    // provenance, because it is not an address of anything.
+    #[allow(clippy::cast_possible_truncation)]
+    let arg = core::ptr::without_provenance_mut(arg as usize);
     // SAFETY: `req` is one of the `ReqVal` constants above, every one of which
     // is `_IOC_NONE`-encoded and takes its argument by value — an id, a
     // capability number, a physical address, or nothing at all. No pointer is
     // passed, so there is no memory for the kernel to touch and nothing for
     // this frame to keep alive.
     unsafe { sys::ioctl(fd, req.0, arg) }
+}
+
+/// Perform a request that returns a new descriptor — `KVM_CREATE_VM` and
+/// `KVM_CREATE_VCPU` — and take ownership of it.
+#[allow(unsafe_code)]
+fn ioctl_new_fd(fd: &Fd, req: ReqVal, arg: u64) -> SysResult<Fd> {
+    debug_assert!(req.0 == KVM_CREATE_VM.0 || req.0 == KVM_CREATE_VCPU.0);
+    let raw = ioctl_val(fd, req, arg)?;
+    #[allow(clippy::cast_possible_truncation)]
+    let raw = raw as i32;
+    // SAFETY: both requests that reach here answer a successful call with a
+    // descriptor the kernel has just installed in this process's table, and
+    // nothing else in the process has been handed its number — so it is open,
+    // and the `Fd` built here is its only owner and its only closer.
+    Ok(unsafe { Fd::from_raw(raw) })
 }
 
 /// Perform a request whose argument is a `T`.
@@ -910,7 +929,7 @@ fn ioctl_struct<T>(fd: &Fd, req: Req<T>, arg: &mut T) -> SysResult<i64> {
     // kernel as an unknown request rather than silently mis-parsed. `arg` is a
     // live, aligned, uniquely borrowed `T` for the whole call, which covers
     // both the read and the write direction.
-    unsafe { sys::ioctl(fd, req.0, core::ptr::from_mut(arg) as u64) }
+    unsafe { sys::ioctl(fd, req.0, core::ptr::from_mut(arg).cast()) }
 }
 
 /// Perform `KVM_GET_MSRS` or `KVM_SET_MSRS`.
@@ -927,7 +946,7 @@ fn ioctl_msrs<const N: usize>(fd: &Fd, req: u64, arg: &mut KvmMsrs<N>) -> SysRes
     // The kernel therefore touches the header plus exactly `N` entries, all of
     // which are inside this live, aligned, uniquely borrowed value for the
     // whole call.
-    unsafe { sys::ioctl(fd, req, core::ptr::from_mut(arg) as u64) }
+    unsafe { sys::ioctl(fd, req, core::ptr::from_mut(arg).cast()) }
 }
 
 /// Perform `KVM_GET_SUPPORTED_CPUID` or `KVM_SET_CPUID2`.
@@ -942,10 +961,10 @@ fn ioctl_cpuid<const N: usize>(fd: &Fd, req: u64, arg: &mut KvmCpuid2<N>) -> Sys
     // callers below set `nent` to `N` and never to more. The kernel therefore
     // touches the header plus at most `N` entries, all of which are inside
     // this live, aligned, uniquely borrowed value for the whole call.
-    unsafe { sys::ioctl(fd, req, core::ptr::from_mut(arg) as u64) }
+    unsafe { sys::ioctl(fd, req, core::ptr::from_mut(arg).cast()) }
 }
 
-fn sys_err(what: &'static str) -> impl Fn(Errno) -> AccelError {
+fn sys_err(what: &'static str) -> impl Fn(sys::Error) -> AccelError {
     move |errno| AccelError::Sys { what, errno }
 }
 
@@ -955,7 +974,7 @@ fn sys_err(what: &'static str) -> impl Fn(Errno) -> AccelError {
 
 /// The path this backend opens. Not configurable: it is the device node's
 /// name, not a preference.
-pub const DEV_KVM: &[u8] = b"/dev/kvm\0";
+pub const DEV_KVM: &str = "/dev/kvm";
 
 /// An open handle on `/dev/kvm`.
 #[derive(Debug)]
@@ -974,14 +993,12 @@ impl Kvm {
     /// cannot open it — which is the case every test in this module treats as
     /// *skip*, not as *fail*. [`AccelError::Sys`] for anything else.
     pub fn open() -> AccelResult<Kvm> {
-        let fd = sys::open(DEV_KVM, sys::O_RDWR | sys::O_CLOEXEC).map_err(|errno| {
-            match errno.is_unavailable() {
-                true => AccelError::Unavailable(errno),
-                false => AccelError::Sys {
-                    what: "open /dev/kvm",
-                    errno,
-                },
-            }
+        let fd = sys::open_rw(DEV_KVM).map_err(|errno| match sys::is_unavailable(errno) {
+            true => AccelError::Unavailable(errno),
+            false => AccelError::Sys {
+                what: "open /dev/kvm",
+                errno,
+            },
         })?;
 
         let version =
@@ -1057,17 +1074,17 @@ impl Kvm {
             pad: 0,
             entries: [KvmCpuidEntry2::default(); CPUID_ENTRIES],
         });
-        ioctl_cpuid(&self.fd, KVM_GET_SUPPORTED_CPUID, &mut table).map_err(
-            |errno| match errno {
-                Errno::E2BIG => AccelError::Unsupported(
+        ioctl_cpuid(&self.fd, KVM_GET_SUPPORTED_CPUID, &mut table).map_err(|e| {
+            match e.raw_os_error() {
+                errno::E2BIG => AccelError::Unsupported(
                     "this host reports more CPUID leaves than this backend reads",
                 ),
-                errno => AccelError::Sys {
+                _ => AccelError::Sys {
                     what: "KVM_GET_SUPPORTED_CPUID",
-                    errno,
+                    errno: e,
                 },
-            },
-        )?;
+            }
+        })?;
         let nent = (table.nent as usize).min(CPUID_ENTRIES);
         Ok(table.entries[..nent].to_vec())
     }
@@ -1078,10 +1095,9 @@ impl Kvm {
     ///
     /// [`AccelError::Sys`] if `KVM_CREATE_VM` fails.
     pub fn create_vm(&self) -> AccelResult<Vm> {
-        let fd = ioctl_val(&self.fd, KVM_CREATE_VM, 0).map_err(sys_err("KVM_CREATE_VM"))?;
-        #[allow(clippy::cast_possible_truncation)]
+        let fd = ioctl_new_fd(&self.fd, KVM_CREATE_VM, 0).map_err(sys_err("KVM_CREATE_VM"))?;
         let vm = Vm {
-            fd: Fd::from_raw(fd as i32),
+            fd,
             vcpu_mmap_size: self.vcpu_mmap_size,
             cpuid: board_cpuid(&self.supported_cpuid()?),
             immediate_exit: self.check_extension(KVM_CAP_IMMEDIATE_EXIT) != 0,
@@ -1598,10 +1614,8 @@ impl Vm {
         memory: Arc<AddressSpace>,
         io: Option<Arc<AddressSpace>>,
     ) -> AccelResult<Vcpu> {
-        let fd = ioctl_val(&self.fd, KVM_CREATE_VCPU, u64::from(id))
+        let fd = ioctl_new_fd(&self.fd, KVM_CREATE_VCPU, u64::from(id))
             .map_err(sys_err("KVM_CREATE_VCPU"))?;
-        #[allow(clippy::cast_possible_truncation)]
-        let fd = Fd::from_raw(fd as i32);
         self.set_cpuid(&fd)?;
         let run = sys::map_shared(&fd, self.vcpu_mmap_size, 0)
             .map_err(sys_err("mmap the kvm_run page"))?;
@@ -2115,7 +2129,7 @@ impl Vcpu {
         }
         match result {
             Ok(_) => {}
-            Err(Errno::EINTR) => {
+            Err(e) if e.raw_os_error() == errno::EINTR => {
                 // A finishing entry was never going to run the guest, so it
                 // is not a stop request that kept it out.
                 if !finish {

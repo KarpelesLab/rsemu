@@ -3,16 +3,17 @@ use alloc::string::ToString;
 
 #[test]
 fn unavailable_is_distinguishable_from_broken() {
-    let missing = AccelError::Unavailable(sys::Errno::ENOENT);
+    let missing = AccelError::Unavailable(sys::os_err(sys::errno::ENOENT));
     assert!(missing.is_unavailable());
     assert!(missing.to_string().contains("/dev/kvm"));
 
     let broken = AccelError::Sys {
         what: "KVM_RUN",
-        errno: sys::Errno::EINVAL,
+        errno: sys::os_err(sys::errno::EINVAL),
     };
     assert!(!broken.is_unavailable());
-    assert_eq!(broken.to_string(), "KVM_RUN: EINVAL");
+    assert!(broken.to_string().starts_with("KVM_RUN: "));
+    assert!(broken.to_string().contains("os error 22"));
 }
 
 #[test]

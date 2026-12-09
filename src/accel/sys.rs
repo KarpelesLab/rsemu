@@ -1,30 +1,25 @@
-//! The Linux system calls the acceleration backends need, by raw `syscall`
-//! instruction.
+//! The Linux services the acceleration backends need, reached through
+//! [`oscall`].
 //!
 //! `CLAUDE.md`, "Dependency policy": *OS interaction is by raw syscall (the
 //! `purestd` pattern), not via `libc`*. `ROADMAP.md` §10 says the same thing
 //! about this subsystem in particular — KVM is *"reachable with raw `ioctl`
-//! syscalls only, so it fits the no-foreign-code rule exactly"* — and §0
-//! forbids a C toolchain in the tree, so there is no header to include and no
-//! `bindgen` to run. What is here instead is a transcription, with the numbers
-//! cited where they come from.
+//! syscalls only, so it fits the no-foreign-code rule exactly"*. The raw
+//! syscalls themselves now live in `oscall`, the first-party crate whose Linux
+//! backend is exactly that — inline `syscall` instructions, no libc — so this
+//! file no longer carries an `asm!` block, a syscall-number table or an errno
+//! table of its own. What is left is the part that is KVM's rather than the
+//! operating system's: the page-size contract `KVM_SET_USER_MEMORY_REGION`
+//! imposes, the atomic view of the shared pages, and the per-thread interval
+//! timer `oscall` has no portable spelling of.
 //!
 //! # Sources
 //!
-//! * The x86-64 System V syscall convention: number in `rax`, arguments in
-//!   `rdi`, `rsi`, `rdx`, `r10`, `r8`, `r9`, result in `rax`, and `rcx` and
-//!   `r11` destroyed by the `syscall` instruction itself (*Intel SDM* volume 2,
-//!   `SYSCALL`; System V AMD64 ABI supplement, "AMD64 Linux Kernel
-//!   Conventions").
-//! * The syscall numbers below are the x86-64 table
-//!   (`arch/x86/entry/syscalls/syscall_64.tbl`), stable ABI since 2.6.
-//! * `mmap`/`munmap` flag values: `asm-generic/mman-common.h`, likewise stable
-//!   ABI.
 //! * `openat(2)`, `ioctl(2)`, `mmap(2)`, `munmap(2)`, `close(2)` man pages for
-//!   the argument order and the error set.
+//!   the argument order and the error set; `oscall` makes the calls.
 //! * For the interval timer that bounds a guest entry ([`IntervalTimer`], and
 //!   [`preempt`](super::preempt) for why it exists): `timer_create(2)`,
-//!   `timer_settime(2)`, `timer_delete(2)` and `gettid(2)`. The kernel's
+//!   `timer_settime(2)` and `timer_delete(2)`. The kernel's
 //!   `struct sigevent` is **not** glibc's — the raw one is an eight-byte
 //!   `sigval_t`, then `sigev_signo` and `sigev_notify` as `int`s, then a union
 //!   whose first member is the thread id, padded to `SIGEV_MAX_SIZE` of 64
@@ -37,223 +32,79 @@
 //! # `unsafe`
 //!
 //! This file is one of the two sanctioned sites this subsystem uses — *"the
-//! raw-syscall accel backends"* (`ROADMAP.md` §0's list of seven). Every block
-//! carries its invariant. The shape was chosen to keep the count low: **one**
-//! `asm!` block, wrapped by small functions that each establish what one
-//! kernel entry point needs, so callers elsewhere in `accel/` write no
-//! `unsafe` of their own except where the operation genuinely is one (an
-//! `ioctl` with an arbitrary argument).
+//! raw-syscall accel backends"* (`ROADMAP.md` §0's list of seven). The
+//! syscall instruction is `oscall`'s; what stays here is what no wrapper can
+//! make safe: an `ioctl` whose argument is whatever the request says it is,
+//! the three timer syscalls `oscall` does not wrap, and the one
+//! `from_raw_parts` that views a mapping as atomics. Every block carries its
+//! invariant.
 
-use core::fmt;
+use core::ffi::c_void;
+
+use oscall::mem::{Protection, Sharing};
+pub use oscall::raw::linux::errno;
 
 // ---------------------------------------------------------------------------
-// errno
+// errors
 // ---------------------------------------------------------------------------
 
-/// A kernel error number, as returned negated in `rax`.
-///
-/// A newtype rather than an enum because the list is the kernel's and grows;
-/// only the handful this subsystem branches on are named.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-#[repr(transparent)]
-pub struct Errno(pub i32);
-
-impl Errno {
-    /// No such file or directory — what `/dev/kvm` gives on a host with no KVM
-    /// module loaded.
-    pub const ENOENT: Errno = Errno(2);
-    /// Interrupted. `KVM_RUN` returns this when the run was cut short before
-    /// the guest was entered, which is how a stop request gets out.
-    pub const EINTR: Errno = Errno(4);
-    /// Bad file descriptor.
-    pub const EBADF: Errno = Errno(9);
-    /// Argument list too long — what a `CPUID` table the kernel has more
-    /// entries for than the caller offered room for comes back as.
-    pub const E2BIG: Errno = Errno(7);
-    /// Permission denied — `/dev/kvm` exists and this user is not in its group.
-    pub const EACCES: Errno = Errno(13);
-    /// No such device.
-    pub const ENODEV: Errno = Errno(19);
-    /// Invalid argument.
-    pub const EINVAL: Errno = Errno(22);
-    /// Not a typewriter: what an unrecognised `ioctl` request returns.
-    pub const ENOTTY: Errno = Errno(25);
-    /// Function not implemented — an ioctl this kernel does not have.
-    pub const ENOSYS: Errno = Errno(38);
-
-    /// Whether this is the "there is no usable KVM here" family, which callers
-    /// treat as *skip* rather than as *fail*.
-    #[must_use]
-    pub const fn is_unavailable(self) -> bool {
-        matches!(self, Errno::ENOENT | Errno::EACCES | Errno::ENODEV)
-    }
-}
-
-impl fmt::Display for Errno {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let name = match *self {
-            Errno::ENOENT => "ENOENT",
-            Errno::EINTR => "EINTR",
-            Errno::E2BIG => "E2BIG",
-            Errno::EBADF => "EBADF",
-            Errno::EACCES => "EACCES",
-            Errno::ENODEV => "ENODEV",
-            Errno::EINVAL => "EINVAL",
-            Errno::ENOTTY => "ENOTTY",
-            Errno::ENOSYS => "ENOSYS",
-            _ => return write!(f, "errno {}", self.0),
-        };
-        f.write_str(name)
-    }
-}
+/// What the kernel said, as `oscall` reports it: the raw `errno`, unchanged,
+/// with [`raw_os_error`](oscall::Error::raw_os_error) to get it back and
+/// [`kind`](oscall::Error::kind) to classify it.
+pub type Error = oscall::Error;
 
 /// The result of a system call.
-pub type SysResult<T> = Result<T, Errno>;
+pub type SysResult<T> = oscall::Result<T>;
 
-/// Turn a raw `rax` into a result.
-///
-/// The kernel returns `-errno` in the last page's worth of values and anything
-/// else is success — the same test every libc's syscall stub makes, and the
-/// reason `mmap` can return an address whose signed value is negative.
-#[inline]
-#[allow(clippy::cast_possible_truncation)]
-fn decode(ret: i64) -> SysResult<i64> {
-    if (-4095..0).contains(&ret) {
-        Err(Errno(-ret as i32))
-    } else {
-        Ok(ret)
-    }
+/// The error for a raw `errno`, for the checks this file makes before a call.
+#[must_use]
+pub const fn os_err(code: i32) -> Error {
+    Error::from_raw_os_error(code)
 }
 
-// ---------------------------------------------------------------------------
-// the one asm block
-// ---------------------------------------------------------------------------
-
-const SYS_CLOSE: u64 = 3;
-const SYS_MMAP: u64 = 9;
-const SYS_MUNMAP: u64 = 11;
-const SYS_IOCTL: u64 = 16;
-const SYS_GETTID: u64 = 186;
-const SYS_TIMER_CREATE: u64 = 222;
-const SYS_TIMER_SETTIME: u64 = 223;
-const SYS_TIMER_DELETE: u64 = 226;
-const SYS_OPENAT: u64 = 257;
-
-/// `AT_FDCWD`, the "relative to the working directory" pseudo-descriptor.
-const AT_FDCWD: u64 = -100i64 as u64;
-
-/// Issue a system call with six arguments.
+/// Whether `err` is the "there is no usable KVM here" family — no such file,
+/// permission denied, no such device — which callers treat as *skip* rather
+/// than as *fail*.
 ///
-/// # Safety
-///
-/// The caller must uphold whatever the named system call requires of its
-/// arguments — that a pointer is valid and correctly typed for `n`, that a
-/// descriptor is open, that a length is right. Nothing here can check any of
-/// it; every caller in this file is a wrapper that establishes exactly that
-/// for one entry point, which is why this function is private.
-#[allow(unsafe_code)]
-#[inline]
-unsafe fn syscall6(n: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) -> i64 {
-    let ret: i64;
-    // SAFETY: the register assignment is the x86-64 Linux kernel calling
-    // convention (see the module's Sources). `rcx` and `r11` are declared
-    // clobbered because the `syscall` instruction itself overwrites them with
-    // the return address and the saved flags; not declaring them is the
-    // classic way to corrupt a caller. `nostack` is correct because `syscall`
-    // neither pushes nor uses the red zone. Whether the *arguments* are
-    // meaningful for `n` is the caller's obligation, stated above.
-    unsafe {
-        core::arch::asm!(
-            "syscall",
-            inlateout("rax") n => ret,
-            in("rdi") a1,
-            in("rsi") a2,
-            in("rdx") a3,
-            in("r10") a4,
-            in("r8") a5,
-            in("r9") a6,
-            lateout("rcx") _,
-            lateout("r11") _,
-            options(nostack)
-        );
-    }
-    ret
+/// By raw number rather than by [`ErrorKind`](oscall::ErrorKind): `ENODEV`
+/// has no portable kind of its own, and the set is the one this subsystem has
+/// always branched on.
+#[must_use]
+pub const fn is_unavailable(err: Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        errno::ENOENT | errno::EACCES | errno::ENODEV
+    )
 }
 
 // ---------------------------------------------------------------------------
 // file descriptors
 // ---------------------------------------------------------------------------
 
-/// `O_RDWR`.
-pub const O_RDWR: u64 = 2;
-/// `O_CLOEXEC`. Always set: a forked child inheriting a vCPU descriptor is a
-/// bug that only shows up under a test harness that shells out.
-pub const O_CLOEXEC: u64 = 0o2_000_000;
+/// An owned file descriptor that closes itself: `oscall`'s handle.
+pub type Fd = oscall::OwnedHandle;
 
-/// An owned file descriptor that closes itself.
+/// Open a path for reading and writing.
 ///
-/// Not `std::os::fd::OwnedFd`, because `accel` reaches the kernel by raw
-/// syscall and converting between the two would mean `std::os::unix`, which is
-/// one more thing that does not exist on every target this crate builds for.
-#[derive(Debug)]
-pub struct Fd(i32);
-
-impl Fd {
-    /// The raw descriptor, for a syscall that needs it.
-    #[must_use]
-    pub const fn raw(&self) -> i32 {
-        self.0
-    }
-
-    /// Adopt a descriptor obtained from a syscall in this crate.
-    ///
-    /// Crate-private on purpose: an [`Fd`] closes on drop, so adopting a
-    /// descriptor somebody else owns would be a double close.
-    pub(crate) const fn from_raw(fd: i32) -> Fd {
-        Fd(fd)
-    }
-}
-
-impl Drop for Fd {
-    #[allow(unsafe_code)]
-    fn drop(&mut self) {
-        // SAFETY: `self.0` came from a successful `openat`, `KVM_CREATE_VM` or
-        // `KVM_CREATE_VCPU` and has not been closed — `Fd` is not `Copy`, is
-        // constructed only from a checked syscall return, and hands out no way
-        // to close it early. `close` dereferences no memory.
-        unsafe {
-            let _ = syscall6(SYS_CLOSE, self.0 as u64, 0, 0, 0, 0, 0);
-        }
-    }
-}
-
-/// Open a path.
-///
-/// `path` must be NUL-terminated; the check is here rather than in a caller
-/// because a missing terminator is the one way this call could read out of
-/// bounds.
+/// Close-on-exec always: a forked child inheriting a vCPU descriptor is a bug
+/// that only shows up under a test harness that shells out, and `oscall`
+/// opens nothing any other way.
 ///
 /// # Errors
 ///
-/// [`Errno::EINVAL`] if `path` is not NUL-terminated, and whatever `openat`
-/// itself returns otherwise — [`Errno::ENOENT`] where there is no KVM module,
-/// [`Errno::EACCES`] where the caller is not in the `kvm` group.
-#[allow(unsafe_code)]
-#[allow(clippy::cast_possible_truncation)]
-pub fn open(path: &[u8], flags: u64) -> SysResult<Fd> {
-    if path.last() != Some(&0) {
-        return Err(Errno::EINVAL);
-    }
-    // SAFETY: `path` is a NUL-terminated byte string (checked immediately
-    // above) that outlives the call, which is the whole of what `openat`
-    // requires of it; `AT_FDCWD` is the documented pseudo-descriptor to use
-    // with an absolute path, and the mode argument is unused without
-    // `O_CREAT`, which these flags never contain.
-    let ret = unsafe { syscall6(SYS_OPENAT, AT_FDCWD, path.as_ptr() as u64, flags, 0, 0, 0) };
-    decode(ret).map(|fd| Fd::from_raw(fd as i32))
+/// Whatever `openat` returns — `ENOENT` where there is no KVM module, `EACCES`
+/// where the caller is not in the `kvm` group — and `EINVAL` for a path with a
+/// NUL in it, which `oscall` refuses before the call.
+pub fn open_rw(path: &str) -> SysResult<Fd> {
+    const RW: oscall::fs::OpenOptions = oscall::fs::OpenOptions::new().read(true).write(true);
+    oscall::fs::open(path, &RW)
 }
 
 /// Perform an `ioctl` whose argument is an integer or a pointer.
+///
+/// An integer argument is passed as a pointer without provenance
+/// ([`core::ptr::without_provenance_mut`]); the kernel sees the same register
+/// either way.
 ///
 /// # Safety
 ///
@@ -268,27 +119,18 @@ pub fn open(path: &[u8], flags: u64) -> SysResult<Fd> {
 ///
 /// Whatever the driver returns.
 #[allow(unsafe_code)]
-pub unsafe fn ioctl(fd: &Fd, request: u64, arg: u64) -> SysResult<i64> {
+#[inline]
+pub unsafe fn ioctl(fd: &Fd, request: u64, arg: *mut c_void) -> SysResult<i64> {
     // SAFETY: `fd` is open for as long as the borrow lasts, which is what the
     // descriptor argument requires. The pairing of `request` with `arg` is the
     // caller's obligation, restated in this function's own `# Safety` section,
     // and there is nothing further this frame can establish.
-    let ret = unsafe { syscall6(SYS_IOCTL, fd.0 as u64, request, arg, 0, 0, 0) };
-    decode(ret)
+    unsafe { oscall::io::unix::ioctl(fd, request, arg) }.map(i64::from)
 }
 
 // ---------------------------------------------------------------------------
 // memory maps
 // ---------------------------------------------------------------------------
-
-/// `PROT_READ | PROT_WRITE`.
-pub const PROT_READ_WRITE: u64 = 0x1 | 0x2;
-/// `MAP_SHARED`.
-pub const MAP_SHARED: u64 = 0x01;
-/// `MAP_PRIVATE`.
-pub const MAP_PRIVATE: u64 = 0x02;
-/// `MAP_ANONYMOUS`.
-pub const MAP_ANONYMOUS: u64 = 0x20;
 
 /// The page size this module assumes, and the granularity every KVM memory
 /// region is required to have.
@@ -306,21 +148,20 @@ pub const PAGE_SIZE: u64 = 4096;
 /// reason this type exists rather than a `Vec`.
 #[derive(Debug)]
 pub struct Mapping {
-    addr: u64,
-    len: u64,
+    map: oscall::mem::Mapping,
 }
 
 impl Mapping {
     /// The host address of the first byte. Page aligned.
     #[must_use]
-    pub const fn addr(&self) -> u64 {
-        self.addr
+    pub fn addr(&self) -> u64 {
+        self.map.as_ptr().addr() as u64
     }
 
     /// The length in bytes. A whole number of pages.
     #[must_use]
     pub const fn len(&self) -> u64 {
-        self.len
+        self.map.len() as u64
     }
 
     /// Whether the mapping is empty.
@@ -329,7 +170,7 @@ impl Mapping {
     /// beside `len`.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.len == 0
+        self.map.is_empty()
     }
 
     /// The mapped bytes, as a slice of atomics.
@@ -345,25 +186,29 @@ impl Mapping {
     /// strongest thing the Rust abstract machine can be told about that. It is
     /// also exactly the element type
     /// [`RamStore`](crate::core::space::RamStore) uses, for the same reason.
+    /// (`oscall::mem::Mapping::as_slice` hands out `&[u8]`, which would be a
+    /// claim that nothing else writes the bytes — untrue here.)
     #[allow(unsafe_code)]
     #[inline]
     #[must_use]
     pub fn cells(&self) -> &[core::sync::atomic::AtomicU8] {
-        // SAFETY: `self` owns a live `mmap` of exactly `self.len` readable and
-        // writable bytes at `self.addr`, held for as long as the returned
-        // borrow — `Mapping` unmaps only in its own `Drop`, which cannot run
-        // while `&self` is alive. `AtomicU8` is `#[repr(transparent)]` over
-        // `UnsafeCell<u8>`, so it has size 1 and alignment 1 and every readable
-        // byte is a valid one; an `mmap` region is page aligned, so the whole
-        // slice is aligned. `self.len` is a multiple of `PAGE_SIZE` and came
-        // from a successful `mmap`, so it is far below `isize::MAX` and the
-        // slice cannot wrap the address space. The reference is shared, never
-        // `&mut`, so concurrent writes by guest hardware or by the kernel are
-        // expressed as relaxed atomic traffic rather than as a data race.
+        // SAFETY: `self.map` owns a live `mmap` of exactly `self.map.len()`
+        // readable and writable bytes (both constructors below ask for
+        // `Protection::READ_WRITE`) at `self.map.as_ptr()`, held for as long
+        // as the returned borrow — `oscall::mem::Mapping` unmaps only in its
+        // own `Drop`, which cannot run while `&self` is alive. `AtomicU8` is
+        // `#[repr(transparent)]` over `UnsafeCell<u8>`, so it has size 1 and
+        // alignment 1 and every readable byte is a valid one; an `mmap` region
+        // is page aligned, so the whole slice is aligned. The length is a
+        // multiple of `PAGE_SIZE` and came from a successful `mmap`, so it is
+        // far below `isize::MAX` and the slice cannot wrap the address space.
+        // The reference is shared, never `&mut`, so concurrent writes by guest
+        // hardware or by the kernel are expressed as relaxed atomic traffic
+        // rather than as a data race.
         unsafe {
             core::slice::from_raw_parts(
-                self.addr as *const core::sync::atomic::AtomicU8,
-                self.len as usize,
+                self.map.as_ptr().cast::<core::sync::atomic::AtomicU8>(),
+                self.map.len(),
             )
         }
     }
@@ -441,59 +286,38 @@ impl Mapping {
     }
 }
 
-impl Drop for Mapping {
-    #[allow(unsafe_code)]
-    fn drop(&mut self) {
-        // SAFETY: `addr`/`len` are exactly what a successful `mmap` in this
-        // module returned and have never been handed to `munmap` before —
-        // `Mapping` is not `Copy` and offers no way to unmap early. Every user
-        // of the region borrows `&self`, so no borrow outlives this drop.
-        unsafe {
-            let _ = syscall6(SYS_MUNMAP, self.addr, self.len, 0, 0, 0, 0);
-        }
+/// `len` as a mapping length: a non-zero whole number of pages, or `EINVAL`.
+///
+/// Checked here rather than left to `oscall`, which rounds a length up to the
+/// next page: a KVM memory region must *be* whole pages, and a short one is a
+/// caller's mistake to report rather than to paper over.
+fn page_len(len: u64) -> SysResult<usize> {
+    if len == 0 || !len.is_multiple_of(PAGE_SIZE) {
+        return Err(os_err(errno::EINVAL));
     }
+    usize::try_from(len).map_err(|_| os_err(errno::EINVAL))
 }
 
 /// Map anonymous, zeroed, private memory.
 ///
 /// # Errors
 ///
-/// [`Errno::EINVAL`] for a zero or unaligned length; otherwise whatever `mmap`
-/// returns.
+/// `EINVAL` for a zero or unaligned length; otherwise whatever `mmap` returns.
 pub fn map_anonymous(len: u64) -> SysResult<Mapping> {
-    map(len, MAP_PRIVATE | MAP_ANONYMOUS, None, 0)
+    let len = page_len(len)?;
+    let map = oscall::mem::Mapping::anonymous(len, Protection::READ_WRITE)?;
+    Ok(Mapping { map })
 }
 
 /// Map `len` bytes of `fd` shared, starting at `offset`.
 ///
 /// # Errors
 ///
-/// [`Errno::EINVAL`] for a zero or unaligned length; otherwise whatever `mmap`
-/// returns.
+/// `EINVAL` for a zero or unaligned length; otherwise whatever `mmap` returns.
 pub fn map_shared(fd: &Fd, len: u64, offset: u64) -> SysResult<Mapping> {
-    map(len, MAP_SHARED, Some(fd), offset)
-}
-
-#[allow(unsafe_code)]
-#[allow(clippy::cast_sign_loss)]
-fn map(len: u64, flags: u64, fd: Option<&Fd>, offset: u64) -> SysResult<Mapping> {
-    if len == 0 || !len.is_multiple_of(PAGE_SIZE) {
-        return Err(Errno::EINVAL);
-    }
-    let raw_fd = match fd {
-        Some(fd) => u64::from(fd.0 as u32),
-        None => -1i64 as u64,
-    };
-    // SAFETY: a null hint lets the kernel choose the address, so no existing
-    // mapping of this process can be replaced; `len` is a non-zero multiple of
-    // the page size (checked above); `fd` is open for the duration of the call
-    // or is `-1`, which is what `MAP_ANONYMOUS` requires. `mmap` dereferences
-    // nothing, and the returned region is owned by the `Mapping` built from it.
-    let ret = unsafe { syscall6(SYS_MMAP, 0, len, PROT_READ_WRITE, flags, raw_fd, offset) };
-    decode(ret).map(|addr| Mapping {
-        addr: addr as u64,
-        len,
-    })
+    let len = page_len(len)?;
+    let map = oscall::mem::Mapping::file(fd, offset, len, Protection::READ_WRITE, Sharing::Shared)?;
+    Ok(Mapping { map })
 }
 
 // ---------------------------------------------------------------------------
@@ -502,7 +326,7 @@ fn map(len: u64, flags: u64, fd: Option<&Fd>, offset: u64) -> SysResult<Mapping>
 
 /// `CLOCK_MONOTONIC`. Not `CLOCK_REALTIME`: a preemption interval must not
 /// change length because somebody stepped the wall clock.
-const CLOCK_MONOTONIC: u64 = 1;
+const CLOCK_MONOTONIC: usize = 1;
 
 /// `SIGEV_THREAD_ID`: deliver to the thread named in `sigev_notify_thread_id`
 /// rather than to the process, so a two-processor board's vCPUs get their own
@@ -514,6 +338,11 @@ const SIGEV_THREAD_ID: i32 = 4;
 /// The kernel's `timer_t` is an `int` in the raw ABI (`__kernel_timer_t`);
 /// glibc's opaque pointer is its own wrapper and does not apply here.
 ///
+/// By raw syscall through `oscall::raw::linux`, because `oscall` has no
+/// POSIX-timer API: its timers are a poller's, armed on a `timerfd`, which
+/// wakes a thread that waits rather than interrupting one that is inside
+/// `KVM_RUN` — and interrupting is the whole job.
+///
 /// Dropping it deletes the timer, so a thread that armed one and then went
 /// away leaves nothing behind to fire at a tid the kernel has reused.
 #[derive(Debug)]
@@ -523,9 +352,9 @@ pub struct IntervalTimer(i32);
 ///
 /// `SIGEV_MAX_SIZE` is 64 bytes: an eight-byte `sigval_t`, two `int`s, and a
 /// twelve-`int` union whose first member is the thread id
-/// (`include/uapi/asm-generic/siginfo.h`). Written out as an array of bytes
-/// rather than as a struct with a padding array because only three fields
-/// carry anything and the rest must read as zero.
+/// (`include/uapi/asm-generic/siginfo.h`). Written out as a struct with a
+/// padding array because only three fields carry anything and the rest must
+/// read as zero.
 #[repr(C, align(8))]
 struct Sigevent {
     value: u64,
@@ -548,13 +377,10 @@ struct Itimerspec {
 /// This thread's kernel thread id, which is what [`IntervalTimer::for_this_thread`]
 /// aims a timer at.
 #[must_use]
-#[allow(unsafe_code)]
 #[allow(clippy::cast_possible_truncation)]
 pub fn thread_id() -> i32 {
-    // SAFETY: `gettid` takes no arguments, dereferences nothing and cannot
-    // fail. There is nothing for a caller to establish.
-    let ret = unsafe { syscall6(SYS_GETTID, 0, 0, 0, 0, 0, 0) };
-    ret as i32
+    // `gettid`. A Linux tid is a `pid_t`, so the narrowing is exact.
+    oscall::thread::id() as i32
 }
 
 impl IntervalTimer {
@@ -581,19 +407,16 @@ impl IntervalTimer {
         // kernel reads and its third an `int` the kernel writes; both locals
         // are live, correctly typed and correctly aligned for the length of
         // the call, and the kernel keeps no pointer into either. The first
-        // argument is a clock id the kernel validates itself.
-        let ret = unsafe {
-            syscall6(
-                SYS_TIMER_CREATE,
+        // argument is a clock id the kernel validates itself. No libc state is
+        // involved: a timer is the kernel's alone.
+        unsafe {
+            oscall::raw::linux::syscall!(
+                TIMER_CREATE,
                 CLOCK_MONOTONIC,
-                (&raw const event) as u64,
-                (&raw mut id) as u64,
-                0,
-                0,
-                0,
+                &raw const event,
+                &raw mut id
             )
-        };
-        decode(ret)?;
+        }?;
         Ok(IntervalTimer(id))
     }
 
@@ -612,11 +435,10 @@ impl IntervalTimer {
     ///
     /// `EINVAL` for a zero interval; otherwise whatever `timer_settime(2)`
     /// returns.
-    #[allow(unsafe_code)]
     #[allow(clippy::cast_possible_wrap)]
     pub fn arm(&self, nanos: u64) -> SysResult<()> {
         if nanos == 0 {
-            return Err(Errno::EINVAL);
+            return Err(os_err(errno::EINVAL));
         }
         let sec = (nanos / 1_000_000_000) as i64;
         let nsec = (nanos % 1_000_000_000) as i64;
@@ -652,18 +474,16 @@ impl IntervalTimer {
         // setting" rather than as a pointer the kernel writes. `self.0` is a
         // timer this process created and has not deleted, because deletion
         // consumes the `IntervalTimer`.
-        let ret = unsafe {
-            syscall6(
-                SYS_TIMER_SETTIME,
-                u64::from(self.0 as u32),
-                0,
-                (spec as *const Itimerspec) as u64,
-                0,
-                0,
-                0,
+        unsafe {
+            oscall::raw::linux::syscall!(
+                TIMER_SETTIME,
+                self.0,
+                0usize,
+                core::ptr::from_ref(spec),
+                0usize
             )
-        };
-        decode(ret).map(|_| ())
+        }
+        .map(|_| ())
     }
 }
 
@@ -674,7 +494,7 @@ impl Drop for IntervalTimer {
         // `self.0` is this process's own timer id, obtained from a checked
         // `timer_create` and deleted exactly once, since `IntervalTimer` is
         // neither `Copy` nor `Clone`.
-        let _ = unsafe { syscall6(SYS_TIMER_DELETE, u64::from(self.0 as u32), 0, 0, 0, 0, 0) };
+        let _ = unsafe { oscall::raw::linux::syscall!(TIMER_DELETE, self.0) };
     }
 }
 

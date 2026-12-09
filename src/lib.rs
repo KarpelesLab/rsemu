@@ -78,8 +78,8 @@
 //! the oracle both are tested against. See [`jit`].
 //!
 //! With `accel-kvm` on a Linux x86-64 host, [`accel`] runs guest code on the
-//! host's own silicon: `/dev/kvm` reached by raw `ioctl` — no libc, no header,
-//! no build script — page-aligned guest RAM handed to the kernel and still
+//! host's own silicon: `/dev/kvm` reached by raw `ioctl` through `oscall` — no
+//! libc, no header, no build script — page-aligned guest RAM handed to the kernel and still
 //! reachable by byte offset from `core::space`, and MMIO and port exits routed
 //! straight back into the address space, so an accelerated guest talks to the
 //! same device models the interpreter does. `accel::state` carries a vCPU's

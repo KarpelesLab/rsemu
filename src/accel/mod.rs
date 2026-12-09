@@ -254,7 +254,7 @@
 //!
 //! | Site | Where | What |
 //! | --- | --- | --- |
-//! | the raw-syscall accel backends | [`sys`] | one `asm!` block, plus the wrappers that establish what each kernel entry point needs — the `ioctl`s, the maps, and the interval timer [`preempt`] arms |
+//! | the raw-syscall accel backends | [`sys`] and [`kvm`]'s `ioctl` wrappers | the syscall instruction is `oscall`'s; what stays is what no wrapper can make safe — an `ioctl` argument the request defines, adopting the descriptor `KVM_CREATE_VM`/`KVM_CREATE_VCPU` return, and the three `timer_*` syscalls [`preempt`] arms, which `oscall` does not wrap |
 //! | the RAM host-pointer fast path | [`sys::Mapping::cells`] | one `from_raw_parts`, for the `kvm_run` page |
 //! | the host signal disposition | [`crate::host::signal`], *not here* | [`preempt`] needs `Signal::PREEMPT` to have a handler, and asks the one module in the tree that installs one |
 //!
@@ -273,13 +273,14 @@
 //!
 //! # Portability
 //!
-//! The whole module is `cfg`-gated to **Linux on x86-64** in `lib.rs`: it is a
-//! `syscall` instruction and a set of `ioctl` numbers, neither of which means
-//! anything on another target. A `wasm32-*` or macOS build with the feature on
+//! The whole module is `cfg`-gated to **Linux on x86-64** in `lib.rs`: it is
+//! Linux system calls (made by `oscall`) and a set of `ioctl` numbers, neither
+//! of which means anything on another target. A `wasm32-*` or macOS build with the feature on
 //! therefore gets a crate with no `accel` at all, rather than one that has it
 //! and refuses. `host/`, `jit/` and `accel/` may use `std` (`CLAUDE.md`); this
-//! module in fact needs none of it, because the kernel is reached by syscall —
-//! the feature implies `std` only to keep it out of the `no_std` gate.
+//! module in fact needs none of it, because the kernel is reached by syscall
+//! through a `no_std` `oscall` — the feature implies `std` only to keep it out
+//! of the `no_std` gate.
 
 use core::fmt;
 
@@ -312,13 +313,13 @@ pub enum AccelError {
     /// **Not a failure.** Every test in this subsystem treats it as a reason to
     /// skip, and a front end should treat it as a reason to fall back to the
     /// interpreter.
-    Unavailable(sys::Errno),
+    Unavailable(sys::Error),
     /// A system call failed.
     Sys {
         /// What was being attempted, for the message.
         what: &'static str,
         /// What the kernel said.
-        errno: sys::Errno,
+        errno: sys::Error,
     },
     /// The host's KVM is there but cannot do what is being asked of it.
     Unsupported(&'static str),
