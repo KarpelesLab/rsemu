@@ -112,6 +112,9 @@ struct Board {
 /// Every entry is behind its own feature, so a build with only `machine-apple1`
 /// — which is what `scripts/check.sh crosshost` builds for its second target —
 /// gets a list of one and still tests the whole shape.
+// Each later push is behind its own feature; with few of them on, clippy sees
+// a `Vec::new()` followed by unconditional pushes only.
+#[allow(clippy::vec_init_then_push)]
 fn boards() -> Vec<Board> {
     let mut boards: Vec<Board> = Vec::new();
 
