@@ -916,6 +916,11 @@ struct Shared {
     write_protect: bool,
     /// Whose command set this is.
     family: Family,
+    /// Whether the part is on a named [`SpiBus`](crate::bus::spi::SpiBus) as
+    /// well as its pins: a transactional master or a mapper may then reach
+    /// it there, and see it between a wired master's frames
+    /// ([`SpiSlave::seen_only_through_master`]).
+    on_bus: bool,
     state: Mutex<State>,
 }
 
@@ -1490,6 +1495,19 @@ impl SpiSlave for Shared {
         true
     }
 
+    /// Yes, when the part is reached through its pins alone. Its time is
+    /// zero (module docs, *Time*): a program or an erase is complete inside
+    /// the frame that commits it, so no busy window, write-enable timeout or
+    /// power-down delay starts at a frame and nothing needs the frame's tick.
+    /// `WP#` is a property and there is no `HOLD#` or ready pin, so MISO is
+    /// its one output. The host sees the array at a snapshot, which catches
+    /// the master up, and at [`Device::flush`], which does so itself. On a
+    /// named bus a second master or a mapper ([`SpiSlave::memory`]) could
+    /// look between a wired master's frames, so there it says no.
+    fn seen_only_through_master(&self) -> bool {
+        !self.on_bus
+    }
+
     fn memory(&self) -> Option<MemoryArray> {
         // Read-only to a mapper: the array changes through a program or an
         // erase frame and nothing else.
@@ -1881,6 +1899,7 @@ impl SpiNor {
             qe_fixed,
             write_protect,
             family,
+            on_bus: bus_name.is_some(),
             state: Mutex::with_rank(
                 LockRank::DEVICE,
                 State::new(addr_bytes, qe_fixed, NVCR_FACTORY),
@@ -2089,7 +2108,11 @@ impl Device for SpiNor {
 
     fn flush(&self) -> Result<()> {
         // What a run ends with: nothing else is going to write these bytes
-        // to the file they came from.
+        // to the file they came from. A master delivering frames late may
+        // still owe the part the frame that committed the last program — a
+        // machine flush, unlike a snapshot, catches nothing up — so it is
+        // brought to the present first (`SpiSlave::seen_only_through_master`).
+        self.pins.catch_up();
         self.write_back()
     }
 
