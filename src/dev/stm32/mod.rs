@@ -55,6 +55,7 @@
 //! | [`rcc`] | `st.rcc` | the reset and clock controller: ready bits, the PLL and prescaler tree, the peripheral gates, the backup domain |
 //! | [`rcc_f0`] | `st.rcc-f0` | the STM32F0's reset and clock controller (RM0091 §6): its own register file, HSI48, the PLL and prescalers re-rating the board's clock nodes, the gate banks |
 //! | [`icache`] | `st.icache` | the U5 ICACHE and DCACHE control blocks: invalidation and clean commands with their busy and end flags, no actual caching |
+//! | [`ramcfg`] | `st.ramcfg` | the U5 SRAM configuration controller: per-SRAM register sets, the ECC and erase keys, and the erase (RM0456 §6) |
 //! | [`pwr`] | `st.pwr` | the power controller: `DBP`, voltage scaling and the F42x over-drive |
 //! | [`rng`] | `st.rng` | the random number generator: `CR`/`SR`/`DR`, both error paths, and a stream the machine seeds |
 //! | [`adc`] | `st.adc` | the STM32L4 ADC block or, by `variant = "h7"`, the H7's sixteen-bit one: ADC1–3 and their common registers, converting the levels a board puts on each channel |
@@ -190,10 +191,10 @@ pub mod quadspi;
 pub mod exti;
 #[cfg(feature = "dev-stm32-tim")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-stm32-tim")))]
-pub mod tim;
 pub mod lptim;
 #[cfg(feature = "dev-stm32-tim")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-stm32-tim")))]
+pub mod tim;
 
 #[cfg(feature = "dev-stm32-exti")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-stm32-exti")))]
@@ -285,6 +286,9 @@ pub mod pwr;
 #[cfg(feature = "dev-stm32-icache")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-stm32-icache")))]
 pub mod icache;
+#[cfg(feature = "dev-stm32-icache")]
+#[cfg_attr(docsrs, doc(cfg(feature = "dev-stm32-icache")))]
+pub mod ramcfg;
 
 #[cfg(feature = "dev-stm32-rng")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-stm32-rng")))]
@@ -485,12 +489,12 @@ pub fn register_classes(registry: &mut crate::core::Registry) -> Result<()> {
     quadspi::register(registry)?;
     #[cfg(feature = "dev-stm32-tim")]
     tim::register(registry)?;
+    #[cfg(feature = "dev-stm32-tim")]
+    lptim::register(registry)?;
     #[cfg(feature = "dev-stm32-exti")]
     exti::register(registry)?;
     #[cfg(feature = "dev-stm32-exti")]
     syscfg::register(registry)?;
-    #[cfg(feature = "dev-stm32-tim")]
-    lptim::register(registry)?;
     #[cfg(feature = "dev-stm32-firewall")]
     firewall::register(registry)?;
     #[cfg(feature = "dev-stm32-gtzc")]
@@ -535,6 +539,8 @@ pub fn register_classes(registry: &mut crate::core::Registry) -> Result<()> {
     pwr::register(registry)?;
     #[cfg(feature = "dev-stm32-icache")]
     icache::register(registry)?;
+    #[cfg(feature = "dev-stm32-icache")]
+    ramcfg::register(registry)?;
     #[cfg(feature = "dev-stm32-rng")]
     rng::register(registry)?;
     #[cfg(feature = "dev-stm32-rtc")]
@@ -608,14 +614,14 @@ pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
     quadspi::bind(bindings)?;
     #[cfg(feature = "dev-stm32-tim")]
     tim::bind(bindings)?;
+    #[cfg(feature = "dev-stm32-tim")]
+    lptim::bind(bindings)?;
     #[cfg(feature = "dev-stm32-exti")]
     exti::bind(bindings)?;
     #[cfg(feature = "dev-stm32-exti")]
     syscfg::bind(bindings)?;
     #[cfg(feature = "dev-stm32-firewall")]
     firewall::bind(bindings)?;
-    #[cfg(feature = "dev-stm32-tim")]
-    lptim::bind(bindings)?;
     #[cfg(feature = "dev-stm32-gtzc")]
     gtzc::bind(bindings)?;
     #[cfg(feature = "dev-stm32-gpdma")]
@@ -658,6 +664,8 @@ pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
     pwr::bind(bindings)?;
     #[cfg(feature = "dev-stm32-icache")]
     icache::bind(bindings)?;
+    #[cfg(feature = "dev-stm32-icache")]
+    ramcfg::bind(bindings)?;
     #[cfg(feature = "dev-stm32-rng")]
     rng::bind(bindings)?;
     #[cfg(feature = "dev-stm32-rtc")]
@@ -732,6 +740,8 @@ pub fn schemas() -> Vec<ClassSchema> {
     out.push(quadspi::schema());
     #[cfg(feature = "dev-stm32-tim")]
     out.push(tim::schema());
+    #[cfg(feature = "dev-stm32-tim")]
+    out.push(lptim::schema());
     #[cfg(feature = "dev-stm32-exti")]
     out.extend([exti::schema(), syscfg::schema()]);
     #[cfg(feature = "dev-stm32-firewall")]
@@ -740,8 +750,6 @@ pub fn schemas() -> Vec<ClassSchema> {
     out.push(gtzc::schema());
     #[cfg(feature = "dev-stm32-gpdma")]
     out.push(gpdma::schema());
-    #[cfg(feature = "dev-stm32-tim")]
-    out.push(lptim::schema());
     #[cfg(feature = "dev-stm32-crc")]
     out.extend([crc::schema()]);
     #[cfg(feature = "dev-stm32-fmc")]
@@ -778,6 +786,8 @@ pub fn schemas() -> Vec<ClassSchema> {
     out.push(pwr::schema());
     #[cfg(feature = "dev-stm32-icache")]
     out.push(icache::schema());
+    #[cfg(feature = "dev-stm32-icache")]
+    out.push(ramcfg::schema());
     #[cfg(feature = "dev-stm32-rng")]
     out.push(rng::schema());
     #[cfg(feature = "dev-stm32-rtc")]

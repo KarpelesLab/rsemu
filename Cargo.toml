@@ -3359,8 +3359,12 @@ dev-stm32-pwr = []
 # lazily-advanced clock domain, BSYENDF; the DCACHE's CR.STARTCMD runs
 # BUSYCMDF to CMDENDF; IER drives an `irq` pin, FCR clears, the hit/miss
 # monitors read zero. Without it HAL_ICACHE_Invalidate, HAL_ICACHE_Disable and
-# HAL_DCACHE_CleanByAddr spin forever. From RM0456 and ST's Apache-2.0 CMSIS
-# `stm32u585xx.h`. `no_std + alloc`, no `unsafe`, no dependencies.
+# HAL_DCACHE_CleanByAddr spin forever. Also the U5's SRAM configuration
+# controller, `st.ramcfg` (src/dev/stm32/ramcfg.rs): a register set per SRAM
+# that reads back, the ECC and erase keys, and an erase that zeroes the SRAM
+# it is linked to (RM0456 §6). From RM0456 and ST's Apache-2.0 CMSIS
+# `stm32u585xx.h`/`stm32u5g9xx.h`. `no_std + alloc`, no `unsafe`, no
+# dependencies.
 dev-stm32-icache = []
 
 # The STM32 random number generator (src/dev/stm32/rng.rs): one class, `st.rng`,
