@@ -441,3 +441,17 @@ fn the_class_is_registrable_and_agrees_with_its_schema() {
     assert!(Device::is_runnable(&d));
     assert!(Device::run_idle(&d));
 }
+
+#[test]
+fn a_linear_channel_runs_past_256_beats() {
+    // Issue #242: the burst counters only exist on channels 12-15; a linear
+    // channel that counted them overflowed a `u8` at its 256th beat.
+    let (d, _space, ram) = board(false);
+    let src: Vec<u8> = (0..1200u32).map(|i| (i * 7 + 3) as u8).collect();
+    fill(&ram, 0x1000, &src);
+    program(&d, 0, WORDS, 1200, 0x1000, 0x4000, NSU);
+    wr(&d, ch(0, CR), CR_EN, NSU);
+    assert_eq!(d.pump(1000), 300, "300 word beats");
+    assert_eq!(bytes(&ram, 0x4000, 1200), src);
+    assert_eq!(rd(&d, ch(0, SR), NSU) & SR_TCF, SR_TCF);
+}

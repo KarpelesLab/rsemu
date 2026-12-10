@@ -800,7 +800,12 @@ impl Shared {
         if ch.tr1 & TR1_SINC != 0 {
             ch.sar = ch.sar.wrapping_add(sdw);
         }
-        ch.src_beats += 1;
+        // Only the 2D channels have burst counters (RM0456 §17.4): a linear
+        // channel's would only ever grow, and overflow its `u8` at the
+        // 256th beat.
+        if n >= FIRST_2D {
+            ch.src_beats += 1;
+        }
         if n >= FIRST_2D && u32::from(ch.src_beats) > (ch.tr1 >> TR1_SBL_SHIFT) & 0x3f {
             ch.src_beats = 0;
             let sao = ch.tr3 & 0x1fff;
@@ -859,7 +864,9 @@ impl Shared {
             if ch.tr1 & TR1_DINC != 0 {
                 ch.dar = ch.dar.wrapping_add(ddw);
             }
-            ch.dst_beats += 1;
+            if n >= FIRST_2D {
+                ch.dst_beats += 1;
+            }
             if n >= FIRST_2D && u32::from(ch.dst_beats) > (ch.tr1 >> TR1_DBL_SHIFT) & 0x3f {
                 ch.dst_beats = 0;
                 let dao = (ch.tr3 >> 16) & 0x1fff;
