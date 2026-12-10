@@ -4,7 +4,8 @@
 # ROADMAP.md §0 and CLAUDE.md state two rules, and CI was checking one:
 #
 #   1. the **library's** baseline build (`--no-default-features --features
-#      std`) reaches no crate but `rsemu` -- the default features are the
+#      std`) reaches no crate but `rsemu` and the split crates it is built
+#      from (`rsemu-core`, ...; docs/split/design.md §3.3) -- the default features are the
 #      binary's, and include the permitted dependencies, so the rule is held
 #      where an embedder starts rather than where the CLI does;
 #   2. "several siblings pull external crates under optional features, so CI
@@ -34,11 +35,22 @@ cd "$(dirname "$0")/.."
 # CLAUDE.md's permitted list, verbatim.
 PERMITTED="pktkit compcol purecrypto fstool puremp noroi oscall oxideav-png minifb"
 
+# The split crates (docs/split/design.md §3.3): rsemu's own library, published
+# from github.com/rsemu, so a dependency on one is a dependency on this project.
+is_split_crate() {
+  case "$1" in
+    rsemu-*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 fail=0
 
 echo "== the library's baseline tree (--no-default-features --features std) =="
-n=$(cargo tree --no-default-features --features std --edges normal --prefix none | sort -u | tee /dev/stderr | wc -l)
-if [ "$n" -ne 1 ]; then
+# Every crate in it is `rsemu` itself or a split crate.
+n=$(cargo tree --no-default-features --features std --edges normal --prefix none | sort -u | tee /dev/stderr \
+  | grep -cv '^rsemu\(-[a-z0-9-]*\)\? v')
+if [ "$n" -ne 0 ]; then
   echo "::error title=dependency policy::the library's baseline build gained a dependency"
   fail=1
 fi
@@ -66,6 +78,7 @@ print("\n".join(names))
 fi
 printf '%s\n' "$direct"
 for d in $direct; do
+  is_split_crate "$d" && continue
   case " $PERMITTED " in
     *" $d "*) ;;
     *)
