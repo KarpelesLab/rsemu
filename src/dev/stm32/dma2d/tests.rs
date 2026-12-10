@@ -1108,7 +1108,7 @@ fn a_ycbcr_pixel_is_opaque_before_am_and_strides_by_pl_plus_lo() {
 
 #[test]
 fn the_ycbcr_configuration_errors_are_those_of_section_19_3_13() {
-    let image = vec![0x80; 4 * 384];
+    let image = alloc::vec![0x80; 4 * 384];
     let refused = |rig: &Rig, cr: u32, what: &str| {
         rig.poke(IFCR, ISR_ALL);
         rig.poke(CR, cr | CR_START);
