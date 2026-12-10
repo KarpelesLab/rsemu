@@ -152,7 +152,7 @@ object pclk1  "clock" { clock = hclk / 4 }
 object pclk2  "clock" { clock = hclk / 2 }
 
 object rcc "st.rcc" {
-  clock = hse, variant = "f4", hse = 8000000,
+  clock = hse, variant = "f4",
   sysclk = "sysclk", hclk = "hclk", pclk1 = "pclk1", pclk2 = "pclk2"
 }
 
@@ -160,12 +160,21 @@ object cpu  "cpu.arm.v7m" { clock = hclk, … }
 object tim2 "st.tim"      { clock = pclk1 * 2, … }
 ```
 
-Two things this asks of the author, neither of which the device can check:
+Two things this asks of the author:
 
-* **`hse` has to be the truth.** It is the reference every rating is measured
-  against, and it already has to agree with the board's `osc hse`.
+* **The crystal has to be the truth, and it is written once.** The HSE is the
+  reference every rating is measured against. With no `hse` property `st.rcc`
+  reads it at bind from its own clock domain — `clock = hse` is the board's
+  `osc` — and whichever way it arrives, bind refuses a top-level output
+  (`sysclk`, or `rtcclk` against the LSE) whose parent domain runs at anything
+  else, because that would scale every rate the guest programs (rsemu#238).
+  The STM32 machine files take the crystal as one parameter, `hse-hz` (`hse`
+  on the H747/H757, whose `osc` is `hse-osc`), and
+  write every fixed domain that is not physically the HSE — MSIS, HSI48, a
+  pixel clock — as `hse * RATE / hse-hz`, an exact rate that does not move
+  when a board fits another crystal.
 * **The chain has to be the chain.** Each output is rated against the nearest
-  output above it that this instance was given, falling through to `hse`. A
+  output above it that this instance was given, falling through to the HSE. A
   board that names only `pclk1` gets `pclk1 / hse`, which is right if that is
   how it wired the domain and wrong if it is not.
 

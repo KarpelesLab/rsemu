@@ -76,10 +76,16 @@ machine "stm32u5g9-tz" {
   # SECBOOTADD0's factory value: the flash's Secure alias.
   param boot         = 0x0C000000
 
-  # The reference oscillator. The Discovery kit fits a 16 MHz HSE crystal;
-  # every internal source is an exact ratio of it (docs/techniques/
-  # clock-control.md, "It does not reparent"). MSIS's 4 MHz is hse / 4.
-  osc hse = 16000000 Hz
+  # The HSE crystal, in Hz: the Discovery kit fits 16 MHz. A board with
+  # another one overrides this and nothing else — `st.rcc` takes the
+  # crystal from the `osc` it is clocked from (rsemu#238).
+  param hse-hz = 16000000
+
+  # The reference oscillator. Every internal source is an exact ratio of
+  # it (docs/techniques/clock-control.md, "It does not reparent"),
+  # written `hse * RATE / hse-hz` so that its rate does not move with
+  # the crystal: MSIS's 4 MHz is hse * 4000000 / hse-hz.
+  osc hse = hse-hz Hz
   osc lsi = 32000 Hz
   # The 32.768 kHz LSE crystal both boards fit, the RTC's own can.
   osc lse = 32768 Hz
@@ -89,7 +95,7 @@ machine "stm32u5g9-tz" {
 
   # The clock tree RCC drives, at its reset values: SYSCLK on MSIS, every
   # prescaler at /1. RCC re-rates these as the firmware reprograms it.
-  object sysclk  "clock" { clock = hse / 4 }
+  object sysclk  "clock" { clock = hse * 4000000 / hse-hz }
   object hclk    "clock" { clock = sysclk }
   object pclk1   "clock" { clock = hclk }
   object pclk2   "clock" { clock = hclk }
@@ -110,8 +116,8 @@ machine "stm32u5g9-tz" {
   # DSI's lane byte clock (its own D-PHY PLL, WRPCR): fixed domains, not
   # derived from what firmware programs. 25 MHz and 62.5 MHz, a 500
   # Mbit/s lane.
-  object pixclk  "clock" { clock = hse * 25 / 16 }
-  object laneclk "clock" { clock = hse * 125 / 32 }
+  object pixclk  "clock" { clock = hse * 25000000 / hse-hz }
+  object laneclk "clock" { clock = hse * 62500000 / hse-hz }
 
   space mem { width = 32 }
 
@@ -129,8 +135,10 @@ machine "stm32u5g9-tz" {
     vtor          = boot            # SECBOOTADD0
   }
 
+  # The flash interface counts its program and erase times in ticks: a
+  # fixed 16 MHz, whatever the crystal.
   object eflash "st.flash" {
-    clock   = hse
+    clock   = hse * 16000000 / hse-hz
     variant = "u5"
     size    = flash
     image   = "firmware"
@@ -144,10 +152,10 @@ machine "stm32u5g9-tz" {
   object sram4 "ram" { size = 16K }
   object bkpsram "ram" { size = 2K }
 
+  # Clocked from the HSE, which is how it knows the crystal: no `hse`.
   object rcc "st.rcc" {
     clock   = hse
     variant = "u5"
-    hse     = 16000000
     lsi     = 32000, lse = 32768
     sysclk  = "sysclk", hclk = "hclk"
     pclk1   = "pclk1", pclk2 = "pclk2", pclk3 = "pclk3"
@@ -157,7 +165,7 @@ machine "stm32u5g9-tz" {
     # The reset controller: a cause resets the whole chip, not the core alone.
     system-reset = true
   }
-  object pwr "st.pwr" { clock = hse, variant = "u5" }
+  object pwr "st.pwr" { clock = hse * 16000000 / hse-hz, variant = "u5" }
   object icache "st.icache" { clock = hclk, variant = "icache" }
   object dcache1 "st.icache" { clock = hclk, variant = "dcache" }
   # DCACHE2, the GPU2D's data cache (RM0456 §9): DCACHE1's register block.
@@ -226,7 +234,7 @@ machine "stm32u5g9-tz" {
   }
   # The RNG runs on HSI48. Its numbers come from `seed`, not from the host:
   # docs/platforms/stm32f407.md has why.
-  object rng  "st.rng"  { clock = hse * 3, seed = seed, variant = "u5" }
+  object rng  "st.rng"  { clock = hse * 48000000 / hse-hz, seed = seed, variant = "u5" }
   # The clock recovery system (RM0456, its CRS chapter): HSI48's trim
   # against the USB start of frame, the block firmware that clocks USB
   # from HSI48 configures. The U5's TRIM is 7 bits, resetting to 64.
@@ -253,8 +261,8 @@ machine "stm32u5g9-tz" {
 
   # USB OTG_FS (RM0456 §72): the DWC2 core in the U5's revision -- twelve
   # host channels, six endpoints, 1.25 KiB of FIFO, CID 0x3000 -- on the
-  # named bus `usb`, its 48 MHz a fixed domain (HSI48, hse * 3).
-  object otgfs "usb.dwc2" { clock = hse * 3, bus = "usb", variant = "u5" }
+  # named bus `usb`, its 48 MHz a fixed domain (HSI48).
+  object otgfs "usb.dwc2" { clock = hse * 48000000 / hse-hz, bus = "usb", variant = "u5" }
   # TAMP (RM0456 §64): the backup registers and tamper detection the U5's
   # RTC no longer carries, in the backup domain. TAMP_IN1 is PC13
   # (§63.3.3); the other tamper pins are the board's to wire.
@@ -318,7 +326,7 @@ machine "stm32u5g9-tz" {
   # `clock` is its 48 MHz kernel clock (ICLK, RCC_CCIPR2.SDMMCSEL = 0, RM0456
   # §11.8): a polled card-to-host transfer crosses DAT at `SDMMC_CK`, that
   # clock / (2 x CLKDIV).
-  object sdmmc1 "stm32.sdmmc" { clock = hse * 3, space = mem, variant = "u5", slot = sd-slot }
+  object sdmmc1 "stm32.sdmmc" { clock = hse * 48000000 / hse-hz, space = mem, variant = "u5", slot = sd-slot }
 
   # The global TrustZone controller: TZSC, TZIC and the MPCBBs. Each
   # link names the object behind the gate region of the same name.

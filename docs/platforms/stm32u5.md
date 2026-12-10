@@ -174,6 +174,15 @@ are the nodes of that tree, and `st.rcc` re-rates them
 internal source is an exact ratio of the declared 16 MHz HSE; the physical
 independence of the RC oscillators is not modelled.
 
+The crystal is the parameter **`hse-hz`** (16 MHz, the Discovery kits'), and
+a board with another one overrides it and nothing else: `st.rcc` reads the
+crystal from the `osc` it is clocked from, and the fixed domains that are not
+the HSE — MSIS, HSI48 for the RNG, OTG and SDMMC1, the LTDC's pixel clock, the
+DSI lane clock, the flash interface and PWR — are written `hse * RATE /
+hse-hz`, so they keep their rates (rsemu#238). `-p hse-hz=32000000` with
+PLL1 at M = 2, N = 10, R = 1 is a 160 MHz core; `tests/stm32_hse_crystal.rs`
+runs it.
+
 The **peripheral clocks are gated**, too: every peripheral whose enable bit
 resets to zero has `rcc.<bus>en<bit> -> <dev>.enable` and the matching reset
 wire, so a driver that forgets `__HAL_RCC_xxx_CLK_ENABLE()` talks to a dead

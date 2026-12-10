@@ -104,8 +104,9 @@ const DONE: u32 = 9;
 /// The board file's RNG and USART1, and what this test puts in their place:
 /// an RNG whose words take long enough to wait for at 4 MHz, and a USART
 /// whose frames take the time `BRR` says.
-const STOCK_RNG: &str = r#"object rng  "st.rng"  { clock = hse, seed = seed }"#;
-const SLOW_RNG: &str = r#"object rng  "st.rng"  { clock = hse, seed = seed, latency = 8000 }"#;
+const STOCK_RNG: &str = r#"object rng  "st.rng"  { clock = hse * 8000000 / hse-hz, seed = seed }"#;
+const SLOW_RNG: &str =
+    r#"object rng  "st.rng"  { clock = hse * 8000000 / hse-hz, seed = seed, latency = 8000 }"#;
 const STOCK_USART: &str =
     r#"object usart1  "st.usart" { clock = uartclk, variant = "f7", port = "usart1" }"#;
 const TIMED_USART: &str =

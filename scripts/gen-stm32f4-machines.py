@@ -179,13 +179,13 @@ EDITS = [
         "  # first. `variant = \"f4\"` is the plain F405/F407 block — `CR` and `CSR` and\n"
         "  # nothing else. An F427/F429 is `\"f42x\"`, which adds the over-drive bits.\n"
         "  object pwr \"st.pwr\" {\n"
-        "    clock   = hse\n"
+        "    clock   = hse * 8000000 / hse-hz\n"
         '    variant = "f4"\n',
         "  # first. `variant = \"f42x\"` is the F427/F429 block: the F405/F407's `CR`\n"
         "  # and `CSR` plus the over-drive bits, which answer `ODRDY`/`ODSWRDY` so a\n"
         "  # driver's 180 MHz path runs to completion.\n"
         "  object pwr \"st.pwr\" {\n"
-        "    clock   = hse\n"
+        "    clock   = hse * 8000000 / hse-hz\n"
         '    variant = "f42x"\n',
     ),
     (
@@ -776,13 +776,13 @@ FMC_F469 = """\
   param lcd-id3  = 0x00
 
   object ltdc "st.ltdc" {
-    clock  = hse * 417 / 80
+    clock  = hse * 41700000 / hse-hz
     space  = dmabus
     width  = 480
     height = 800
   }
   object dsi "st.dsi" {
-    clock = hse * 125 / 16
+    clock = hse * 62500000 / hse-hz
     panel = lcd
     ltdc  = ltdc
   }
@@ -848,7 +848,7 @@ TOUCH_F469 = """\
   param touch-address = 0x38
 
   object touch "focaltech.ft6x06" {
-    clock   = hse / 8
+    clock   = hse * 1000000 / hse-hz
     address = touch-address
     width   = 480
     height  = 800

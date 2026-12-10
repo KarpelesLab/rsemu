@@ -294,7 +294,7 @@ def otg_fs(p):
             "  # the named USB bus `usb`, its 48 MHz a fixed domain as on the L476",
             "  # (the comments in machines/stm32l476.machine say what that leaves out).",
             "  object otgfs \"usb.dwc2\" {",
-            "    clock     = hse * 6",
+            "    clock     = hse * 48000000 / hse-hz",
             "    bus       = \"usb\"",
             "    variant   = \"l4\"",
             "    channels  = 12",
@@ -323,7 +323,7 @@ def otg_fs(p):
         "  # name to be the other end of the cable.",
         "  #",
         "  # Its clock is the 48 MHz domain (§47.4.3: \"The USB OTG_FS receives the",
-        "  # 48 MHz clock from the reset and clock controller\"), here hse * 6. It",
+        "  # 48 MHz clock from the reset and clock controller\"), a fixed 48 MHz. It",
         "  # is a fixed domain: RCC_CCIPR.CLK48SEL — which of PLLSAI1 \"Q\", PLL \"Q\"",
         "  # or the MSI supplies it, and \"no clock selected\" at its reset value",
         "  # (§6.4.28) — is not modelled, so the block has its 48 MHz whatever",
@@ -331,7 +331,7 @@ def otg_fs(p):
         "  # the host role counts it (HFIR's frame interval); the device role has",
         "  # no timer in this model.",
         "  object otgfs \"usb.dwc2\" {",
-        "    clock     = hse * 6",
+        "    clock     = hse * 48000000 / hse-hz",
         "    bus       = \"usb\"",
         "    variant   = \"l4\"",
         "    channels  = 12",
@@ -529,12 +529,17 @@ def body(name, p):
     w("  param ahb2-base   = 0x48000000")
     w("  param dbgmcu-base = 0xE0042000")
     w("")
-    w("  # The reference oscillator. 8 MHz is `HSE_VALUE` in ST's HAL")
-    w("  # configuration template; `st.rcc`'s `hse` below has to agree with it.")
-    w("  # Every internal source is an exact ratio of it")
-    w("  # (docs/techniques/clock-control.md, \"It does not reparent\"): the MSI's")
-    w("  # reset 4 MHz is hse / 2.")
-    w("  osc hse = 8000000 Hz")
+    w("  # The HSE crystal, in Hz: 8 MHz is `HSE_VALUE` in ST's HAL configuration")
+    w("  # template. A board with another one overrides this and nothing else —")
+    w("  # `st.rcc` takes the crystal from the `osc` it is clocked from")
+    w("  # (rsemu#238).")
+    w("  param hse-hz = 8000000")
+    w("")
+    w("  # The reference oscillator. Every internal source is an exact ratio of")
+    w("  # it (docs/techniques/clock-control.md, \"It does not reparent\"),")
+    w("  # written `hse * RATE / hse-hz` so that its rate does not move with the")
+    w("  # crystal: the MSI's reset 4 MHz is hse * 4000000 / hse-hz.")
+    w("  osc hse = hse-hz Hz")
     w("  osc lsi = 32000 Hz")
     w("  osc lse = 32768 Hz")
     w("  # One tick of a USART's domain is one character time: 115200 baud, 10")
@@ -543,7 +548,7 @@ def body(name, p):
     w("")
     w("  # The clock tree RCC drives, at its reset values: SYSCLK on the MSI at")
     w("  # 4 MHz, every prescaler at /1. RCC re-rates these.")
-    w("  object sysclk  \"clock\" { clock = hse / 2 }")
+    w("  object sysclk  \"clock\" { clock = hse * 4000000 / hse-hz }")
     w("  object hclk    \"clock\" { clock = sysclk }")
     w("  object pclk1   \"clock\" { clock = hclk }")
     w("  object pclk2   \"clock\" { clock = hclk }")
@@ -593,10 +598,10 @@ def body(name, p):
     if l4p:
         w(f"  object sram3 \"ram\" {{ size = {p['sram3']} }}")
     w("")
+    w("  # Clocked from the HSE, which is how it knows the crystal: no `hse`.")
     w("  object rcc \"st.rcc\" {")
     w("    clock   = hse")
     w(f"    variant = \"{'l4plus' if l4p else 'l49' if l49 else 'l4'}\"")
-    w("    hse     = 8000000")
     w("    lsi     = 32000")
     w("    lse     = 32768")
     w("    sysclk  = \"sysclk\", hclk = \"hclk\"")
@@ -608,9 +613,9 @@ def body(name, p):
     w("  }")
     if l4p:
         w("  # `CR5.R1MODE`, the range 1 boost mode 120 MHz needs (RM0432 §5.4.26).")
-        w("  object pwr \"st.pwr\" { clock = hse, variant = \"l4plus\" }")
+        w("  object pwr \"st.pwr\" { clock = hse * 8000000 / hse-hz, variant = \"l4plus\" }")
     else:
-        w("  object pwr \"st.pwr\" { clock = hse, variant = \"l4\" }")
+        w("  object pwr \"st.pwr\" { clock = hse * 8000000 / hse-hz, variant = \"l4\" }")
     w("")
     if l4p:
         w("  # MEM_MODE (RM0432 §9.2.1): 000 main flash, 001 system flash, 010 FMC")
@@ -743,7 +748,7 @@ def body(name, p):
     if l4p:
         w("  # `RNG_CR` has CED at 5 (`RNG_CR_CED_Pos`). The RNG has its own clock;")
         w("  # its numbers come from `seed`, not the host.")
-        w("  object rng  \"st.rng\"  { clock = hse, seed = seed, ced = true }")
+        w("  object rng  \"st.rng\"  { clock = hse * 8000000 / hse-hz, seed = seed, ced = true }")
         w("  # The HASH processor: SHA-1, SHA-224, SHA-256, MD5 and HMAC (RM0432 §35,")
         w("  # the block `variant = \"v2\"` models).")
         w("  object hash \"st.hash\" { variant = \"v2\" }")
@@ -754,7 +759,7 @@ def body(name, p):
     else:
         w("  # `RNG_CR` is RNGEN and IE alone: no CED. The RNG has its own clock; its")
         w("  # numbers come from `seed`, not the host.")
-        w("  object rng  \"st.rng\"  { clock = hse, seed = seed }")
+        w("  object rng  \"st.rng\"  { clock = hse * 8000000 / hse-hz, seed = seed }")
     w("  object rtc  \"st.rtc\"  { clock = rtcclk, epoch = \"2024-01-01T00:00:00\" }")
     w("")
     if l4p:
@@ -823,12 +828,12 @@ def body(name, p):
         w("  # `clock` is its 48 MHz kernel clock (RCC_CCIPR2.SDMMCSEL = 0, RM0432): a polled")
         w("  # card-to-host transfer crosses DAT at `SDMMC_CK`, that clock /")
         w("  # (2 x CLKDIV).")
-        w(f"  object sdmmc1 \"stm32.sdmmc\" {{ clock = hse * 6, slot = sd-slot, space = {dspace} }}")
+        w(f"  object sdmmc1 \"stm32.sdmmc\" {{ clock = hse * 48000000 / hse-hz, slot = sd-slot, space = {dspace} }}")
     else:
         w("  # SDMMC1: the older SDIO block under its L4 name. `clock` is its 48 MHz")
         w("  # kernel clock (RM0351 §45.3): a polled card-to-host transfer crosses")
         w("  # DAT at `SDMMC_CK`, that clock / (CLKDIV + 2).")
-        w("  object sdmmc1 \"stm32.sdio\" { clock = hse * 6, slot = sd-slot }")
+        w("  object sdmmc1 \"stm32.sdio\" { clock = hse * 48000000 / hse-hz, slot = sd-slot }")
     w("")
     if l4p:
         w("  # DMA1/DMA2, seven channels each, with no `CSELR`: their requests come")

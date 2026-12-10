@@ -383,7 +383,7 @@ FFFF 256 KB OTG_FS"); `wire otgfs.irq -> cpu.irq67` (Table 61, position 67:
 `rcc.ahb2rst12` to its `enable` and `reset` (§6.4.17: "Bit 12 OTGFSEN: OTG
 full speed clock enable"; §6.4.11: "Bit 12 OTGFSRST: USB OTG FS reset"); the
 device half on port 0 of the named USB bus `usb`. Its clock is a fixed 48 MHz
-domain, `hse * 6`.
+domain, `hse * 48000000 / hse-hz`: 48 MHz whatever the crystal.
 
 **What is and is not modelled around it.**
 

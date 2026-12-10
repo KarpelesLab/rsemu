@@ -382,10 +382,13 @@ no source. A WB's PWR has no `PWREN`: no `enable`/`reset` wire.
 
 ## Open
 
-- **The RCC is told its crystal twice**: once as the `osc` a machine file
-  declares and once as this device's `hse`/`lse` properties. Nothing checks that
-  the two agree, and `hse` is now load-bearing twice over — it is also the
-  reference every driven clock output's ratio is measured against.
+- **The LSE is still told twice**: once as the `osc` a machine file declares
+  and once as the `lse` property. The HSE no longer is — with no `hse`
+  property the controller takes it from its own clock domain, the `osc` it is
+  clocked from, and the STM32 machine files take it as one parameter,
+  `hse-hz` (rsemu#238). Both are checked at bind: a driven `sysclk` (or
+  `rtcclk`) whose parent domain does not run at the `hse` (or `lse`) it is
+  rated against is a build error, not a silently scaled PLL.
 - **No board in `machines/` names a clock output yet**, so on every shipped
   board the rates are still fixed at what the machine file declares and only
   the published [`Clocks`] table moves. Rewriting one is a behavioural change:

@@ -104,11 +104,17 @@ machine "stm32f205" {
   param ahb2-base   = 0x50000000
   param dbgmcu-base = 0xE0042000
 
-  # The reference crystal. 8 MHz is `HSE_VALUE` in ST's F2 HAL
-  # configuration template and what a 120 MHz configuration divides by M = 8;
-  # `st.rcc`'s `hse` below has to agree with it. The HSI's 16 MHz is hse * 2,
-  # an exact ratio (docs/techniques/clock-control.md, "It does not reparent").
-  osc hse = 8000000 Hz
+  # The HSE crystal, in Hz. 8 MHz is `HSE_VALUE` in ST's F2 HAL
+  # configuration template and what a 120 MHz configuration divides by M = 8.
+  # A board with another one overrides this and nothing else: `st.rcc` takes
+  # the crystal from the `osc` it is clocked from (rsemu#238).
+  param hse-hz = 8000000
+
+  # The reference crystal. Every internal source is an exact ratio of it
+  # (docs/techniques/clock-control.md, "It does not reparent"), written
+  # `hse * RATE / hse-hz` so that its rate does not move with the crystal:
+  # the HSI's 16 MHz is hse * 16000000 / hse-hz.
+  osc hse = hse-hz Hz
   osc lsi = 32000 Hz
   osc lse = 32768 Hz
   # One tick of a USART's domain is one character time: 115200 baud, 10
@@ -117,7 +123,7 @@ machine "stm32f205" {
 
   # The clock tree RCC drives, at its reset values: SYSCLK on the HSI at
   # 16 MHz, every prescaler at /1 (RM0033 §5.3.3). RCC re-rates these.
-  object sysclk  "clock" { clock = hse * 2 }
+  object sysclk  "clock" { clock = hse * 16000000 / hse-hz }
   object hclk    "clock" { clock = sysclk }
   object pclk1   "clock" { clock = hclk }
   object pclk2   "clock" { clock = hclk }
@@ -162,7 +168,7 @@ machine "stm32f205" {
   # data block" (§2.3.3, Table 2: "0x1FFF 7800 - 0x1FFF 7A0F 528 bytes"),
   # blank as a part leaves the factory and programmed through `CR.PG`.
   object eflash "st.flash" {
-    clock   = hse
+    clock   = hse * 8000000 / hse-hz
     # The rate of `clock`, which turns the datasheet's program and erase
     # times (16 us a word, 250 ms a 16 KiB sector at x32) into its ticks.
     clock-hz = 8000000
@@ -177,7 +183,6 @@ machine "stm32f205" {
   object rcc "st.rcc" {
     clock   = hse
     variant = "f2"
-    hse     = 8000000
     lsi     = 32000
     lse     = 32768
     sysclk  = "sysclk", hclk = "hclk"
@@ -187,7 +192,7 @@ machine "stm32f205" {
     # The reset controller: a cause resets the whole chip, not the core alone.
     system-reset = true
   }
-  object pwr "st.pwr" { clock = hse, variant = "f2" }
+  object pwr "st.pwr" { clock = hse * 8000000 / hse-hz, variant = "f2" }
 
   # MEM_MODE (RM0033 §7.2.1): 00 main flash, 01 system flash, 10 FSMC
   # bank 1, 11 SRAM1. This board boots from main flash (BOOT0 = 0); there
@@ -266,7 +271,7 @@ machine "stm32f205" {
   object crc  "st.crc"  { variant = "f4" }
   # The RNG runs on PLL48CLK, "≤48 MHz" (RM0033 §5.2), held here as a
   # fixed 48 MHz domain. Its numbers come from `seed`, not the host.
-  object rng  "st.rng"  { clock = hse * 6, seed = seed }
+  object rng  "st.rng"  { clock = hse * 48000000 / hse-hz, seed = seed }
   object rtc  "st.rtc"  { clock = rtcclk, epoch = "2024-01-01T00:00:00" }
 
   # I2C1–3 (the v1 block, CCR/TRISE) and SPI1–3 (the block with `CR1.DFF`
@@ -283,7 +288,7 @@ machine "stm32f205" {
   # The older SD host of the F2/F4 generation (RM0033 §26). `clock` is
   # SDIOCLK, the 48 MHz PLL48CLK: a polled card-to-host transfer crosses DAT
   # at `SDIO_CK`, SDIOCLK / (CLKDIV + 2).
-  object sdio "stm32.sdio" { clock = hse * 6, slot = sd-slot }
+  object sdio "stm32.sdio" { clock = hse * 48000000 / hse-hz, slot = sd-slot }
 
   # DMA1/DMA2, eight streams of eight channels each. With no CCM there is
   # no memory the core sees and the DMA does not, so they share `mem`.
@@ -302,7 +307,7 @@ machine "stm32f205" {
   # a host, or a test, opens the same name to be the other end of the cable.
   # Its clock is the 48 MHz PLL output, held fixed as RNG's is.
   object otgfs "usb.dwc2" {
-    clock     = hse * 6
+    clock     = hse * 48000000 / hse-hz
     bus       = "usb"
     variant   = "f4"
     channels  = 8

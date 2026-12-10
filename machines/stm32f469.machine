@@ -205,6 +205,12 @@ machine "stm32f469" {
   # rather than as a frequency, because that is what keeps it exact: whatever
   # HSE turns out to be, the core runs at 21 times it (ROADMAP.md §4.2).
   #
+  # The crystal is one board fact and one parameter, `hse-hz`: a board that
+  # fits another overrides it and nothing else (rsemu#238). `st.rcc` reads it
+  # from the `osc` it is clocked from, and every fixed domain that is not
+  # physically the HSE — the HSI, PLL48CLK, the 1 MHz the I2C parts count in —
+  # is written `hse * RATE / hse-hz`, an exact rate that does not move with it.
+  #
   # The PLL and the prescalers are RCC's: `st.rcc` computes every rate as an
   # exact rational and re-rates the clock nodes below to it. They start where
   # the part starts, SYSCLK on the HSI at 16 MHz and every prescaler at /1
@@ -212,8 +218,9 @@ machine "stm32f469" {
   # (`src/dev/stm32/rcc.rs`, `drive_domains`, says what that does and does
   # not model). TIMCLK1/TIMCLK2 are what the timers count: PCLK, doubled when
   # its prescaler is not /1 (§7.2).
-  osc hse = 8000000 Hz
-  object sysclk  "clock" { clock = hse * 2 }
+  param hse-hz = 8000000
+  osc hse = hse-hz Hz
+  object sysclk  "clock" { clock = hse * 16000000 / hse-hz }
   object hclk    "clock" { clock = sysclk }
   object pclk1   "clock" { clock = hclk }
   object pclk2   "clock" { clock = hclk }
@@ -329,7 +336,7 @@ machine "stm32f469" {
   # register window at `flash-off` is the interface that programs it. The object
   # cannot be called `flash` — `param flash` above already claims that name.
   object eflash "st.flash" {
-    clock   = hse
+    clock   = hse * 8000000 / hse-hz
     # The rate of `clock`, which turns the datasheet's program and erase
     # times (16 us a word, 250 ms a 16 KiB sector at x32) into its ticks.
     clock-hz = 8000000
@@ -368,12 +375,11 @@ machine "stm32f469" {
 
   # -- the clock tree and the power controller -------------------------------
   #
-  # `hse` here is the rate of the crystal RCC is told about, which has to agree
-  # with the `osc hse` above because they are the same can: the oscillator is
-  # what the emulator's domains are derived from and this number is what RCC
-  # runs `PLLCFGR`'s M, N, P and Q over. They are written twice because nothing
-  # in the machine language lets a property read an oscillator's rate, and the
-  # duplication is better than a device that guesses.
+  # RCC is clocked from the HSE `osc`, and that is how it knows the crystal it
+  # runs `PLLCFGR`'s M, N, P and Q over: with no `hse` property it takes the
+  # rate of its own clock domain at bind, so the crystal is written once. A
+  # `hse` property is still accepted, and checked: one that disagrees with the
+  # `osc` would scale every PLL output, and the build refuses it.
   #
   # `ready-delay` is left at its default of sixteen ticks of this device's clock
   # domain — two microseconds of the 8 MHz can. A real HSE takes milliseconds
@@ -384,7 +390,6 @@ machine "stm32f469" {
   object rcc "st.rcc" {
     clock   = hse
     variant = "f4"
-    hse     = 8000000
     sysclk  = "sysclk", hclk = "hclk"
     pclk1   = "pclk1", pclk2 = "pclk2"
     timclk1 = "timclk1", timclk2 = "timclk2"
@@ -399,7 +404,7 @@ machine "stm32f469" {
   # and `CSR` plus the over-drive bits, which answer `ODRDY`/`ODSWRDY` so a
   # driver's 180 MHz path runs to completion.
   object pwr "st.pwr" {
-    clock   = hse
+    clock   = hse * 8000000 / hse-hz
     variant = "f42x"
   }
 
@@ -506,7 +511,7 @@ machine "stm32f469" {
   #
   # `clock` is SDIOCLK, the 48 MHz PLL48CLK (RM0090 §31.3): a polled
   # card-to-host transfer crosses DAT at `SDIO_CK`, SDIOCLK / (CLKDIV + 2).
-  object sdio "stm32.sdio" { clock = hse * 6, slot = sd-slot }
+  object sdio "stm32.sdio" { clock = hse * 48000000 / hse-hz, slot = sd-slot }
 
   # -- the external-interrupt path -------------------------------------------
   #
@@ -557,9 +562,9 @@ machine "stm32f469" {
   # An F405/407 has one (an F401 or an F411 does not), on AHB2 above CRYP and
   # HASH -- which this part does not carry; the F437/439 do. RM0090 §24.
   #
-  # `clock = hse * 6` is the 48 MHz PLL48CLK the RNG runs off, written as a
-  # ratio of the crystal for the reason every other clock here is: it stays
-  # exact. `latency` is left at its default of 40, which is the manual's figure
+  # `clock = hse * 48000000 / hse-hz` is the 48 MHz PLL48CLK the RNG runs
+  # off, written as a ratio of the crystal for the reason every other clock
+  # here is: it stays exact. `latency` is left at its default of 40, which is the manual's figure
   # for the periods of RNG_CLK between two consecutive numbers, so a word costs
   # 833 ns of virtual time rather than being free.
   #
@@ -574,7 +579,7 @@ machine "stm32f469" {
   # purpose, and firmware that needs unpredictable bytes must not ask an
   # emulator for them.
   object rng "st.rng" {
-    clock = hse * 6
+    clock = hse * 48000000 / hse-hz
     seed  = seed
   }
 
@@ -599,7 +604,7 @@ machine "stm32f469" {
   # Each takes its 256 KiB of address space, so the FIFO windows and the
   # direct-access RAM at +0x20000 (§35.12.1, Figure 415) answer.
   object otgfs "usb.dwc2" {
-    clock     = hse * 6
+    clock     = hse * 48000000 / hse-hz
     bus       = "usb"
     variant   = "f4"
     channels  = 8
@@ -608,7 +613,7 @@ machine "stm32f469" {
     cid       = 0x1200
   }
   object otghs "usb.dwc2" {
-    clock     = hse * 6
+    clock     = hse * 48000000 / hse-hz
     bus       = "usbhs"
     variant   = "f4"
     channels  = 12
@@ -626,7 +631,7 @@ machine "stm32f469" {
   #
   # Its clock domain is the sensor's **pixel clock**, as an LTDC's is its dot
   # clock: a sensor's XCLK usually comes from MCO1, and its PLL and dividers
-  # are not modelled, so the board fixes `PIXCLK` at 12 MHz (`hse * 3 / 2`)
+  # are not modelled, so the board fixes `PIXCLK` at 12 MHz
   # and a frame takes the time its lines and blanking take at that rate.
   #
   # No sensor is fitted: a board that carries one adds a `camera.sensor` on
@@ -634,7 +639,7 @@ machine "stm32f469" {
   # it pictures through the scene that sensor names (src/dev/camera). With
   # nothing plugged in the interface waits for frames that never come.
   object dcmi "st.dcmi" {
-    clock   = hse * 3 / 2
+    clock   = hse * 12000000 / hse-hz
     variant = "f4"
     sensor  = "dvp0"
   }
@@ -777,13 +782,13 @@ machine "stm32f469" {
   param lcd-id3  = 0x00
 
   object ltdc "st.ltdc" {
-    clock  = hse * 417 / 80
+    clock  = hse * 41700000 / hse-hz
     space  = dmabus
     width  = 480
     height = 800
   }
   object dsi "st.dsi" {
-    clock = hse * 125 / 16
+    clock = hse * 62500000 / hse-hz
     panel = lcd
     ltdc  = ltdc
   }
@@ -1602,7 +1607,7 @@ machine "stm32f469" {
   param touch-address = 0x38
 
   object touch "focaltech.ft6x06" {
-    clock   = hse / 8
+    clock   = hse * 1000000 / hse-hz
     address = touch-address
     width   = 480
     height  = 800

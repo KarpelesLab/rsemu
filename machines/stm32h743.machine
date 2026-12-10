@@ -145,17 +145,23 @@ machine "stm32h743" {
   param d3-apb1     = 0x58000000
   param d3-ahb1     = 0x58020000
 
-  # The reference oscillator. 8 MHz is what the NUCLEO-H743ZI2's ST-LINK
-  # gives the HSE from its MCO; `st.rcc`'s `hse` below has to agree. Every
-  # internal source is an exact ratio of it: the HSI's 64 MHz is hse * 8.
-  osc hse = 8000000 Hz
+  # The HSE crystal, in Hz. 8 MHz is what the NUCLEO-H743ZI2's ST-LINK gives
+  # the HSE from its MCO. A board with another one overrides this and nothing
+  # else: `st.rcc` takes the crystal from the `osc` it is clocked from
+  # (rsemu#238).
+  param hse-hz = 8000000
+
+  # The reference oscillator. Every internal source is an exact ratio of it,
+  # written `hse * RATE / hse-hz` so that its rate does not move with the
+  # crystal: the HSI's 64 MHz is hse * 64000000 / hse-hz.
+  osc hse = hse-hz Hz
   osc lsi = 32000 Hz
   osc lse = 32768 Hz
 
   # The clock tree RCC drives, at its reset values: SYSCLK on the HSI at
   # 64 MHz, every prescaler at /1. The core runs on `cpuclk`, which
   # D1CPRE divides from SYSCLK and HPRE divides into HCLK.
-  object sysclk  "clock" { clock = hse * 8 }
+  object sysclk  "clock" { clock = hse * 64000000 / hse-hz }
   object cpuclk  "clock" { clock = sysclk }
   object hclk    "clock" { clock = cpuclk }
   object pclk1   "clock" { clock = hclk }
@@ -173,7 +179,7 @@ machine "stm32h743" {
   object lpuart1clk     "clock" { clock = pclk4 }
   # The LTDC's pixel clock, `ltdc_ker_ck` (RM0433 Table 271), which PLL3's R
   # output makes on the part. PLL3 is not modelled, so it is fixed here.
-  object pixclk  "clock" { clock = hse * 3 }
+  object pixclk  "clock" { clock = hse * 24000000 / hse-hz }
   # RTCCLK, what `RCC_BDCR.RTCSEL` picks: LSE, LSI or HSE / `RTCPRE`. It
   # hangs off the LSE, the RTC's own can; RCC re-rates it to the source
   # chosen and holds `rtcen` low until `RTCEN` is set and that source runs.
@@ -222,7 +228,6 @@ machine "stm32h743" {
   object rcc "st.rcc" {
     clock   = hse
     variant = "h7"
-    hse     = 8000000
     lsi     = 32000
     lse     = 32768
     sysclk  = "sysclk", cpuclk = "cpuclk", hclk = "hclk"
@@ -234,7 +239,7 @@ machine "stm32h743" {
     # The reset controller: a cause resets the whole chip, not the core alone.
     system-reset = true
   }
-  object pwr "st.pwr" { clock = hse, variant = "h7" }
+  object pwr "st.pwr" { clock = hse * 8000000 / hse-hz, variant = "h7" }
 
   # SYSCFG (RM0433 §12): `EXTICR`, the GPIO mux in front of the EXTI; the
   # compensation cell `HAL_EnableCompensationCell` waits on; `PWRCR.ODEN` on
@@ -314,7 +319,7 @@ machine "stm32h743" {
   # The programmable CRC unit.
   object crc  "st.crc"  { variant = "v2" }
   # The RNG; its numbers come from `seed`, not the host.
-  object rng  "st.rng"  { clock = hse, seed = seed }
+  object rng  "st.rng"  { clock = hse * 8000000 / hse-hz, seed = seed }
   # The camera interface (RM0433 §34), the F7/H7 block with byte and line
   # select. Its clock domain is the sensor's pixel clock, fixed at 12 MHz: a
   # sensor's XCLK comes from MCO and its PLL is not modelled. No sensor is
@@ -322,7 +327,7 @@ machine "stm32h743" {
   # (src/dev/camera) — Passport's OVM7690 is one. Its request is DMAMUX1's
   # line 75, `dcmi_dma` (Table 124), so a stream any DMAMUX1 channel selects
   # serves it, in the controller's turn.
-  object dcmi "st.dcmi" { clock = hse * 3 / 2, variant = "h7", sensor = "dvp0" }
+  object dcmi "st.dcmi" { clock = hse * 12000000 / hse-hz, variant = "h7", sensor = "dvp0" }
   object rtc  "st.rtc"  { clock = rtcclk, epoch = "2024-01-01T00:00:00" }
 
   # I2C1–I2C4: the TIMINGR block, with nothing on their buses.
@@ -374,8 +379,8 @@ machine "stm32h743" {
   # — at full speed either way, the fabric's speed; neither core's internal
   # DMA (`GAHBCFG.DMAEN`) is wired here. The 48 MHz clock is fixed: the RCC's
   # `D2CCIP2R.USBSEL` is not modelled.
-  object otg1 "usb.dwc2" { clock = hse * 6, bus = usb1-bus, variant = "h7", speed = "full", ulpi = usb1-ulpi }
-  object otg2 "usb.dwc2" { clock = hse * 6, bus = usb2-bus, variant = "h7", speed = "full" }
+  object otg1 "usb.dwc2" { clock = hse * 48000000 / hse-hz, bus = usb1-bus, variant = "h7", speed = "full", ulpi = usb1-ulpi }
+  object otg2 "usb.dwc2" { clock = hse * 48000000 / hse-hz, bus = usb2-bus, variant = "h7", speed = "full" }
 
   # SDMMC1, the H7's own host controller with its internal DMA. `clock` is
   # its kernel clock: RCC_D1CCIPR.SDMMCSEL's reset choice is pll1_q_ck, whose
@@ -392,7 +397,7 @@ machine "stm32h743" {
   # DTCM -- where a linker script often puts `.bss` -- ends the transfer
   # in `STA.IDMATE`, as it does on the silicon.
   space sdmmc1bus { width = 32 }
-  object sdmmc1 "stm32.sdmmc" { clock = hse * 25, slot = sd-slot, space = sdmmc1bus }
+  object sdmmc1 "stm32.sdmmc" { clock = hse * 200000000 / hse-hz, slot = sd-slot, space = sdmmc1bus }
 
   # DMA1 and DMA2, the stream controller (RM0433 §16). One beat per AHB
   # cycle.

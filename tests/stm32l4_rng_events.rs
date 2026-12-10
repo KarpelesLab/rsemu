@@ -73,8 +73,9 @@ const DRDY: u32 = 1 << 0;
 /// word that takes longer than the firmware's first store, and falls due
 /// inside the stores after it — so that the clock is gated with it pending
 /// and the eager block's event lands while it is off.
-const STOCK_RNG: &str = r#"object rng  "st.rng"  { clock = hse, seed = seed }"#;
-const SLOW_RNG: &str = r#"object rng  "st.rng"  { clock = hse, seed = seed, latency = 200 }"#;
+const STOCK_RNG: &str = r#"object rng  "st.rng"  { clock = hse * 8000000 / hse-hz, seed = seed }"#;
+const SLOW_RNG: &str =
+    r#"object rng  "st.rng"  { clock = hse * 8000000 / hse-hz, seed = seed, latency = 200 }"#;
 
 /// SRAM1: how many bytes the firmware has logged, where it has got to, and
 /// the bytes.

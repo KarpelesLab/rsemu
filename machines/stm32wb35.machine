@@ -67,7 +67,9 @@ machine "stm32wb35" {
   # The reference oscillator is the 32 MHz radio crystal every WB board fits
   # (RM0434 §6.2.2: HSE32 is required for the RF). The MSI's reset 4 MHz is
   # hse / 8; every internal source is an exact ratio of it
-  # (docs/techniques/clock-control.md, "It does not reparent").
+  # (docs/techniques/clock-control.md, "It does not reparent"). It is
+  # not a board parameter: the radio fixes it, and `st.rcc` reads it from
+  # this `osc`, the one it is clocked from.
   osc hse = 32000000 Hz
   osc lsi = 32000 Hz
   osc lse = 32768 Hz
@@ -123,7 +125,6 @@ machine "stm32wb35" {
   object rcc "st.rcc" {
     clock   = hse
     variant = "wb"
-    hse     = 32000000
     lsi     = 32000
     lse     = 32768
     sysclk  = "sysclk", hclk = "hclk", hclk2 = "hclk2", hclk4 = "hclk4"

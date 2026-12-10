@@ -93,12 +93,17 @@ machine "stm32l4s5" {
   param ahb2-base   = 0x48000000
   param dbgmcu-base = 0xE0042000
 
-  # The reference oscillator. 8 MHz is `HSE_VALUE` in ST's HAL
-  # configuration template; `st.rcc`'s `hse` below has to agree with it.
-  # Every internal source is an exact ratio of it
-  # (docs/techniques/clock-control.md, "It does not reparent"): the MSI's
-  # reset 4 MHz is hse / 2.
-  osc hse = 8000000 Hz
+  # The HSE crystal, in Hz: 8 MHz is `HSE_VALUE` in ST's HAL configuration
+  # template. A board with another one overrides this and nothing else —
+  # `st.rcc` takes the crystal from the `osc` it is clocked from
+  # (rsemu#238).
+  param hse-hz = 8000000
+
+  # The reference oscillator. Every internal source is an exact ratio of
+  # it (docs/techniques/clock-control.md, "It does not reparent"),
+  # written `hse * RATE / hse-hz` so that its rate does not move with the
+  # crystal: the MSI's reset 4 MHz is hse * 4000000 / hse-hz.
+  osc hse = hse-hz Hz
   osc lsi = 32000 Hz
   osc lse = 32768 Hz
   # One tick of a USART's domain is one character time: 115200 baud, 10
@@ -107,7 +112,7 @@ machine "stm32l4s5" {
 
   # The clock tree RCC drives, at its reset values: SYSCLK on the MSI at
   # 4 MHz, every prescaler at /1. RCC re-rates these.
-  object sysclk  "clock" { clock = hse / 2 }
+  object sysclk  "clock" { clock = hse * 4000000 / hse-hz }
   object hclk    "clock" { clock = sysclk }
   object pclk1   "clock" { clock = hclk }
   object pclk2   "clock" { clock = hclk }
@@ -147,10 +152,10 @@ machine "stm32l4s5" {
   object sram2 "ram" { size = 64K }
   object sram3 "ram" { size = 384K }
 
+  # Clocked from the HSE, which is how it knows the crystal: no `hse`.
   object rcc "st.rcc" {
     clock   = hse
     variant = "l4plus"
-    hse     = 8000000
     lsi     = 32000
     lse     = 32768
     sysclk  = "sysclk", hclk = "hclk"
@@ -161,7 +166,7 @@ machine "stm32l4s5" {
     system-reset = true
   }
   # `CR5.R1MODE`, the range 1 boost mode 120 MHz needs (RM0432 §5.4.26).
-  object pwr "st.pwr" { clock = hse, variant = "l4plus" }
+  object pwr "st.pwr" { clock = hse * 8000000 / hse-hz, variant = "l4plus" }
 
   # MEM_MODE (RM0432 §9.2.1): 000 main flash, 001 system flash, 010 FMC
   # bank 1, 011 SRAM1, 100 OCTOSPI1, 101 OCTOSPI2. This board always
@@ -251,7 +256,7 @@ machine "stm32l4s5" {
   object crc  "st.crc"  { variant = "v2" }
   # `RNG_CR` has CED at 5 (`RNG_CR_CED_Pos`). The RNG has its own clock;
   # its numbers come from `seed`, not the host.
-  object rng  "st.rng"  { clock = hse, seed = seed, ced = true }
+  object rng  "st.rng"  { clock = hse * 8000000 / hse-hz, seed = seed, ced = true }
   # The HASH processor: SHA-1, SHA-224, SHA-256, MD5 and HMAC (RM0432 §35,
   # the block `variant = "v2"` models).
   object hash "st.hash" { variant = "v2" }
@@ -307,7 +312,7 @@ machine "stm32l4s5" {
   # `clock` is its 48 MHz kernel clock (RCC_CCIPR2.SDMMCSEL = 0, RM0432): a polled
   # card-to-host transfer crosses DAT at `SDMMC_CK`, that clock /
   # (2 x CLKDIV).
-  object sdmmc1 "stm32.sdmmc" { clock = hse * 6, slot = sd-slot, space = dmabus }
+  object sdmmc1 "stm32.sdmmc" { clock = hse * 48000000 / hse-hz, slot = sd-slot, space = dmabus }
 
   # DMA1/DMA2, seven channels each, with no `CSELR`: their requests come
   # through DMAMUX1, whose channels 0–6 drive DMA1's 1–7 and 7–13 drive
@@ -680,7 +685,7 @@ machine "stm32l4s5" {
   # the named USB bus `usb`, its 48 MHz a fixed domain as on the L476
   # (the comments in machines/stm32l476.machine say what that leaves out).
   object otgfs "usb.dwc2" {
-    clock     = hse * 6
+    clock     = hse * 48000000 / hse-hz
     bus       = "usb"
     variant   = "l4"
     channels  = 12

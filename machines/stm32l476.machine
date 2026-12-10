@@ -79,12 +79,17 @@ machine "stm32l476" {
   param ahb2-base   = 0x48000000
   param dbgmcu-base = 0xE0042000
 
-  # The reference oscillator. 8 MHz is `HSE_VALUE` in ST's HAL
-  # configuration template; `st.rcc`'s `hse` below has to agree with it.
-  # Every internal source is an exact ratio of it
-  # (docs/techniques/clock-control.md, "It does not reparent"): the MSI's
-  # reset 4 MHz is hse / 2.
-  osc hse = 8000000 Hz
+  # The HSE crystal, in Hz: 8 MHz is `HSE_VALUE` in ST's HAL configuration
+  # template. A board with another one overrides this and nothing else —
+  # `st.rcc` takes the crystal from the `osc` it is clocked from
+  # (rsemu#238).
+  param hse-hz = 8000000
+
+  # The reference oscillator. Every internal source is an exact ratio of
+  # it (docs/techniques/clock-control.md, "It does not reparent"),
+  # written `hse * RATE / hse-hz` so that its rate does not move with the
+  # crystal: the MSI's reset 4 MHz is hse * 4000000 / hse-hz.
+  osc hse = hse-hz Hz
   osc lsi = 32000 Hz
   osc lse = 32768 Hz
   # One tick of a USART's domain is one character time: 115200 baud, 10
@@ -93,7 +98,7 @@ machine "stm32l476" {
 
   # The clock tree RCC drives, at its reset values: SYSCLK on the MSI at
   # 4 MHz, every prescaler at /1. RCC re-rates these.
-  object sysclk  "clock" { clock = hse / 2 }
+  object sysclk  "clock" { clock = hse * 4000000 / hse-hz }
   object hclk    "clock" { clock = sysclk }
   object pclk1   "clock" { clock = hclk }
   object pclk2   "clock" { clock = hclk }
@@ -128,10 +133,10 @@ machine "stm32l476" {
   object sram1 "ram" { size = 96K }
   object sram2 "ram" { size = 32K }
 
+  # Clocked from the HSE, which is how it knows the crystal: no `hse`.
   object rcc "st.rcc" {
     clock   = hse
     variant = "l4"
-    hse     = 8000000
     lsi     = 32000
     lse     = 32768
     sysclk  = "sysclk", hclk = "hclk"
@@ -141,7 +146,7 @@ machine "stm32l476" {
     # The reset controller: a cause resets the whole chip, not the core alone.
     system-reset = true
   }
-  object pwr "st.pwr" { clock = hse, variant = "l4" }
+  object pwr "st.pwr" { clock = hse * 8000000 / hse-hz, variant = "l4" }
 
   # MEM_MODE (RM0351 §9.2.1): 000 main flash, 001 system flash, 010 FMC
   # bank 1, 011 SRAM1, 110 QUADSPI. It resets to what BOOT0 and nBOOT1
@@ -224,7 +229,7 @@ machine "stm32l476" {
   object crc  "st.crc"  { variant = "v2" }
   # `RNG_CR` is RNGEN and IE alone: no CED. The RNG has its own clock; its
   # numbers come from `seed`, not the host.
-  object rng  "st.rng"  { clock = hse, seed = seed }
+  object rng  "st.rng"  { clock = hse * 8000000 / hse-hz, seed = seed }
   object rtc  "st.rtc"  { clock = rtcclk, epoch = "2024-01-01T00:00:00" }
 
   # ADC1-3 and their common registers, one kilobyte at `ADC1_BASE`
@@ -264,7 +269,7 @@ machine "stm32l476" {
   # SDMMC1: the older SDIO block under its L4 name. `clock` is its 48 MHz
   # kernel clock (RM0351 §45.3): a polled card-to-host transfer crosses
   # DAT at `SDMMC_CK`, that clock / (CLKDIV + 2).
-  object sdmmc1 "stm32.sdio" { clock = hse * 6, slot = sd-slot }
+  object sdmmc1 "stm32.sdio" { clock = hse * 48000000 / hse-hz, slot = sd-slot }
 
   # DMA1/DMA2, seven channels each, with `CSELR` at +0xA8
   # (`DMA1_CSELR_BASE`), which picks one request per channel.
@@ -611,7 +616,7 @@ machine "stm32l476" {
   # name to be the other end of the cable.
   #
   # Its clock is the 48 MHz domain (§47.4.3: "The USB OTG_FS receives the
-  # 48 MHz clock from the reset and clock controller"), here hse * 6. It
+  # 48 MHz clock from the reset and clock controller"), a fixed 48 MHz. It
   # is a fixed domain: RCC_CCIPR.CLK48SEL — which of PLLSAI1 "Q", PLL "Q"
   # or the MSI supplies it, and "no clock selected" at its reset value
   # (§6.4.28) — is not modelled, so the block has its 48 MHz whatever
@@ -619,7 +624,7 @@ machine "stm32l476" {
   # the host role counts it (HFIR's frame interval); the device role has
   # no timer in this model.
   object otgfs "usb.dwc2" {
-    clock     = hse * 6
+    clock     = hse * 48000000 / hse-hz
     bus       = "usb"
     variant   = "l4"
     channels  = 12

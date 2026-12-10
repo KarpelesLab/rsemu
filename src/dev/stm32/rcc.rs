@@ -114,7 +114,7 @@
 //! object pclk1  "clock" { clock = hclk / 4 }
 //! object pclk2  "clock" { clock = hclk / 2 }
 //! object rcc "st.rcc" {
-//!   clock = hse, variant = "f4", hse = 8000000,
+//!   clock = hse, variant = "f4",
 //!   sysclk = "sysclk", hclk = "hclk", pclk1 = "pclk1", pclk2 = "pclk2"
 //! }   # and `timclk1`/`timclk2` for what the timers count
 //! ```
@@ -127,6 +127,15 @@
 //! no board named drives nothing, which is every board that has not been
 //! rewritten to the shape above — they keep the fixed ratios their machine file
 //! declares, and [`Clocks`] is still the way a peripheral reads a rate.
+//!
+//! **The crystal is one number.** With no `hse` property the controller takes
+//! the HSE from its own clock domain at bind — `clock = hse` *is* the board's
+//! crystal — so a board that fits another one changes its `osc` and nothing
+//! else. A `hse` property is still honoured, and either way bind checks that
+//! the domain each top-level output hangs off runs at the reference it is
+//! rated against; a disagreement, which would scale every PLL output the guest
+//! programs, is a configuration error rather than a silently wrong rate
+//! (rsemu#238).
 //!
 //! `drive_domains` has the two deviations this bakes in: a rating is measured
 //! against the domain's parent, so HSI and the PLL are modelled as exact ratios
@@ -286,7 +295,7 @@
 //!   protection)", §6.4.1). `CR` comes up `0x63` (on, ready, range 6): the
 //!   manual's `0x61` is the POR value before `MSIRDY`, which it says "is read
 //!   1 once the MSI is ready", and no access here can land before that.
-//! * The **HSE is the 32 MHz radio crystal** (write `hse = 32000000`), and
+//! * The **HSE is the 32 MHz radio crystal** (an `osc` of 32000000 Hz), and
 //!   `CR.HSEPRE` (bit 20) halves it on the way to both `SYSCLK` and the PLL's
 //!   M divider — "SYSCLK and PLL M divider input clocks are divided by 2"
 //!   (§6.4.1). The RTC's `HSE / 32` takes the undivided crystal.
@@ -2429,10 +2438,11 @@ static H7: Layout = Layout {
 
 /// What the board says its oscillators run at.
 ///
-/// The crystal on `OSC_IN` is a fact about the **board**, not about the part,
-/// so it arrives as a property. It has to agree with the `osc` the machine
-/// file declares for the same crystal, and nothing checks that today — see the
-/// module documentation on the missing clock-control seam.
+/// The crystal on `OSC_IN` is a fact about the **board**, not about the part.
+/// A machine file states it once, as the `osc` this controller is clocked
+/// from, and [`Rcc::new`] leaves `hse` to be read from that domain at bind;
+/// a `hse` property, where one is written, is checked against the domains
+/// this controller drives rather than trusted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Frequencies {
@@ -2592,7 +2602,17 @@ struct Registers {
     /// flags.
     dual: bool,
     layout: &'static Layout,
+    /// The crystals as constructed. `freq.hse` is the property, or its
+    /// default; [`hse`](Registers::hse) is what the controller rates with.
     freq: Frequencies,
+    /// The HSE crystal, in hertz: `freq.hse`, unless the machine file left
+    /// `hse` out, in which case bind replaces it with the rate of this
+    /// controller's own clock domain (`Registers::adopt_reference`).
+    hse: AtomicU64,
+    /// Whether bind takes the HSE from this controller's own clock: set by
+    /// [`Rcc::new`] when the property was not given (and the part's tree is
+    /// not the C0's, which hangs off its RC rather than a crystal).
+    hse_from_clock: AtomicU32,
     ready_delay: u64,
     /// The published rates. Derived state; never serialized.
     clocks: Arc<Clocks>,
@@ -2645,6 +2665,7 @@ impl fmt::Debug for Registers {
         s.field("variant", &self.variant)
             .field("dual", &self.dual)
             .field("freq", &self.freq)
+            .field("hse", &self.hse())
             .field("ready-delay", &self.ready_delay);
         match self.state.try_lock() {
             Some(state) => s.field("tick", &state.tick),
@@ -2832,7 +2853,7 @@ impl Registers {
     /// meets its own timeout. The internal oscillators are always there.
     fn fitted(&self, osc: Osc) -> bool {
         match osc {
-            Osc::Hse => self.freq.hse != 0,
+            Osc::Hse => self.hse() != 0,
             Osc::Lse => self.freq.lse != 0,
             _ => true,
         }
@@ -2850,7 +2871,7 @@ impl Registers {
             }
             Osc::Hsi => self.freq.hsi,
             Osc::Csi => H7_CSI_HZ,
-            Osc::Hse => self.freq.hse,
+            Osc::Hse => self.hse(),
             Osc::Lse => self.freq.lse,
             Osc::Lsi => self.freq.lsi,
             Osc::Msi => return self.msi_hz(state),
@@ -3402,6 +3423,104 @@ impl Registers {
 
     /// Recompute and publish the tree. Takes the state lock briefly and makes
     /// no outward call while holding it.
+    /// The HSE crystal this controller rates with, in hertz.
+    fn hse(&self) -> u64 {
+        self.hse.load(Ordering::Relaxed)
+    }
+
+    /// Settle the reference every rating is measured against, at bind.
+    ///
+    /// Two things, both about the crystal being **one** board fact:
+    ///
+    /// * With no `hse` property, the HSE is the rate of this controller's own
+    ///   clock domain — `clock = hse` names the very `osc` the board
+    ///   declares, so a board that changes its crystal changes one number.
+    /// * Whichever way the HSE arrived, an output this controller drives
+    ///   that has no driven output above it is rated against the reference
+    ///   (`drive_domains`), so the domain the machine file hung it off must
+    ///   run at exactly that reference. If it does not, every rate the guest
+    ///   programs comes out scaled by the disagreement — a 32 MHz `osc` under
+    ///   a 16 MHz `hse` runs a 160 MHz PLL at 320 — and nothing would fail.
+    ///   That is a configuration error, and it is reported as one.
+    fn adopt_reference(&self, ctx: &crate::machine::BindCtx<'_>) -> Result<()> {
+        let forest = ctx.clocks();
+        let rate_of = |domain: DomainId| {
+            forest
+                .domain_frequency(domain)
+                .map_err(|e| ctx_error(ctx, format!("cannot read a clock rate: {e}")))
+        };
+        if self.hse_from_clock.load(Ordering::Relaxed) != 0
+            && let Some(own) = ctx.domain()
+        {
+            let hz = rate_of(own)?;
+            if hz.den() != 1 {
+                return Err(ctx_error(
+                    ctx,
+                    format!(
+                        "takes the HSE crystal from its own clock, which runs at {hz} Hz — not a \
+                         whole number of hertz; clock it from the HSE `osc`, or write `hse = …`"
+                    ),
+                ));
+            }
+            self.hse.store(hz.num(), Ordering::Relaxed);
+            self.recompute();
+        }
+        let (reference, what) = if self.variant == Variant::C0 {
+            (self.freq.hsi, "`hsi`")
+        } else {
+            (self.hse(), "`hse`")
+        };
+        let domains = self.domains.lock().clone();
+        for (out, domain) in &domains {
+            // Below a driven output the ratio is against that output, which
+            // is the machine file's chain to get right, not the crystal.
+            let mut cursor = *out;
+            let mut under_driven = false;
+            while let Some(parent) = parent_output(cursor) {
+                if domains.iter().any(|(o, _)| *o == parent) {
+                    under_driven = true;
+                    break;
+                }
+                cursor = parent;
+            }
+            if under_driven {
+                continue;
+            }
+            let (against, what) = if *out == ClockOutput::RTCCLK {
+                (self.freq.lse, "`lse`")
+            } else {
+                (reference, what)
+            };
+            if against == 0 {
+                continue;
+            }
+            let parent = forest
+                .domain(*domain)
+                .map_err(|e| ctx_error(ctx, format!("cannot read a clock domain: {e}")))?
+                .parent();
+            let Some(parent) = parent else { continue };
+            let hz = rate_of(parent)?;
+            if hz != Rational::integer(against) {
+                let name = self
+                    .named
+                    .iter()
+                    .find(|(o, _)| o == out)
+                    .map_or("", |(_, n)| n.as_str());
+                return Err(ctx_error(
+                    ctx,
+                    format!(
+                        "`{out}` is `{name}`, which hangs off a {hz} Hz clock, but this \
+                         controller rates {out} against {what}, {against} Hz: every rate it \
+                         drives would be off by that ratio. Declare the crystal once — the `osc` \
+                         this controller is clocked from, with no `hse` property — or make the \
+                         two agree"
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn recompute(&self) {
         let next = {
             let state = self.state.lock();
@@ -3434,10 +3553,10 @@ impl Registers {
     /// and a machine file that froze either answer would be wrong half the
     /// time.
     ///
-    /// **`hse` is the reference, and it has to be the truth.** The property
-    /// already has to agree with the board's `osc hse` — `stm32f407.machine`
-    /// says so at the point it writes the number twice — and this is the second
-    /// thing that depends on it.
+    /// **The HSE is the reference, and it has to be the truth.** Bind makes
+    /// it so: it is this controller's own clock rate unless the file wrote
+    /// `hse`, and a top-level output whose parent domain runs at anything
+    /// else is refused (`Registers::adopt_reference`).
     ///
     /// # The deviation this bakes in
     ///
@@ -3470,7 +3589,7 @@ impl Registers {
         let reference = Rational::integer(if self.variant == Variant::C0 {
             self.freq.hsi
         } else {
-            self.freq.hse
+            self.hse()
         });
         if reference.is_zero() {
             return;
@@ -4151,8 +4270,9 @@ impl Rcc {
             // An H7's HSI is 64 MHz, not 16.
             defaults.hsi = H7_HSI_HZ;
         }
+        let hse = r.optional::<u64>("hse")?;
         let freq = Frequencies {
-            hse: r.or("hse", defaults.hse)?,
+            hse: hse.unwrap_or(defaults.hse),
             hsi: r.or("hsi", defaults.hsi)?,
             lse: r.or("lse", defaults.lse)?,
             lsi: r.or("lsi", defaults.lsi)?,
@@ -4192,6 +4312,14 @@ impl Rcc {
         rcc.regs
             .system_reset
             .store(u32::from(system_reset), Ordering::Relaxed);
+        // No `hse`: the crystal is the one this controller is clocked from,
+        // which is the `osc` the machine file already declares — one number
+        // for one board fact. A C0's reference is its RC; its HSE stays the
+        // property or nothing.
+        rcc.regs.hse_from_clock.store(
+            u32::from(hse.is_none() && variant != Variant::C0),
+            Ordering::Relaxed,
+        );
         Ok(rcc)
     }
 
@@ -4238,6 +4366,8 @@ impl Rcc {
             dual,
             layout,
             freq,
+            hse: AtomicU64::new(freq.hse),
+            hse_from_clock: AtomicU32::new(0),
             ready_delay,
             clocks: Arc::new(Clocks::new()),
             outputs: Mutex::with_rank(LockRank::WIRE, Vec::new()),
@@ -4309,6 +4439,14 @@ impl Rcc {
 
 /// The output key for `bank`'s bit `bit`, or `None` if this layout has no such
 /// bank.
+/// A bind-time configuration error that names the instance.
+fn ctx_error(ctx: &crate::machine::BindCtx<'_>, message: String) -> Error {
+    Error::Config {
+        at: String::from(ctx.path()),
+        message,
+    }
+}
+
 fn bank_key(layout: &Layout, bank: &str, bit: u32) -> Option<u32> {
     if bit >= BANK_WIDTH {
         return None;
@@ -4564,7 +4702,7 @@ impl Instance for Rcc {
             resolved.push((*out, domain));
         }
         *self.regs.domains.lock() = resolved;
-        Ok(())
+        self.regs.adopt_reference(ctx)
     }
 }
 
@@ -4587,7 +4725,8 @@ pub static CLASS: DeviceClass = DeviceClass {
             name: "hse",
             kind: ValueKind::Uint,
             required: false,
-            summary: "the external high-speed crystal, in Hz (default 8000000)",
+            summary: "the external high-speed crystal, in Hz; by default the rate of this \
+                      device's own `clock` (8000000 with none, and on a C0)",
         },
         PropertySpec {
             name: "hsi",
