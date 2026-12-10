@@ -1161,12 +1161,22 @@ fn in_slices_under(
         // which the core and the controller may be in their `run` calls at
         // once, or with none, run inline. Whether two calls overlapped in a
         // given round is the host's to decide, so that is not what is
-        // asserted.
+        // asserted. A build without `std` has no threads to start, so its
+        // pool runs every job inline: there it is what was asked for that
+        // is checked, and the workers only where they can exist.
+        let pool = m.scheduler().pool().expect("a dispatching mode has a pool");
         assert_eq!(
-            m.scheduler().pool().map_or(0, |p| p.workers()),
+            pool.requested_workers(),
             workers,
-            "{label}: the pool the rounds were dispatched to"
+            "{label}: the pool asked for"
         );
+        if cfg!(feature = "std") {
+            assert_eq!(
+                pool.workers(),
+                workers,
+                "{label}: the pool the rounds were dispatched to"
+            );
+        }
     }
     let stored = [0, 4, 8].map(|off| word(&m, RESULTS + off));
     Run {
