@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.33](https://github.com/rsemu/rsemu/compare/v0.0.32...v0.0.33) - 2026-12-10
+
+### Added
+
+- *(cpu-m68k)* exit to the host at TRAP and faults for level-3 user programs
+- *(cpu-arm-v7m)* hand SVC, BKPT and faults out through ExitingCore
+- *(dev-camera)* area-averaged scaling and the OVM7690 scaler's input window
+- *(cpu-arm)* level-3 syscall exits for the 32-bit A-profile core
+- *(machine)* a power-on pattern for ram objects
+- *(dev-npm1300)* a Nordic nPM1300 power-management IC on I2C
+- *(machine)* map the U5's SYSCFG and the U5G9's GPIOJ
+- *(dev-rcc)* take the HSE crystal as one machine parameter
+
+### Fixed
+
+- *(cpu-x86)* report what the address space refuses as a #PF exit
+- *(cpu-x86)* let a host settle the owed reset before writing its own state
+- *(dev-gpdma)* count burst beats only on the 2D channels
+
+### Other
+
+- *(usermode)* run the level-3 proof on x86-64
+- *(usermode)* translate each architecture's syscall ABI at the edge
+- *(usermode)* assemble synthetic guests as bytes and load either ELF class
+- *(cpu-m68k)* say the 68ec020 cannot run Linux/m68k user binaries
+- *(usermode)* a hand-assembled 32-bit ARM guest writes and exits
+
 ## [0.0.32](https://github.com/rsemu/rsemu/compare/v0.0.31...v0.0.32) - 2026-12-10
 
 ### Added
