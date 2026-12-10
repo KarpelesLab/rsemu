@@ -13,6 +13,7 @@ consoles.
 | IFX I2C (Infineon secure elements) | Infineon **IFX I2C Protocol Specification** rev 2.03 and the **OPTIGA™ Trust M Solution Reference Manual** v3.70, both published in Infineon's `optiga-trust-m-overview` repository | A register file at `0x80`–`0x89` with a framed, numbered, CRC'd and acknowledged link, chaining and an AES-CCM presentation layer above it. The MIT host library `Infineon/optiga-trust-m` (v5.8.3, every file `SPDX-License-Identifier: MIT`) settles what the documents leave open; `src/dev/infineon/optiga/` says where |
 | Dynamic NFC tag | ST **DS10925** *ST25DV04K / ST25DV16K / ST25DV64K* (DS13396 for the `-I2C`/`C` revisions), and **DS13519** *ST25DV04KC / ST25DV16KC / ST25DV64KC* for `series = "kc"`; ISO/IEC 15693-3 and the NFC Forum Type 5 Tag specification for the RF framing; ST AN4910 for fast transfer mode | A dual-interface EEPROM: one array, an I²C host on two device addresses and an RF reader on a 13.56 MHz field, with a 256-byte mailbox between them. The datasheet's table numbers are the citations `src/dev/st25dv.rs` carries |
 | NFC reader | ST **DS12484** *ST25R3916* (Rev 8) | Only the host side: the I²C mode bytes, the register map, the direct commands the bring-up uses. `src/dev/st25r3916.rs` cites the tables it agrees with and lists where it knowingly differs |
+| PMIC with a 16-bit register address | Nordic **nPM1300 Product Specification** v1.3 (4490_483), from docs.nordicsemi.com | `nordic.npm1300`: a two-byte register address (instance base, then offset) where most parts here have one. The register chapters give every reset value; the ADC's conversion equations are images in the published text, so `src/dev/npm1300.rs` says which constants it cross-checked against Nordic's Apache-2.0 Zephyr drivers |
 | 1-Wire | Analog Devices / Maxim device datasheets and application notes | Timing-defined protocol; the datasheet is authoritative |
 | MDIO | IEEE 802.3 Clause 22 / 45 | For PHY management behind Ethernet MACs |
 
@@ -250,6 +251,24 @@ everything above that is the device's own state machine. The part therefore
 never NACKs its address while it works, and this model answers a command the
 moment its last frame lands — the polling loop sees a fast part, not a
 different one.
+
+### A two-byte register address, and a part that goes away
+
+The nPM1300 (`nordic.npm1300`) is the first target here whose register
+pointer is **sixteen bits**: a write is the instance base, the offset, then
+data; a read is those two bytes, a repeated start and the data (PS §7.6,
+Figures 51–52). Nothing in the bus changes for it — the address bytes are
+just the first two data bytes of a write transfer, and the part counts them
+itself. It is also the first target that **stops answering its own address
+by design**: in Ship and Hibernate mode, and through a software power cycle,
+its `VDDIO` is gone, so the model NACKs until it wakes. A driver that polls
+the part across `TASKSWRESET` sees exactly that.
+
+Its ADC is the reason it is lazily advanced: a task write starts a 250 µs
+conversion whose result and event appear only when it ends. The part brings
+itself to the present (`LazyHandle::sync`) when it is addressed, so the
+conversion is timed from the instant of the write, not from wherever the
+part was last caught up.
 
 ## SWI, as built (`bus-swi`)
 

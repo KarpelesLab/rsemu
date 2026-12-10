@@ -282,6 +282,7 @@ full = [
     "dev-gm65",
     "dev-sharp-memlcd",
     "dev-axp192",
+    "dev-npm1300",
     "dev-adp5587",
     "dev-linux-printk",
     "dev-sgx",
@@ -2089,6 +2090,18 @@ dev-sharp-memlcd = ["bus-spi"]
 # record/replay, timed by the scheduler. Nothing charges. `no_std + alloc`, no
 # dependencies beyond the I2C bus.
 dev-axp192 = ["bus-i2c"]
+
+# A Nordic nPM1300 power-management IC on I2C (src/dev/npm1300.rs,
+# `nordic.npm1300`): the 16-bit-addressed register file with the MAIN event
+# and interrupt-enable sets and clears and the interrupt on a GPIO output
+# port, VBUS and charger status from a battery and VBUS the board gives (and
+# may change while running), the system ADC's tasks with their results and
+# conversion-done events after the data sheet's conversion time, timed by the
+# scheduler, the bucks and load switches as rail outputs, and Ship, Hibernate
+# and the software power cycle, with a `ship` output a board wires as its
+# power-off. Nothing charges. `no_std + alloc`, no dependencies beyond the
+# I2C bus.
+dev-npm1300 = ["bus-i2c"]
 
 # An Analog Devices ADP5587 keypad decoder and I/O expander on I2C
 # (src/dev/adp5587.rs, `adi.adp5587`): an 8x10 key matrix fed by a named host

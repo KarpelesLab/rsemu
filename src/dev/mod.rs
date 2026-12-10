@@ -457,6 +457,10 @@ pub mod axp192;
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-adp5587")))]
 pub mod adp5587;
 
+#[cfg(feature = "dev-npm1300")]
+#[cfg_attr(docsrs, doc(cfg(feature = "dev-npm1300")))]
+pub mod npm1300;
+
 #[cfg(feature = "dev-linux-printk")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-linux-printk")))]
 pub mod linux_printk;

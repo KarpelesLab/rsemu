@@ -137,6 +137,7 @@ features! {
     "dev-gm65",
     "dev-sharp-memlcd",
     "dev-axp192",
+    "dev-npm1300",
     "dev-adp5587",
     "dev-linux-printk",
     "dev-sgx",

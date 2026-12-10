@@ -127,6 +127,12 @@ pub fn register(c: &mut crate::machine::Catalog) -> crate::core::Result<()> {
             crate::dev::axp192::bind,
             [crate::dev::axp192::schema()],
         )?;
+        #[cfg(feature = "dev-npm1300")]
+        c.add_classes(
+            crate::dev::npm1300::register,
+            crate::dev::npm1300::bind,
+            [crate::dev::npm1300::schema()],
+        )?;
         #[cfg(feature = "dev-adp5587")]
         c.add_classes(
             crate::dev::adp5587::register,
