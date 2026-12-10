@@ -670,11 +670,9 @@ impl MemOps for Window {
         // A byte or a word, big-endian, no bursts. Alignment is checked here
         // rather than by the dispatcher, because a byte may land on either
         // half of a register and a word may not.
-        AccessConstraints {
-            min: Width::U8,
-            natural_alignment: false,
-            ..AccessConstraints::word(Width::U16, Endian::Big)
-        }
+        AccessConstraints::word(Width::U16, Endian::Big)
+            .with_min(Width::U8)
+            .with_natural_alignment(false)
     }
 }
 

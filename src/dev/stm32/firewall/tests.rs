@@ -174,10 +174,7 @@ impl Rig {
         self.cpu.read(
             addr,
             Width::U32,
-            MemAttrs {
-                purpose: AccessPurpose::FETCH,
-                ..MemAttrs::DEFAULT
-            },
+            MemAttrs::DEFAULT.with_purpose(AccessPurpose::FETCH),
         )
     }
 
@@ -322,10 +319,7 @@ fn a_core_that_fetches_by_the_halfword_walks_the_gate_by_the_word() {
         rig.cpu.read(
             addr,
             Width::U16,
-            MemAttrs {
-                purpose: AccessPurpose::FETCH,
-                ..MemAttrs::DEFAULT
-            },
+            MemAttrs::DEFAULT.with_purpose(AccessPurpose::FETCH),
         )
     };
     let rig = Rig::new();
@@ -648,10 +642,7 @@ fn a_dma_write_into_a_closed_vds_resets_the_machine() {
     // are forbidden, whatever the Firewall state, and generate a system reset."
     let rig = Rig::new();
     rig.arm();
-    let attrs = MemAttrs {
-        requester: RequesterId::ANONYMOUS,
-        ..MemAttrs::DEFAULT
-    };
+    let attrs = MemAttrs::DEFAULT.with_requester(RequesterId::ANONYMOUS);
     assert_eq!(
         rig.dma.write(VDS, Width::U32, 0x99, attrs),
         Err(BusError::Protected)
@@ -669,10 +660,7 @@ fn a_master_is_refused_every_segment_in_every_state() {
     rig.arm();
     rig.poke(FW + 0x20, CR_VDS);
     rig.enter();
-    let attrs = MemAttrs {
-        requester: RequesterId::ANONYMOUS,
-        ..MemAttrs::DEFAULT
-    };
+    let attrs = MemAttrs::DEFAULT.with_requester(RequesterId::ANONYMOUS);
     let mut expected = 0;
     for addr in [CODE, GATE, NVDS, VDS] {
         assert_eq!(
@@ -821,10 +809,7 @@ fn a_debug_access_neither_resets_nor_moves_the_state_machine() {
     assert_eq!(rig.resets(), 0);
     assert!(!rig.fw.is_open());
 
-    let peek = MemAttrs {
-        purpose: AccessPurpose::FETCH,
-        ..MemAttrs::DEBUG
-    };
+    let peek = MemAttrs::DEBUG.with_purpose(AccessPurpose::FETCH);
     // Both gate words, in order: a disassembly view walking the entry point is
     // precisely AN4730 §2.4.3's scenario, and it must not count as the
     // sequence. Nor may it leave the sequence half-armed for the guest's next
@@ -1183,10 +1168,7 @@ const PROBES: &[u64] = &[
 /// One step of a walk, applied to a rig; what it answered.
 fn step(rig: &Rig, op: u64, at: u64, len: u64, value: u32) -> MemResult<u64> {
     let width = if len == 2 { Width::U16 } else { Width::U32 };
-    let fetch = MemAttrs {
-        purpose: AccessPurpose::FETCH,
-        ..MemAttrs::DEFAULT
-    };
+    let fetch = MemAttrs::DEFAULT.with_purpose(AccessPurpose::FETCH);
     match op {
         0..=39 => rig.cpu.read(at, width, fetch),
         40..=59 => rig.cpu.read(at, width, MemAttrs::DEFAULT),
@@ -1426,10 +1408,7 @@ fn through_tlb(
             at,
             width,
             world,
-            MemAttrs {
-                purpose: AccessPurpose::FETCH,
-                ..MemAttrs::DEFAULT
-            },
+            MemAttrs::DEFAULT.with_purpose(AccessPurpose::FETCH),
         ),
         crate::ir::AccessKind::Load => tlb.read(kind, at, at, width, world, MemAttrs::DEFAULT),
     }
@@ -1448,10 +1427,7 @@ fn step_cached(
     value: u32,
 ) -> MemResult<u64> {
     let width = if len == 2 { Width::U16 } else { Width::U32 };
-    let fetch = MemAttrs {
-        purpose: AccessPurpose::FETCH,
-        ..MemAttrs::DEFAULT
-    };
+    let fetch = MemAttrs::DEFAULT.with_purpose(AccessPurpose::FETCH);
     let fetch_at = |caches: &mut Caches, at: u64, width: Width| {
         if value & 1 == 0 {
             caches.pages.read(&rig.cpu, at, width, fetch)
@@ -1605,10 +1581,7 @@ fn a_cache_reaches_the_memory_behind_the_filter_where_it_is_clear() {
     // the filter refuses, and a cache that has the memory still reads it.
     let mut data = AccessCache::new();
     let mut pages = ReadCache::new();
-    let fetch = MemAttrs {
-        purpose: AccessPurpose::FETCH,
-        ..MemAttrs::DEFAULT
-    };
+    let fetch = MemAttrs::DEFAULT.with_purpose(AccessPurpose::FETCH);
     assert!(
         data.load(&rig.cpu, SRAM, Width::U32, MemAttrs::DEFAULT)
             .is_ok()
@@ -1754,10 +1727,7 @@ fn the_fast_and_cached_paths_see_through_to_sram2_in_every_state() {
     // A cached fetch from SRAM2 reaches the memory and leaves the firewall
     // open, as the filter itself does.
     let mut pages = ReadCache::new();
-    let fetch = MemAttrs {
-        purpose: AccessPurpose::FETCH,
-        ..MemAttrs::DEFAULT
-    };
+    let fetch = MemAttrs::DEFAULT.with_purpose(AccessPurpose::FETCH);
     assert!(pages.read(&rig.cpu, SRAM2, Width::U16, fetch).is_ok());
     assert!(rig.fw.is_open());
     assert_eq!(rig.resets(), 0);

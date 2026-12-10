@@ -1097,12 +1097,10 @@ impl MemOps for RegsWindow {
         // an odd address uses, which is the one a real ROM was measured
         // writing. Nothing in this tree makes a word access to a SCSI
         // register, so the two readings cannot be told apart.
-        AccessConstraints {
-            min: Width::U8,
-            max: Width::U32,
-            natural_alignment: false,
-            ..AccessConstraints::word(Width::U8, Endian::Big)
-        }
+        AccessConstraints::word(Width::U8, Endian::Big)
+            .with_min(Width::U8)
+            .with_max(Width::U32)
+            .with_natural_alignment(false)
     }
 }
 

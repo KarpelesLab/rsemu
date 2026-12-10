@@ -284,10 +284,7 @@ fn ram_top(space: &AddressSpace) -> Option<u64> {
 /// devices). A refusal is not an error — it means the device declines to be
 /// read by a debugger, and the fact simply is not available.
 fn peek(space: &AddressSpace, addr: u64) -> Option<u32> {
-    let attrs = MemAttrs {
-        debug: true,
-        ..MemAttrs::default()
-    };
+    let attrs = MemAttrs::default().with_debug(true);
     space.read(addr, Width::U32, attrs).ok().map(|v| v as u32)
 }
 
@@ -301,10 +298,7 @@ fn peek(space: &AddressSpace, addr: u64) -> Option<u32> {
 /// describe a machine that was not built, which is the one thing this module
 /// exists not to do.
 fn router(bus: &PciBus) -> Option<Bdf> {
-    let attrs = MemAttrs {
-        debug: true,
-        ..MemAttrs::default()
-    };
+    let attrs = MemAttrs::default().with_debug(true);
     bus.addresses().into_iter().find(|at| {
         let mut class = [0u8; 3];
         bus.config_read(*at, config::CLASS_CODE, &mut class, attrs);
@@ -345,10 +339,7 @@ fn router(bus: &PciBus) -> Option<Bdf> {
 /// one. A board with no router at all gets no rows, and therefore no `_PRT`.
 #[must_use]
 pub fn routing(bus: &PciBus) -> Vec<PrtRoute> {
-    let attrs = MemAttrs {
-        debug: true,
-        ..MemAttrs::default()
-    };
+    let attrs = MemAttrs::default().with_debug(true);
     let Some(router) = router(bus) else {
         return Vec::new();
     };

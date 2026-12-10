@@ -988,10 +988,7 @@ impl Shared {
             let st = self.state.lock();
             [st.layers[0].active, st.layers[1].active]
         };
-        let attrs = MemAttrs {
-            requester,
-            ..MemAttrs::DEFAULT
-        };
+        let attrs = MemAttrs::DEFAULT.with_requester(requester);
         let mut failed = false;
         for layer in layers.iter().filter(|l| l.enabled()) {
             let (_, h) = layer.window_size();
@@ -1471,11 +1468,9 @@ fn fetch_line(
     let at = u64::from(layer.address()).wrapping_add(u64::from(y - y0).wrapping_mul(layer.pitch()))
         & 0xffff_ffff;
     let mut line = vec![0u8; len as usize];
-    let attrs = MemAttrs {
-        requester: *requester,
-        debug: true,
-        ..MemAttrs::DEFAULT
-    };
+    let attrs = MemAttrs::DEFAULT
+        .with_requester(*requester)
+        .with_debug(true);
     bus.read_bytes(at, &mut line, attrs).ok()?;
     Some(line)
 }

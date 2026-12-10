@@ -61,10 +61,7 @@ fn the_vpu_clock_comes_out_of_reset_running_off_the_oscillator() {
 #[test]
 fn a_debug_write_is_refused() {
     let c = Cm::new(&Props::new()).unwrap();
-    let attrs = MemAttrs {
-        debug: true,
-        ..MemAttrs::DEFAULT
-    };
+    let attrs = MemAttrs::DEFAULT.with_debug(true);
     assert!(
         c.regs
             .write(0x70, &(PASSWORD | ENAB).to_le_bytes(), attrs)

@@ -183,6 +183,7 @@ pub fn plan_space(space: &AddressSpace, readonly_mem: bool) -> Windows {
             // Left as MMIO on purpose — this is a device, and the whole design
             // is that its accesses come back out to the model.
             FlatTarget::Io(..) => continue,
+            _ => panic!("every variant of this enum is matched above"),
         };
 
         if leaf.period().is_some() {

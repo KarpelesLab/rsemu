@@ -137,6 +137,7 @@ impl RsemuStatus {
             Error::Bus(BusError::Retry) => RsemuStatus::BusRetry,
             Error::Accel(_) => RsemuStatus::Accel,
             Error::Spin(_) => RsemuStatus::Spin,
+            _ => panic!("an rsemu-core error this ABI has no status for yet"),
         }
     }
 

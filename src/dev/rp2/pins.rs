@@ -2864,11 +2864,7 @@ pub(crate) mod testkit {
 
     /// What firmware presents: Secure, privileged. A Non-secure access sees
     /// only the pins `GPIO_NSMASK` grants.
-    pub(crate) const A: MemAttrs = MemAttrs {
-        secure: true,
-        privileged: true,
-        ..MemAttrs::DEFAULT
-    };
+    pub(crate) const A: MemAttrs = MemAttrs::DEFAULT.with_secure(true).with_privileged(true);
 
     /// `gpio_set_function(n, funcsel)`: input enabled, output not disabled,
     /// the function selected, isolation off.

@@ -31,14 +31,16 @@
 //! A `no_std` build gets the trait and the in-memory port, which is exactly
 //! what a deterministic test or a wasm embedder wants.
 
+// The seams themselves are `rsemu-core`'s (`docs/split/design.md` §1.2);
+// `audio`, `display` and `input` add the adapters under their old paths.
 pub mod audio;
-pub mod chardev;
+pub use rsemu_core::host::chardev;
 pub mod display;
 pub mod input;
 
 #[cfg(feature = "std")]
 #[cfg_attr(docsrs, doc(cfg(feature = "std")))]
-pub mod clock;
+pub use rsemu_core::host::clock;
 
 #[cfg(feature = "std")]
 #[cfg_attr(docsrs, doc(cfg(feature = "std")))]
@@ -54,7 +56,7 @@ pub mod nvram;
 
 #[cfg(feature = "std")]
 #[cfg_attr(docsrs, doc(cfg(feature = "std")))]
-pub mod signal;
+pub use rsemu_core::host::signal;
 
 #[cfg(feature = "std")]
 #[cfg_attr(docsrs, doc(cfg(feature = "std")))]

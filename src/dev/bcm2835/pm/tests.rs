@@ -66,10 +66,7 @@ fn a_debug_read_has_no_effect_and_a_debug_write_is_refused() {
     let port = Port {
         shared: Arc::clone(&p.shared),
     };
-    let attrs = MemAttrs {
-        debug: true,
-        ..MemAttrs::DEFAULT
-    };
+    let attrs = MemAttrs::DEFAULT.with_debug(true);
     let mut b = [0u8; 4];
     port.read(WDOG, &mut b, attrs).unwrap();
     assert!(

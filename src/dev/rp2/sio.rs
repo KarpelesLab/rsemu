@@ -221,10 +221,7 @@ impl GpioPort {
     /// ([`pins`](super::pins), "Waveforms").
     #[must_use]
     pub fn inputs_as(&self, requester: RequesterId) -> u64 {
-        let attrs = MemAttrs {
-            requester,
-            ..MemAttrs::DEFAULT
-        };
+        let attrs = MemAttrs::DEFAULT.with_requester(requester);
         u64::from(self.regs.gpio_in(false, attrs)) | u64::from(self.regs.gpio_in(true, attrs)) << 32
     }
 }

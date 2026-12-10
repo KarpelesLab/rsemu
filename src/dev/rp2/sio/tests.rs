@@ -7,23 +7,10 @@ use crate::dev::rp2::pins::{IoBank, PAD_IE, PAD_ISO, PAD_OD, PAD_PDE, PAD_PUE};
 use crate::dev::rp2::{io_bank0, io_qspi, pads};
 
 /// What firmware on a core presents in Secure, privileged state.
-const SP: MemAttrs = MemAttrs {
-    secure: true,
-    privileged: true,
-    ..MemAttrs::DEFAULT
-};
-const CORE0: MemAttrs = MemAttrs {
-    requester: RequesterId(11),
-    ..SP
-};
-const CORE1: MemAttrs = MemAttrs {
-    requester: RequesterId(12),
-    ..SP
-};
-const DEBUG: MemAttrs = MemAttrs {
-    debug: true,
-    ..CORE1
-};
+const SP: MemAttrs = MemAttrs::DEFAULT.with_secure(true).with_privileged(true);
+const CORE0: MemAttrs = SP.with_requester(RequesterId(11));
+const CORE1: MemAttrs = SP.with_requester(RequesterId(12));
+const DEBUG: MemAttrs = CORE1.with_debug(true);
 
 /// An offset with this in it is reached through region `ns`, the
 /// Non-secure mirror.
@@ -608,10 +595,7 @@ fn pop_feeds_the_results_back_and_can_cross_the_lanes() {
     assert_eq!(rd(&sio, INTERP0 + ACCUM0, CORE0), 20, "24 bits are added");
 }
 
-const DEBUG_CORE0: MemAttrs = MemAttrs {
-    debug: true,
-    ..CORE0
-};
+const DEBUG_CORE0: MemAttrs = CORE0.with_debug(true);
 
 #[test]
 fn interp0_blends_between_its_bases() {

@@ -388,11 +388,9 @@ impl MemOps for Rga {
         // big-endian, no bursts. A 68000 makes a longword two word cycles
         // itself, so each half arrives here on its own address and is decoded
         // on it, as at `$DF_F000`.
-        AccessConstraints {
-            min: Width::U8,
-            natural_alignment: false,
-            ..AccessConstraints::word(Width::U16, Endian::Big)
-        }
+        AccessConstraints::word(Width::U16, Endian::Big)
+            .with_min(Width::U8)
+            .with_natural_alignment(false)
     }
 }
 

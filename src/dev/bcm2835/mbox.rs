@@ -883,10 +883,7 @@ impl Shared {
     }
 
     fn attrs(&self) -> MemAttrs {
-        MemAttrs {
-            requester: *self.requester.lock(),
-            ..MemAttrs::DEFAULT
-        }
+        MemAttrs::DEFAULT.with_requester(*self.requester.lock())
     }
 
     /// A request written to mailbox 1.
@@ -1255,10 +1252,7 @@ impl Mbox {
         let (Some(space), true, 0) = (space, fb.allocated(), fb.blank & 1) else {
             return (w, h, pixels);
         };
-        let attrs = MemAttrs {
-            debug: true,
-            ..self.shared.attrs()
-        };
+        let attrs = (self.shared.attrs()).with_debug(true);
         let bpp = fb.depth.div_ceil(8) as usize;
         let pitch = u64::from(fb.pitch());
         let end = u64::from(fb.base) + u64::from(fb.size);

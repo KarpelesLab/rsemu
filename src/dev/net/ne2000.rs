@@ -1039,14 +1039,12 @@ impl MemOps for Registers {
         // which a 16-bit host reads sixteen bits at a time when `DCR.WTS` says
         // so. Alignment is not required: the window mirrors across eight ports
         // and a card in an 8-bit slot only ever does byte cycles.
-        AccessConstraints {
-            min: Width::U8,
-            max: Width::U16,
-            natural_alignment: false,
-            endian: Endian::Little,
-            allow_bulk: false,
-            ..AccessConstraints::ANY
-        }
+        AccessConstraints::ANY
+            .with_min(Width::U8)
+            .with_max(Width::U16)
+            .with_natural_alignment(false)
+            .with_endian(Endian::Little)
+            .with_allow_bulk(false)
     }
 }
 

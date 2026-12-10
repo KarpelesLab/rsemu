@@ -666,15 +666,14 @@ impl MemOps for Registers {
     }
 
     fn constraints(&self) -> AccessConstraints {
-        AccessConstraints {
-            min: Width::U32,
-            max: Width::U64,
-            natural_alignment: true,
-            endian: Endian::Little,
-            allow_bulk: false,
-            masters: crate::core::space::Masters::ALL,
-            drives_data_bus: true,
-        }
+        AccessConstraints::ANY
+            .with_min(Width::U32)
+            .with_max(Width::U64)
+            .with_natural_alignment(true)
+            .with_endian(Endian::Little)
+            .with_allow_bulk(false)
+            .with_masters(crate::core::space::Masters::ALL)
+            .with_drives_data_bus(true)
     }
 }
 

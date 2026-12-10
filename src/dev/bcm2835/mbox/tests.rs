@@ -36,10 +36,7 @@ fn reg_w(m: &Mbox, off: u64, v: u32) {
 }
 
 fn reg_r(m: &Mbox, off: u64, debug: bool) -> u32 {
-    let attrs = MemAttrs {
-        debug,
-        ..MemAttrs::DEFAULT
-    };
+    let attrs = MemAttrs::DEFAULT.with_debug(debug);
     let mut b = [0u8; 4];
     port(m).read(off, &mut b, attrs).unwrap();
     u32::from_le_bytes(b)

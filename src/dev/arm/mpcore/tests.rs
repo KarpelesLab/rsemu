@@ -437,10 +437,7 @@ fn a_debug_read_moves_nothing_and_a_debug_write_is_refused() {
     b.write("private", 0x00, 10);
     b.write("private", 0x08, CTRL_ENABLE | CTRL_IRQ_ENABLE);
     b.dev.advance_to(10);
-    let debug = MemAttrs {
-        debug: true,
-        ..MemAttrs::DEFAULT
-    };
+    let debug = MemAttrs::DEFAULT.with_debug(true);
     assert_eq!(b.read_as("private", 0x0c, debug), 1);
     assert_eq!(b.read_as("private", 0x0c, debug), 1, "still set");
     assert!(b.on(0, PIN_TWD));

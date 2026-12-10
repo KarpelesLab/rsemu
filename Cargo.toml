@@ -51,6 +51,14 @@ exclude = [
 ]
 
 [dependencies]
+# The emulation framework: address spaces, clocks, the scheduler, wires,
+# devices, snapshots, the machine-description language and the host seams.
+# It was `src/core/` (and `src/machine/`, the seams under `src/host/`,
+# `dev::medium`) until the split; `crate::core` and the other old paths
+# re-export it. Not optional: core always compiles. Every feature it owns is
+# forwarded below under the same name.
+rsemu-core = { version = "0.2", default-features = false }
+
 # PNG and APNG encoding for `host::display::png`: headless frame capture for CI,
 # the docs' screenshots, and the frame-hash regression. First-party (Karpelès
 # Lab, MIT) and pure Rust; `default-features = false` drops `oxideav-core`, so
@@ -176,6 +184,12 @@ purecrypto = { version = "0.10", default-features = false, features = [
 # the `msrv` CI job can build `--all-features` again.
 [target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
 oscall = { version = "0.1", default-features = false, optional = true }
+
+[dev-dependencies]
+# The same `rsemu-core` with its test fixtures on (`test-support`):
+# `core::trace::counting_exceptions`, which the CPU cores' unit tests here
+# still hold. Only the tests see it.
+rsemu-core = { version = "0.2", default-features = false, features = ["test-support"] }
 
 [features]
 # The emulation core is always compiled and never feature-gated. Everything
@@ -473,7 +487,7 @@ full = [
 
 # Pulls in `std`. Without it the crate is `no_std + alloc`, which CI builds on
 # every commit — the emulation core must never depend on `std` (ROADMAP.md §0).
-std = []
+std = ["rsemu-core/std"]
 
 # Guest RAM read, written and cleared a machine word at a time
 # (src/core/space/store.rs): an aligned 2-, 4- or 8-byte access is one host
@@ -485,7 +499,7 @@ std = []
 # off in the library's baseline, where the store is the safe byte loop and
 # costs roughly twice as much per aligned access. `core/` still always
 # compiles; this gates an implementation inside it, not the module.
-ram-wide = []
+ram-wide = ["rsemu-core/ram-wide"]
 
 # The `rsemu` binary. Needs `std`.
 cli = ["std"]
@@ -574,7 +588,7 @@ monitor = ["std", "gdb"]
 # writes a *file* needs `std`, and that is `host::trace`, already inside
 # `host/`. Adds no dependency — the format is written by hand, in two columns,
 # for the same reason the CLI parses its own arguments.
-trace = []
+trace = ["rsemu-core/trace"]
 
 # The test fixtures one family's tests borrow from another's
 # (`docs/split/design.md` §4): `core::trace::counting_exceptions`, which every
@@ -586,12 +600,12 @@ trace = []
 # tests reach them under `cfg(test)` anyway; once the families are crates,
 # a family enables this on its dependency's `[dev-dependencies]` entry. No
 # dependency, no `std`, nothing in a shipped build.
-test-support = []
+test-support = ["rsemu-core/test-support"]
 
 # Headless capture in `host::display::png`: a scanout surface as a PNG, and a
 # sequence of them as an APNG. Adds `oxideav-png` (and, through it, `compcol`)
 # — the only dependency any feature of this crate pulls. Needs `std`.
-display-png = ["std", "dep:oxideav-png"]
+display-png = ["std", "dep:oxideav-png", "rsemu-core/display-png"]
 
 # The browser demo (web/): the wasm exports the page calls, plus the machines it
 # offers. This is the feature set `web/README.md` builds; plain `wasm` stays
@@ -775,7 +789,7 @@ wasm = ["std"]
 #
 #   cargo test --target wasm32-wasip1-threads --no-default-features \
 #       --features std,wasm-threads
-wasm-threads = ["std"]
+wasm-threads = ["std", "rsemu-core/wasm-threads"]
 
 # The NTSC NES as a machine (machines/nes-ntsc.machine plus the classes it
 # names). A machine is a feature set (ROADMAP.md §3), so this is the feature
@@ -2188,7 +2202,7 @@ dev-virtio = ["dev-medium"]
 # The module itself is part of `core` (with the seams a device publishes its
 # node through, `core::dt::{riscv,arm}`), so this feature only gates the
 # `dev::fdt` path.
-dev-fdt = []
+dev-fdt = ["rsemu-core/dev-fdt"]
 
 # Parallel NOR flash (src/dev/flash/cfi): the Common Flash Interface query
 # structure and the Intel/Sharp extended command set (CFI id 0x0001) -- status
@@ -4499,7 +4513,7 @@ cpu-x86 = ["float"]
 # `dev-medium` because a diskette is removable: the drive publishes
 # `ExportId::REMOVABLE_MEDIA` so the monitor's `media`, `insert` and `eject`
 # reach it the same way they reach every other drive in the tree.
-dev-pc = ["dev-medium"]
+dev-pc = ["dev-medium", "rsemu-core/dev-pc"]
 
 # The PC's PCI host bridge (src/dev/pc/pmc): an Intel 82441FX, the north bridge
 # of the 440FX PCIset, and with it the thing every current PC firmware asks a
@@ -4742,7 +4756,7 @@ dev-dfuse = []
 # to name a trait, three functions and a three-valued enum. `no_std + alloc`; the
 # `std` half -- a host file through `fstool` -- is `dev-blk`, on the other side of
 # this seam, which is the arrangement that keeps the devices `no_std`.
-dev-medium = []
+dev-medium = ["rsemu-core/dev-medium"]
 
 # What a **CD** is (src/dev/disc.rs): the disc, one level above `dev-medium`'s
 # bytes-by-offset. Sector layout (2048-byte user data and 2352-byte raw frames,

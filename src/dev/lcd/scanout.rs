@@ -487,11 +487,7 @@ impl Scanout {
     /// (`ROADMAP.md` §15, invariant 5). It is also what stops a capture from
     /// perturbing a machine a debugger has stopped.
     fn attrs(&self, requester: RequesterId) -> MemAttrs {
-        MemAttrs {
-            requester,
-            debug: true,
-            ..MemAttrs::DEFAULT
-        }
+        MemAttrs::DEFAULT.with_requester(requester).with_debug(true)
     }
 
     /// Run the engine until `target` pixel-clock ticks have passed in total.

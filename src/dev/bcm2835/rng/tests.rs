@@ -7,10 +7,7 @@ fn w(g: &Rng, off: u64, v: u32) {
 }
 
 fn r(g: &Rng, off: u64, debug: bool) -> u32 {
-    let attrs = MemAttrs {
-        debug,
-        ..MemAttrs::DEFAULT
-    };
+    let attrs = MemAttrs::DEFAULT.with_debug(debug);
     let mut b = [0u8; 4];
     g.regs.read(off, &mut b, attrs).unwrap();
     u32::from_le_bytes(b)

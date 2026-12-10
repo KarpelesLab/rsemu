@@ -124,10 +124,7 @@ fn stored_registers_read_back_and_write_only_ones_read_zero() {
             .write(
                 0x100,
                 &1u32.to_le_bytes(),
-                MemAttrs {
-                    debug: true,
-                    ..MemAttrs::DEFAULT
-                }
+                MemAttrs::DEFAULT.with_debug(true)
             )
             .is_err(),
         "a debugger cannot enable the cache"

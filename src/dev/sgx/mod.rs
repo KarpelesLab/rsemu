@@ -435,10 +435,7 @@ impl Shared {
         let gpu = Gpu {
             space: &space,
             directory,
-            attrs: MemAttrs {
-                requester: *self.requester.lock(),
-                ..MemAttrs::DEFAULT
-            },
+            attrs: MemAttrs::DEFAULT.with_requester(*self.requester.lock()),
         };
         if start {
             let ta3d = find_ta3d(&gpu, kicker);

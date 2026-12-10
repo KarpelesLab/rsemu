@@ -1053,14 +1053,12 @@ impl MemOps for Shared {
         // header. `docs/platforms/mac-classic.md` has the trace.
         //
         // The odd half of such a word is not invented: it is `attrs.bus`.
-        AccessConstraints {
-            min: Width::U8,
-            max: Width::U16,
-            natural_alignment: true,
-            endian: Endian::Big,
-            allow_bulk: false,
-            ..AccessConstraints::ANY
-        }
+        AccessConstraints::ANY
+            .with_min(Width::U8)
+            .with_max(Width::U16)
+            .with_natural_alignment(true)
+            .with_endian(Endian::Big)
+            .with_allow_bulk(false)
     }
 }
 

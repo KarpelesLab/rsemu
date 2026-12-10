@@ -85,6 +85,7 @@ const fn error_code(e: BusError) -> u64 {
         BusError::BadAccess => 2,
         BusError::Protected => 3,
         BusError::Retry => 4,
+        _ => panic!("every variant of this enum is matched above"),
     }
 }
 

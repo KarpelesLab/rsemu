@@ -234,14 +234,10 @@ fn every_runnable_is_inside_its_run_call_on_a_thread_of_its_own() {
     let threads = Arc::new(Mutex::new(Vec::new()));
     let all_here = Arc::new(AtomicUsize::new(0));
 
-    let mut sched = Scheduler::new(
-        forest,
-        SchedulerConfig {
-            mode: ThreadingMode::Parallel,
-            workers: CORES,
-            ..SchedulerConfig::default()
-        },
-    );
+    let mut config = SchedulerConfig::default();
+    config.mode = ThreadingMode::Parallel;
+    config.workers = CORES;
+    let mut sched = Scheduler::new(forest, config);
     assert_eq!(
         sched.pool().expect("parallel mode builds a pool").workers(),
         CORES,
@@ -343,14 +339,10 @@ fn two_cpus_reaching_one_lazy_device_is_contention_not_re_entrancy() {
     let da = forest.add_domain("da", a, 1, 1).unwrap();
     let db = forest.add_domain("db", b, 1, 1).unwrap();
 
-    let mut sched = Scheduler::new(
-        forest,
-        SchedulerConfig {
-            mode: ThreadingMode::Parallel,
-            workers: 2,
-            ..SchedulerConfig::default()
-        },
-    );
+    let mut config = SchedulerConfig::default();
+    config.mode = ThreadingMode::Parallel;
+    config.workers = 2;
+    let mut sched = Scheduler::new(forest, config);
     let advances = Arc::new(AtomicU64::new(0));
     let dev = sched.add_lazy_device(
         da,

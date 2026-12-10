@@ -907,11 +907,9 @@ impl Du {
     /// is the host looking, not the guest making an access, and must not
     /// perturb whatever the plane happens to point at.
     fn attrs(&self) -> MemAttrs {
-        MemAttrs {
-            requester: *self.shared.requester.lock(),
-            debug: true,
-            ..MemAttrs::DEFAULT
-        }
+        MemAttrs::DEFAULT
+            .with_requester(*self.shared.requester.lock())
+            .with_debug(true)
     }
 
     /// Run the unit until `tick` dots have passed in total.

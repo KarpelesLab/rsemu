@@ -1,76 +1,22 @@
-//! The emulation core: the generic machinery every machine is built from.
+//! The emulation core, which is the `rsemu-core` crate now.
 //!
-//! This module is **never feature-gated** and is `no_std + alloc`. Nothing here
-//! may name `std::thread`, `std::sync`, or the host clock directly
-//! (`ROADMAP.md` §15, invariant 4).
-//!
-//! # What belongs here
-//!
-//! Per `ROADMAP.md` §4, in roughly the order it will be built:
-//!
-//! | Module | Covers |
-//! | --- | --- |
-//! | [`build`] | which rsemu this is: the version and the features of this build |
-//! | [`error`] | crate-wide error and result types |
-//! | [`exec`] | the execution seam: how a core stops, and why (§4.6, §2.1) |
-//! | [`hosts`] | build-scoped host objects: ports, pads, signals, capture (§4.4) |
-//! | [`value`] | access widths, endianness, typed conversions |
-//! | `space` | address spaces, regions, flat views, dispatch (§4.1) |
-//! | `clock` | the oscillator forest and virtual time (§4.2) |
-//! | `sched` | event queue, execution budgets, threading modes (§4.2) |
-//! | `wire` | interrupt and GPIO lines (§4.3) |
-//! | `device` | the device trait, lifecycle, composition (§4.4) |
-//! | [`debug`] | register maps a debugger reads a core through, and their target descriptions |
-//! | [`dt`] | device trees: the FDT format, and the seams a device describes itself to a board's tree generator through |
-//! | [`entropy`] | the per-device meter of how much randomness a source has produced |
-//! | [`nvram`] | battery-backed RAM, as a front end reaches it to keep it between runs |
-//! | `props` | dynamic property values and typed extraction (§4.4) |
-//! | [`rand`] | the seeded stream a device draws "random" bytes from, and how a board's one seed becomes a stream per instance |
-//! | [`record`] | the record/replay seam: non-deterministic input, timestamped (§4.5) |
-//! | `registry` | by-name device construction (§4.4) |
-//! | `state` | versioned snapshots (§4.5) |
-//! | `sync` | the concurrency portability seam (§4.7) |
-//! | [`trace`] | structured tracing and profiling output: counters a run emits |
-//! | [`spin`] | catching a processor stuck on a load whose value never changes |
-//!
-//! Every module listed above now exists, and [`machine`](crate::machine)
-//! assembles them into a running [`Machine`](crate::machine::Machine). The
-//! seam still open is [`device::RealizeCtx`]: it carries a path, a requester id
-//! and a deferred queue, but not the address spaces, clock domains and wires a
-//! device needs, so the machine layer hands those over afterwards through its
-//! own `Instance::bind`.
+//! Everything under this path except [`build`] is re-exported from
+//! [`rsemu_core`], so `rsemu::core::space`, `crate::core::sync` and the rest
+//! name the same items a library user reaches through `rsemu-core` directly.
+//! The code moved there with the split (`docs/split/design.md` §16.5): change
+//! it in the `rsemu-core` repository, not here. [`build`] stays, because the
+//! features of *this* build are the CLI's to report.
 
 pub mod build;
-pub mod clock;
-pub mod debug;
-pub mod device;
-pub mod dt;
-pub mod entropy;
-pub mod error;
-pub mod exec;
-pub mod hosts;
-pub mod idle;
-pub mod nvram;
-pub mod props;
-pub mod rand;
-pub mod record;
-pub mod registry;
-pub mod sched;
-pub mod space;
-pub mod spin;
-pub mod state;
-pub mod sync;
-pub mod trace;
-pub mod value;
-pub mod wire;
 
-pub use device::{Device, DeviceClass, Export, ExportId, PropertySpec, RealizeCtx, ResetKind};
-pub use entropy::{EntropyMeter, EntropyReading};
-pub use error::{BusError, Error, Result};
-pub use exec::{Access, Exit, ExitMask, ExitReason, ExitingCore, Run};
-pub use hosts::{Captured, HostKind, HostObjects, InputPolicy};
-pub use nvram::BatteryRam;
-pub use record::{Channel, InputEvent, InputLog, InputSink, Recorder};
-pub use registry::Registry;
-pub use spin::Detector as SpinDetector;
-pub use value::{Endian, Width};
+pub use rsemu_core::{
+    clock, debug, device, dt, entropy, error, exec, hosts, idle, nvram, props, rand, record,
+    registry, sched, space, spin, state, sync, trace, value, wire,
+};
+
+pub use rsemu_core::{
+    Access, BatteryRam, BusError, Captured, Channel, Device, DeviceClass, Endian, EntropyMeter,
+    EntropyReading, Error, Exit, ExitMask, ExitReason, ExitingCore, Export, ExportId, HostKind,
+    HostObjects, InputEvent, InputLog, InputPolicy, InputSink, PropertySpec, RealizeCtx, Recorder,
+    Registry, ResetKind, Result, Run, SpinDetector, Width,
+};

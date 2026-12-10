@@ -638,11 +638,10 @@ fn the_entropy_meter_counts_random_as_delivered_and_genkey_as_internal() {
     call(&dev, &bus, &command(OP_RANDOM, 0x00, 0x0000, &[]));
     assert_eq!(
         meter.read(),
-        EntropyReading {
-            draws: 1,
-            delivered: 32,
-            internal: 0
-        }
+        EntropyReading::default()
+            .with_draws(1)
+            .with_delivered(32)
+            .with_internal(0)
     );
     // A random `Nonce` returns its `RandOut`: delivered, once.
     call(&dev, &bus, &command(OP_NONCE, 0x00, 0x0000, &[0x11; 20]));

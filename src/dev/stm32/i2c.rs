@@ -2102,14 +2102,12 @@ impl MemOps for RegisterPort {
     }
 
     fn constraints(&self) -> AccessConstraints {
-        AccessConstraints {
-            min: Width::U16,
-            max: Width::U32,
-            natural_alignment: true,
-            endian: Endian::Little,
-            allow_bulk: false,
-            ..AccessConstraints::IO
-        }
+        AccessConstraints::IO
+            .with_min(Width::U16)
+            .with_max(Width::U32)
+            .with_natural_alignment(true)
+            .with_endian(Endian::Little)
+            .with_allow_bulk(false)
     }
 }
 

@@ -440,10 +440,7 @@ fn a_debug_read_sees_the_array_and_moves_nothing() {
     program(&cfi, 0x40, 0x1357);
     unlock(&cfi);
     w16(&cfi, 0x555, 0x90);
-    let debug = MemAttrs {
-        debug: true,
-        ..MemAttrs::DEFAULT
-    };
+    let debug = MemAttrs::DEFAULT.with_debug(true);
     let mut b = [0u8; 2];
     cfi.array().read(0x80, &mut b, debug).unwrap();
     assert_eq!(u16::from_le_bytes(b), 0x1357, "the contents, not the code");

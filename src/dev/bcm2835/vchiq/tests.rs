@@ -40,10 +40,7 @@ fn regs(a: &Arm) -> Regs {
 }
 
 fn bell0(a: &Arm, debug: bool) -> u32 {
-    let attrs = MemAttrs {
-        debug,
-        ..MemAttrs::DEFAULT
-    };
+    let attrs = MemAttrs::DEFAULT.with_debug(debug);
     let mut b = [0u8; 4];
     regs(a).read(BELL0, &mut b, attrs).unwrap();
     u32::from_le_bytes(b)
@@ -367,10 +364,7 @@ fn a_bulk_request_before_the_frame_is_answered_when_it_comes() {
 #[test]
 fn a_debugger_cannot_ring_the_videocore() {
     let a = arm();
-    let attrs = MemAttrs {
-        debug: true,
-        ..MemAttrs::DEFAULT
-    };
+    let attrs = MemAttrs::DEFAULT.with_debug(true);
     assert!(regs(&a).write(BELL2, &[0; 4], attrs).is_err());
 }
 

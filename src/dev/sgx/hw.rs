@@ -587,10 +587,7 @@ impl Engine {
         let mut mmu = Mmu {
             space: &space,
             directory,
-            attrs: MemAttrs {
-                requester: *shared.requester.lock(),
-                ..MemAttrs::DEFAULT
-            },
+            attrs: MemAttrs::DEFAULT.with_requester(*shared.requester.lock()),
             tlb: [(0, 0); 16],
         };
         let mut budget = ticks.saturating_mul(tuning.ipt);

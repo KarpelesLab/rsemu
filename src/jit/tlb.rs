@@ -1098,6 +1098,7 @@ pub fn executable_run(space: &AddressSpace, phys: u64) -> Option<(u64, u64)> {
         EntryKind::Combine { members, .. } => {
             members.iter().any(|m| m.perms().contains(Perms::EXEC))
         }
+        _ => panic!("every variant of this enum is matched above"),
     };
     permitted.then(|| (entry.start(), entry.end()))
 }

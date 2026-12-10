@@ -89,10 +89,7 @@ fn cia_b_register_n_is_at_bfd000_plus_n_hundred() {
 fn a_word_reaches_the_chip_on_its_own_half_and_floats_on_the_other() {
     let (space, store) = board("odd", 0xBFE000);
     store.write_at(0, &[0x81]).unwrap();
-    let attrs = MemAttrs {
-        bus: 0x3c,
-        ..MemAttrs::DEFAULT
-    };
+    let attrs = MemAttrs::DEFAULT.with_bus(0x3c);
     // Big-endian: $BFE000 is the high byte and on CIA-B's lane, which this
     // decoder does not carry; $BFE001 is the low byte and CIA-A's register 0.
     assert_eq!(space.read(0xBFE000, Width::U16, attrs).unwrap(), 0x3c81);

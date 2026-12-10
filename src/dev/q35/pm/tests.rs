@@ -125,10 +125,7 @@ fn a_reserved_register_reads_zero_and_swallows_writes() {
 fn a_debug_write_is_refused_and_a_debug_read_is_not() {
     let block = AcpiBlock::new();
     block.advance_to(TMROF_PERIOD);
-    let debug = MemAttrs {
-        debug: true,
-        ..MemAttrs::default()
-    };
+    let debug = MemAttrs::default().with_debug(true);
     assert!(block.write(PM1_STS, &[0x01, 0x00], debug).is_err());
     assert_eq!(block.status() & TMROF, TMROF, "a debug write cleared it");
     let mut buf = [0u8; 2];

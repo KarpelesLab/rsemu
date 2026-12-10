@@ -400,10 +400,7 @@ fn a_debugger_byte_access_disturbs_nothing() {
     let ops = Window {
         bus: Arc::clone(c.bus()),
     };
-    let debug = MemAttrs {
-        debug: true,
-        ..MemAttrs::DEFAULT
-    };
+    let debug = MemAttrs::DEFAULT.with_debug(true);
     let mut byte = [0u8; 1];
     ops.read(0x003, &mut byte, debug).unwrap();
     assert_eq!(byte, [0xff]);

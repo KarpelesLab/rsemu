@@ -1491,11 +1491,9 @@ impl Shared {
             regs.sta |= STA_IDMATE;
             return;
         };
-        let mut attrs = MemAttrs {
-            requester: *self.requester.lock(),
-            privileged: true,
-            ..MemAttrs::DEFAULT
-        };
+        let mut attrs = MemAttrs::DEFAULT
+            .with_requester(*self.requester.lock())
+            .with_privileged(true);
         if self.variant == Variant::U5 {
             // Not TrustZone-aware: the TZSC decides (`master.rs`).
             attrs = self.master.apply(attrs);

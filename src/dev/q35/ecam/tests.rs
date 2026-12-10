@@ -125,10 +125,7 @@ fn a_write_reaches_the_function_and_a_debug_write_does_not() {
         .expect("ok");
     assert_eq!(u16::from_le_bytes(cmd), 0x0007);
 
-    let debug = MemAttrs {
-        debug: true,
-        ..MemAttrs::DEFAULT
-    };
+    let debug = MemAttrs::DEFAULT.with_debug(true);
     assert!(
         ecam.write(u64::from(config::COMMAND), &[0x00, 0x00], debug)
             .is_err()
@@ -144,15 +141,8 @@ fn a_debug_read_is_allowed_because_there_is_no_latch_to_disturb() {
     bus.attach(Bdf::default(), Stub::new(0x8086, 0x29b0))
         .expect("empty");
     let mut id = [0u8; 4];
-    ecam.read(
-        0,
-        &mut id,
-        MemAttrs {
-            debug: true,
-            ..MemAttrs::DEFAULT
-        },
-    )
-    .expect("ok");
+    ecam.read(0, &mut id, MemAttrs::DEFAULT.with_debug(true))
+        .expect("ok");
     assert_eq!(u32::from_le_bytes(id), 0x29b0_8086);
 }
 

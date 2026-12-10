@@ -694,15 +694,14 @@ impl MemOps for Registers {
         // Not `word(U32)`: the configuration space above `0x100` is read a
         // byte at a time by a driver that does not know its layout, so the
         // width check belongs in the handler where the offset is known.
-        AccessConstraints {
-            min: Width::U8,
-            max: Width::U64,
-            natural_alignment: true,
-            endian: Endian::Little,
-            allow_bulk: false,
-            masters: crate::core::space::Masters::ALL,
-            drives_data_bus: true,
-        }
+        AccessConstraints::ANY
+            .with_min(Width::U8)
+            .with_max(Width::U64)
+            .with_natural_alignment(true)
+            .with_endian(Endian::Little)
+            .with_allow_bulk(false)
+            .with_masters(crate::core::space::Masters::ALL)
+            .with_drives_data_bus(true)
     }
 }
 

@@ -1,11 +1,7 @@
     use super::*;
     use crate::dev::rp2::tickin::probe::watch;
 
-    const CORE0: MemAttrs = MemAttrs {
-        secure: true,
-        privileged: true,
-        ..MemAttrs::DEFAULT
-    };
+    const CORE0: MemAttrs = MemAttrs::DEFAULT.with_secure(true).with_privileged(true);
 
     fn rd(dev: &Mtime, sio_offset: u64) -> u32 {
         let mut b = [0u8; 4];
@@ -61,10 +57,7 @@
         assert!(dev.attach_processor(0, RequesterId(1)));
         assert!(dev.attach_processor(1, RequesterId(2)));
         assert!(!dev.attach_processor(0, RequesterId(2)), "one core each");
-        let core1 = MemAttrs {
-            requester: RequesterId(2),
-            ..CORE0
-        };
+        let core1 = CORE0.with_requester(RequesterId(2));
         (dev, core1)
     }
 

@@ -4732,10 +4732,7 @@ impl MemOps for Registers {
             // Bytes and half-words reach the device, naturally aligned, which
             // then refuses them where RM0090 says "word access" only
             // ([`Registers::narrow_ok`]).
-            AccessConstraints {
-                min: Width::U8,
-                ..word
-            }
+            word.with_min(Width::U8)
         } else {
             word
         }

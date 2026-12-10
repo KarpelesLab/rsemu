@@ -796,11 +796,9 @@ impl MemOps for Registers {
     }
 
     fn constraints(&self) -> AccessConstraints {
-        AccessConstraints {
-            min: Width::U8,
-            natural_alignment: false,
-            ..AccessConstraints::word(Width::U32, Endian::Big)
-        }
+        AccessConstraints::word(Width::U32, Endian::Big)
+            .with_min(Width::U8)
+            .with_natural_alignment(false)
     }
 }
 

@@ -125,7 +125,7 @@ pub use crate::core::dt::fdt;
 
 #[cfg(feature = "dev-medium")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-medium")))]
-pub mod medium;
+pub use rsemu_core::dev::medium;
 
 #[cfg(feature = "dev-disc")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-disc")))]
