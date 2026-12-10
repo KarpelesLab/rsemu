@@ -76,6 +76,13 @@ GATE_NAME = {"otgfs": "otg"}
 PORTS = "abcdefghi"
 
 
+def ports(p):
+    """The GPIO ports part `p` bonds: A-I, and J on the U5Fx/5Gx's larger
+    packages (`GPIOJ_BASE_NS`, `RCC_AHB2ENR1_GPIOJEN_Pos` 9 in
+    stm32u5g9xx.h), which the Safe 7's firmware drives."""
+    return PORTS + ("j" if p["g9"] else "")
+
+
 def gated1(p):
     """GTZC1's securable peripherals on part `p`."""
     return GTZC1_GATED | (GTZC1_GATED_G9 if p["g9"] else set())
@@ -143,7 +150,9 @@ def header(name, p):
 #   exactly as on the silicon.
 # * **EXTI owns the GPIO mux.** On a U5 the EXTICR registers are in EXTI, not
 #   in SYSCFG, so every pin of every port is wired straight into `exti`, and
-#   each of EXTI0..EXTI15 has its own vector (11..26).
+#   each of EXTI0..EXTI15 has its own vector (11..26). What is left of
+#   SYSCFG (`st.syscfg`, `variant = "u5"`, RM0456 §15) is latches, the
+#   CPU lock bits and the I/O compensation cells, at APB3 + 0x400.
 """
 
 
@@ -203,6 +212,9 @@ def header_tz(name, p):
 # * **The RTC** has its TrustZone half (`tzen = true` on `st.rtc`, RM0456
 #   §63.3.4): SECCFGR's SEC and per-function bits, and RTC_S_IRQn (3) for
 #   the Secure functions' flags.
+# * **SYSCFG** has its TrustZone half (`tzen = true` on `st.syscfg`, RM0456
+#   §15.2.2): SYSCFG_SECCFGR takes Secure writes only, and its SYSCFGSEC,
+#   CLASSBSEC and FPUSEC bits make the registers they name Secure-only.
 # * **Not modelled**: the other TrustZone-aware peripherals' own Secure
 #   registers (GPIO, RCC, PWR, EXTI) — they answer both worlds as on the
 #   TZEN = 0 part — and the watermark controllers' hold on the external
@@ -260,6 +272,11 @@ def header_g9(name, p):
 #   reads 4096.
 # * **USB** is OTG_HS on this die; the model is the U585's OTG_FS core at
 #   the same address and vector, with the full-speed core's identity.
+# * **GPIOJ** (0x42022400, RCC_AHB2ENR1.GPIOJEN bit 9), which the larger
+#   packages bond, and EXTI's mux with it (`ports = 10`).
+# * **SYSCFG** is `variant = "u5g9"`: the HSPI I/O compensation cell,
+#   CFGR1's ENDCAP and SRAMCACHED, and the OTG_HS PHY registers
+#   (RM0456 §15.3.12-13), which are storage.
 """
 
 
@@ -417,19 +434,25 @@ def body(name, p):
     w(f"    size = 0x2a4, flash-kb = {4096 if g9 else 2048}, seed = seed")
     w("    package-offset = 0x0, uid-offset = 0x200, flash-size-offset = 0x2a0")
     w("  }")
-    w("  object exti \"st.exti\" { variant = \"u5\" }")
+    if g9:
+        w("  object exti \"st.exti\" { variant = \"u5\", ports = 10 }   # A-J")
+    else:
+        w("  object exti \"st.exti\" { variant = \"u5\" }")
+    w("  # SYSCFG (RM0456 §15): no EXTICR on a U5, which EXTI has; the latches,")
+    w("  # the CPU lock bits and the I/O compensation cells, ready once enabled.")
+    w(f"  object syscfg \"st.syscfg\" {{ variant = \"{'u5g9' if g9 else 'u5'}\", tzen = {'true' if tz else 'false'} }}")
     if g9:
         w("  # DEV_ID 0x476: STM32U5Fx/5Gx (RM0456 §75.12.4).")
         w("  object dbgmcu \"st.dbgmcu\" { variant = \"u5\", dev-id = 0x476 }")
     else:
         w("  object dbgmcu \"st.dbgmcu\" { variant = \"u5\" }")
     w("")
-    w("  # GPIO A–I. Out of reset every pin is analog (MODER all ones) except the")
+    w(f"  # GPIO A–{ports(p)[-1].upper()}. Out of reset every pin is analog (MODER all ones) except the")
     w("  # debug pins: PA13/PA14 (SWD) and PA15, PB3, PB4 (JTAG) in alternate")
     w("  # function, with their pulls (RM0456 §13.4).")
     w("  object gpioa \"st.gpio\" { variant = \"u5\", moder-reset = 0xabffffff, ospeedr-reset = 0x0c000000, pupdr-reset = 0x64000000 }")
     w("  object gpiob \"st.gpio\" { variant = \"u5\", moder-reset = 0xfffffebf, ospeedr-reset = 0x000000c0, pupdr-reset = 0x00000100 }")
-    for c in PORTS[2:]:
+    for c in ports(p)[2:]:
         w(f"  object gpio{c} \"st.gpio\" {{ variant = \"u5\", moder-reset = 0xffffffff }}")
     w("")
     w("  # The U(S)ARTs. USART1 is the console: PA9/PA10, the ST-LINK VCP.")
@@ -707,7 +730,7 @@ def body(name, p):
         ("ahb1-base + 0x11400", "0x30", "dcache1"),
         ("ahb1-base + 0x16400", "2K", "bkpsram"),
     ]
-    for i, c in enumerate(PORTS):
+    for i, c in enumerate(ports(p)):
         maps.append((f"ahb2-base + 0x{i * 0x400:04x}", "0x34", f"gpio{c}"))
     if p["hash"]:
         maps.append(("ahb2-base + 0xa0400", "0x330", "hash"))
@@ -718,6 +741,8 @@ def body(name, p):
     maps.append(("ahb2-base + 0xa8000", "0x400", "sdmmc1"))
     maps += [
         ("ahb2-base + 0xa0800", "0x14", "rng"),
+        # SYSCFG is TrustZone-aware (RM0456 Table 5): no GTZC gate.
+        ("apb3-base + 0x0400", "0x400", "syscfg"),
         ("apb3-base + 0x2000", "0x50", "spi3"),
         ("apb3-base + 0x2400", "0x34", "lpuart1"),
         ("apb3-base + 0x2800", "0x30", "i2c3"),
@@ -894,7 +919,7 @@ def body(name, p):
         w(f"  wire {src:<16} -> gpdma1.req{n:<3} # {label}_dma")
     w("")
     w("  # Every pin of every port into the EXTI mux; EXTICR picks one per line.")
-    for c in PORTS:
+    for c in ports(p):
         w(f"  for n in 0..16 {{ wire gpio{c}.p${{n}} -> exti.p{c}${{n}} }}")
     w("")
     w("  # ---------------------------------------------------------------------")
@@ -909,7 +934,7 @@ def body(name, p):
         ("ahb1", 17, "ramcfg"),
         ("ahb1", 18, "dma2d"),
     ]
-    gates += [("ahb2", i, f"gpio{c}") for i, c in enumerate(PORTS)]
+    gates += [("ahb2", i, f"gpio{c}") for i, c in enumerate(ports(p))]
     if p["hash"]:
         gates.append(("ahb2", 17, "hash"))
         gates.append(("ahb2", 20, "saes"))
@@ -944,6 +969,7 @@ def body(name, p):
         ("apb2", 16, "tim15"),
         ("apb2", 17, "tim16"),
         ("apb2", 18, "tim17"),
+        ("apb3", 1, "syscfg"),
         ("apb3", 5, "spi3"),
         ("apb3", 6, "lpuart1"),
         ("apb3", 7, "i2c3"),

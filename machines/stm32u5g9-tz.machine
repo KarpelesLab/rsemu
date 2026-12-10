@@ -47,6 +47,11 @@
 #   reads 4096.
 # * **USB** is OTG_HS on this die; the model is the U585's OTG_FS core at
 #   the same address and vector, with the full-speed core's identity.
+# * **GPIOJ** (0x42022400, RCC_AHB2ENR1.GPIOJEN bit 9), which the larger
+#   packages bond, and EXTI's mux with it (`ports = 10`).
+# * **SYSCFG** is `variant = "u5g9"`: the HSPI I/O compensation cell,
+#   CFGR1's ENDCAP and SRAMCACHED, and the OTG_HS PHY registers
+#   (RM0456 §15.3.12-13), which are storage.
 
 machine "stm32u5g9-tz" {
   param console = "console"     # USART1 — the ST-LINK virtual COM port
@@ -178,11 +183,14 @@ machine "stm32u5g9-tz" {
     size = 0x2a4, flash-kb = 4096, seed = seed
     package-offset = 0x0, uid-offset = 0x200, flash-size-offset = 0x2a0
   }
-  object exti "st.exti" { variant = "u5" }
+  object exti "st.exti" { variant = "u5", ports = 10 }   # A-J
+  # SYSCFG (RM0456 §15): no EXTICR on a U5, which EXTI has; the latches,
+  # the CPU lock bits and the I/O compensation cells, ready once enabled.
+  object syscfg "st.syscfg" { variant = "u5g9", tzen = true }
   # DEV_ID 0x476: STM32U5Fx/5Gx (RM0456 §75.12.4).
   object dbgmcu "st.dbgmcu" { variant = "u5", dev-id = 0x476 }
 
-  # GPIO A–I. Out of reset every pin is analog (MODER all ones) except the
+  # GPIO A–J. Out of reset every pin is analog (MODER all ones) except the
   # debug pins: PA13/PA14 (SWD) and PA15, PB3, PB4 (JTAG) in alternate
   # function, with their pulls (RM0456 §13.4).
   object gpioa "st.gpio" { variant = "u5", moder-reset = 0xabffffff, ospeedr-reset = 0x0c000000, pupdr-reset = 0x64000000 }
@@ -194,6 +202,7 @@ machine "stm32u5g9-tz" {
   object gpiog "st.gpio" { variant = "u5", moder-reset = 0xffffffff }
   object gpioh "st.gpio" { variant = "u5", moder-reset = 0xffffffff }
   object gpioi "st.gpio" { variant = "u5", moder-reset = 0xffffffff }
+  object gpioj "st.gpio" { variant = "u5", moder-reset = 0xffffffff }
 
   # The U(S)ARTs. USART1 is the console: PA9/PA10, the ST-LINK VCP.
   object usart1  "st.usart" { clock = uartclk, variant = "u5", port = console }
@@ -474,6 +483,8 @@ machine "stm32u5g9-tz" {
   map mem ahb2-base + 0x1c00 + 0x10000000   size 0x34   = gpioh
   map mem ahb2-base + 0x2000                size 0x34   = gpioi
   map mem ahb2-base + 0x2000 + 0x10000000   size 0x34   = gpioi
+  map mem ahb2-base + 0x2400                size 0x34   = gpioj
+  map mem ahb2-base + 0x2400 + 0x10000000   size 0x34   = gpioj
   map mem ahb2-base + 0xa0400               size 0x330  = gtzc1.hash
   map mem ahb2-base + 0xa0400 + 0x10000000  size 0x330  = gtzc1.hash
   map mem ahb2-base + 0xa0c00               size 0x400  = gtzc1.saes
@@ -489,6 +500,8 @@ machine "stm32u5g9-tz" {
   map mem ahb2-base + 0xa8000 + 0x10000000  size 0x400  = gtzc1.sdmmc1
   map mem ahb2-base + 0xa0800               size 0x14   = gtzc1.rng
   map mem ahb2-base + 0xa0800 + 0x10000000  size 0x14   = gtzc1.rng
+  map mem apb3-base + 0x0400                size 0x400  = syscfg
+  map mem apb3-base + 0x0400 + 0x10000000   size 0x400  = syscfg
   map mem apb3-base + 0x2000                size 0x50   = gtzc2.spi3
   map mem apb3-base + 0x2000 + 0x10000000   size 0x50   = gtzc2.spi3
   map mem apb3-base + 0x2400                size 0x34   = gtzc2.lpuart1
@@ -697,6 +710,7 @@ machine "stm32u5g9-tz" {
   for n in 0..16 { wire gpiog.p${n} -> exti.pg${n} }
   for n in 0..16 { wire gpioh.p${n} -> exti.ph${n} }
   for n in 0..16 { wire gpioi.p${n} -> exti.pi${n} }
+  for n in 0..16 { wire gpioj.p${n} -> exti.pj${n} }
 
   # ---------------------------------------------------------------------
   # Clock enables and resets, RCC -> peripheral. Bit numbers are the
@@ -730,6 +744,8 @@ machine "stm32u5g9-tz" {
   wire rcc.ahb2rst7  -> gpioh.reset
   wire rcc.ahb2en8  -> gpioi.enable
   wire rcc.ahb2rst8  -> gpioi.reset
+  wire rcc.ahb2en9  -> gpioj.enable
+  wire rcc.ahb2rst9  -> gpioj.reset
   wire rcc.ahb2en17 -> hash.enable
   wire rcc.ahb2rst17 -> hash.reset
   wire rcc.ahb2en20 -> saes.enable
@@ -798,6 +814,8 @@ machine "stm32u5g9-tz" {
   wire rcc.apb2rst17 -> tim16.reset
   wire rcc.apb2en18 -> tim17.enable
   wire rcc.apb2rst18 -> tim17.reset
+  wire rcc.apb3en1  -> syscfg.enable
+  wire rcc.apb3rst1  -> syscfg.reset
   wire rcc.apb3en5  -> spi3.enable
   wire rcc.apb3rst5  -> spi3.reset
   wire rcc.apb3en6  -> lpuart1.enable

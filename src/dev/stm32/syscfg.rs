@@ -143,6 +143,70 @@
 //! `SYSCFG_UR4_BCM4_ADD1_Pos` in `stm32h747xx.h`). `boot-cm4 = false`
 //! clears `BCM4`, to agree with an `st.flash-h7` given the same.
 //!
+//! # The U5
+//!
+//! `variant = "u5"` is the STM32U535/545/575/585 block and `variant =
+//! "u5g9"` the STM32U5Fx/5Gx one (RM0456 Rev 7 §15; `SYSCFG_TypeDef` in ST
+//! CMSIS `stm32u585xx.h`/`stm32u5g9xx.h`, Apache-2.0). The EXTI port mux
+//! moved into EXTI on a U5 (RM0456 §22), and the boot address into the
+//! option bytes, so what is left is latches, locks and the I/O compensation
+//! cells:
+//!
+//! | Offset | Register | Here |
+//! | --- | --- | --- |
+//! | `0x00` | `SECCFGR` | `SYSCFGSEC`, `CLASSBSEC`, `FPUSEC`: decide who reaches the rest (below) |
+//! | `0x04` | `CFGR1` | `BOOSTEN`, `ANASWVDD`, `PBx_FMP`; on the U5G9 `ENDCAP` and `SRAMCACHED` (reset one): storage |
+//! | `0x08` | `FPUIMR` | `FPU_IE[5:0]`, reset `0x1F`: storage |
+//! | `0x0c` | `CNSLCKR` | `LOCKNSVTOR`, `LOCKNSMPU`: set-only, storage |
+//! | `0x10` | `CSLCKR` | `LOCKSVTAIRCR`, `LOCKSMPU`, `LOCKSAU`: set-only, storage |
+//! | `0x14` | `CFGR2` | `CLL`, `SPL`, `PVDL`, `ECCL`: set-only, storage |
+//! | `0x18` | `MESR` | `MCLR`, set by the power-on erase, and `IPMEE`; write one to clear |
+//! | `0x1c` | `CCCSR` | `ENx`/`CSx`; `RDYx` reads as `ENx` |
+//! | `0x20` | `CCVR` | reads zero: the cells' own codes are not computed |
+//! | `0x24` | `CCCR` | `PCCx`/`NCCx`, reset `0x7878` (`0x78_7878` on the U5G9) |
+//! | `0x2c` | `RSSCMDR` | `RSSCMD[15:0]`, kept across a system reset |
+//! | `0x74` | `OTGHSPHYCR` | U5G9 only: `EN`, `PDCTRL`, `CLKSEL`, storage |
+//! | `0x7c` | `OTGHSPHYTUNER2` | U5G9 only: reset `0x81CD_06B2`, storage |
+//!
+//! The U5G9 adds the third, HSPI, compensation cell (`EN3`/`CS3`/`RDY3`,
+//! `PCV3`/`NCV3`, `PCC3`/`NCC3`), which is why its `CCCSR` resets to `0x2A`
+//! rather than `0x0A`.
+//!
+//! **The compensation cells are ready as soon as they are enabled.** RM0456
+//! §15.2.1 gives no settling time, only that the HSI must run, which is not
+//! checked here — the H7's model makes the same choice. A driver that
+//! enables a cell and polls `RDYx` leaves its loop at once.
+//!
+//! **`MESR.MCLR`** is "set by hardware when SRAM2, BKPSRAM, ICACHE, DCACHE1/2,
+//! PKA SRAM erase is completed after power-on reset" and "not reset by system
+//! reset" (§15.3.7). The erase is instant here, so a power-on reset leaves it
+//! set and any other reset keeps what software left. `RSSCMDR` likewise
+//! survives all but a power-on reset (§15.3.11). The tamper-driven erases
+//! that set `MCLR` and `IPMEE` again are TAMP's and do not reach this block.
+//!
+//! The CPU lock bits are **stored, not enforced**: the core does not consult
+//! them, so a `VTOR_S` write after `LOCKSVTAIRCR` still lands.
+//!
+//! ## TrustZone and privilege
+//!
+//! `tzen = true` is the TZEN option bit, and with it RM0456 Table 131
+//! applies:
+//!
+//! * `SECCFGR` reads for anyone and takes only Secure writes; `FPUSEC` only
+//!   from a privileged one.
+//! * `CSLCKR` and `RSSCMDR` are Secure-only.
+//! * `FPUIMR` is Secure-only while `FPUSEC` is set, `CFGR2` while
+//!   `CLASSBSEC` is, and `MESR`, `CCCSR`, `CCVR` and `CCCR` while
+//!   `SYSCFGSEC` is.
+//! * `FPUIMR`, `CNSLCKR` and `CSLCKR` are privileged-only either way.
+//!
+//! A refused access is RAZ/WI, as the manual says — never a bus error. The
+//! illegal-access event it also raises in GTZC's TZIC is not modelled, nor is
+//! `CFGR1`'s per-bit split by GPIO and ADC security, nor `OTGSEC`'s hold on
+//! the OTG_HS PHY registers: those bits are other blocks' state. With
+//! `tzen = false`, `SECCFGR`, `CSLCKR` and `RSSCMDR` are RAZ/WI. A debugger
+//! is Secure and privileged.
+//!
 //! # `MEMRMP`, and why the boot alias is a window rather than a mapping
 //!
 //! `MEMRMP.MEM_MODE` picks what answers at address zero: the main flash, the
@@ -235,7 +299,9 @@
 //! ST **RM0090** rev 21 §9 "System configuration controller (SYSCFG)", ST
 //! **RM0351** rev 9 §9 for the L4 block, and ST **RM0434** rev 16 §11 and §20
 //! with ST CMSIS `stm32wb55xx.h` v1.12.4 (Apache-2.0) for the WB, and ST **RM0433**
-//! Rev 9 §12 with `stm32h743xx.h` (Apache-2.0) for the H7. No emulator source of any licence was
+//! Rev 9 §12 with `stm32h743xx.h` (Apache-2.0) for the H7, and ST **RM0456** Rev 7
+//! §15 with `stm32u585xx.h`/`stm32u5g9xx.h` (cmsis-device-u5 v1.4.3,
+//! Apache-2.0) for the U5. No emulator source of any licence was
 //! consulted (`ROADMAP.md` §1).
 //!
 //! [`AddressSpace::topology`]: crate::core::space::AddressSpace::topology
@@ -372,6 +438,68 @@ const H7_UR: [u32; 18] = [
     0,
 ];
 
+/// A U5's block is the kilobyte at `SYSCFG_BASE` (RM0456 Table 4); the last
+/// register is `OTGHSPHYTUNER2` at `+0x7c` on a U5G9.
+const U5_BYTES: u64 = 0x400;
+/// U5 `SECCFGR`: `SYSCFGSEC` 0, `CLASSBSEC` 1, `FPUSEC` 3 (RM0456 §15.3.1).
+const U5_SECCFGR_MASK: u32 = 0b1011;
+/// `SECCFGR.SYSCFGSEC`: `MESR`, `CCCSR`, `CCVR`, `CCCR` Secure-only.
+const U5_SYSCFGSEC: u32 = 1 << 0;
+/// `SECCFGR.CLASSBSEC`: `CFGR2` Secure-only.
+const U5_CLASSBSEC: u32 = 1 << 1;
+/// `SECCFGR.FPUSEC`: `FPUIMR` Secure-only; written by privileged code only.
+const U5_FPUSEC: u32 = 1 << 3;
+/// U5 `CFGR1`: `BOOSTEN` 8, `ANASWVDD` 9, `PB6_FMP`…`PB9_FMP` 19:16
+/// (RM0456 §15.3.2).
+const U5_CFGR1_MASK: u32 = 0x000f_0300;
+/// U5G9 `CFGR1` adds `ENDCAP[1:0]` 25:24 and `SRAMCACHED` 28.
+const U5G9_CFGR1_MASK: u32 = U5_CFGR1_MASK | 0x1300_0000;
+/// U5G9 `CFGR1` out of reset: `SRAMCACHED` (§15.3.2, "0x1000 0000 (for
+/// STM32U59x/5Ax/5Fx/5Gx)").
+const U5G9_CFGR1_RESET: u32 = 0x1000_0000;
+/// `FPUIMR.FPU_IE[5:0]`.
+const U5_FPUIMR_MASK: u32 = 0x3f;
+/// `FPUIMR` out of reset: every FPU interrupt but the inexact one.
+const U5_FPUIMR_RESET: u32 = 0x1f;
+/// `CNSLCKR`: `LOCKNSVTOR`, `LOCKNSMPU`.
+const U5_CNSLCKR_MASK: u32 = 0x3;
+/// `CSLCKR`: `LOCKSVTAIRCR`, `LOCKSMPU`, `LOCKSAU`.
+const U5_CSLCKR_MASK: u32 = 0x7;
+/// `CFGR2`: `CLL`, `SPL`, `PVDL`, `ECCL`, each set-only.
+const U5_CFGR2_MASK: u32 = 0xf;
+/// `MESR.MCLR`: the power-on memory erase is done.
+const U5_MESR_MCLR: u32 = 1 << 0;
+/// `MESR.IPMEE`: the ICACHE/PKA SRAM erase is done.
+const U5_MESR_IPMEE: u32 = 1 << 16;
+/// `CCCSR`'s written bits on a U575/U585: `EN1`, `CS1`, `EN2`, `CS2`
+/// (RM0456 §15.3.8).
+const U5_CCCSR_RW: u32 = 0x0f;
+/// The U5G9's add `EN3`, `CS3`.
+const U5G9_CCCSR_RW: u32 = 0x3f;
+/// `CCCSR` out of reset: `CS1` and `CS2` — the code comes from `CCCR` until
+/// software says otherwise.
+const U5_CCCSR_RESET: u32 = 0x0a;
+/// The U5G9's, with `CS3`.
+const U5G9_CCCSR_RESET: u32 = 0x2a;
+/// `CCCR`: `NCC1`/`PCC1`, `NCC2`/`PCC2`.
+const U5_CCCR_MASK: u32 = 0xffff;
+/// The U5G9's, with `NCC3`/`PCC3`.
+const U5G9_CCCR_MASK: u32 = 0x00ff_ffff;
+/// `CCCR` out of reset (§15.3.10).
+const U5_CCCR_RESET: u32 = 0x7878;
+/// The U5G9's.
+const U5G9_CCCR_RESET: u32 = 0x0078_7878;
+/// `RSSCMDR.RSSCMD[15:0]`.
+const U5_RSSCMDR_MASK: u32 = 0xffff;
+/// U5G9 `OTGHSPHYCR`: `EN` 0, `PDCTRL` 1, `CLKSEL[3:0]` 5:2 (§15.3.12).
+const U5G9_OTGHSPHYCR_MASK: u32 = 0x3f;
+/// U5G9 `OTGHSPHYTUNER2`: `COMPDISTUNE[2:0]`, `SQRXTUNE[2:0]`,
+/// `TXPREEMPAMPTUNE[1:0]` (§15.3.13). The reserved bits keep their reset
+/// value.
+const U5G9_TUNER2_MASK: u32 = 0x6077;
+/// `OTGHSPHYTUNER2` out of reset on a U5Fx/5Gx.
+const U5G9_TUNER2_RESET: u32 = 0x81cd_06b2;
+
 /// WB `CFGR1` out of reset: `FPU_IE[4:0]` and the reserved bit 0 (RM0434
 /// §11.2.2, "Reset value: 0x7C00 0001").
 const WB_CFGR1_RESET: u32 = 0x7c00_0001;
@@ -455,6 +583,13 @@ pub enum Variant {
     /// byte), `PMCR`, `EXTICR`, `CFGR`, the I/O compensation cell, `PWRCR`'s
     /// over-drive, `PKGR` and the read-only `UR0`…`UR17`.
     H7,
+    /// The STM32U535/545/575/585 block (RM0456 §15): `SECCFGR`, `CFGR1`,
+    /// `FPUIMR`, the CPU lock registers, `CFGR2`, `MESR`, two I/O
+    /// compensation cells and `RSSCMDR` — no `MEMRMP` and no `EXTICR`.
+    U5,
+    /// The STM32U5Fx/5Gx block: the U5's, with the HSPI compensation cell,
+    /// `CFGR1.ENDCAP`/`SRAMCACHED` and the OTG_HS PHY registers.
+    U5g9,
 }
 
 impl Variant {
@@ -467,7 +602,14 @@ impl Variant {
             Variant::Wb => "wb",
             Variant::C0 => "c0",
             Variant::H7 => "h7",
+            Variant::U5 => "u5",
+            Variant::U5g9 => "u5g9",
         }
+    }
+
+    /// Whether this is one of the U5 maps.
+    const fn is_u5(self) -> bool {
+        matches!(self, Variant::U5 | Variant::U5g9)
     }
 
     /// Whether this map has the L4's `SCSR`…`SWPR2` block, which the WB keeps.
@@ -484,6 +626,7 @@ impl Variant {
             Variant::Wb => WB_BYTES,
             Variant::C0 => C0_BYTES,
             Variant::H7 => H7_BYTES,
+            Variant::U5 | Variant::U5g9 => U5_BYTES,
         }
     }
 
@@ -506,6 +649,8 @@ impl Variant {
             // `+0x00` is reserved on an H7: the boot address is
             // `BOOT_ADD0`/`BOOT_ADD1`, which the flash's option bytes hold.
             Variant::H7 => 0,
+            // The U5's boot address is an option byte too (`SECBOOTADD0`).
+            Variant::U5 | Variant::U5g9 => 0,
         }
     }
 
@@ -526,6 +671,8 @@ impl Variant {
             Variant::C0 => 0,
             // `PMCR` (RM0433 §12.3.1).
             Variant::H7 => H7_PMCR_MASK,
+            Variant::U5 => U5_CFGR1_MASK,
+            Variant::U5g9 => U5G9_CFGR1_MASK,
         }
     }
 
@@ -536,6 +683,8 @@ impl Variant {
             Variant::Wb => WB_EXTICR_MASK,
             // A C0's `EXTICR` is in EXTI (RM0490 §14.5.11).
             Variant::C0 => 0,
+            // So is a U5's (RM0456 §22).
+            Variant::U5 | Variant::U5g9 => 0,
         }
     }
 }
@@ -567,6 +716,9 @@ struct State {
     /// WB `VREFBUF_CSR` (its writable bits) and `VREFBUF_CCR`.
     vref_csr: u32,
     vref_ccr: u32,
+    /// The U5's registers that have no counterpart above; its `CFGR1` and
+    /// `CFGR2` are the fields of those names.
+    u5: U5State,
     /// One bit per pin, per port: the level that port is driving pin *n* at.
     ///
     /// **Saved**, and for the reason `st.exti` saves its own input latch: this
@@ -575,6 +727,29 @@ struct State {
     /// is not what the port is at — a phantom falling edge on an EXTI line,
     /// arriving some indeterminate time after the restore.
     inputs: [u16; MAX_PORTS as usize],
+}
+
+/// A U5's own registers (RM0456 §15.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct U5State {
+    seccfgr: u32,
+    fpuimr: u32,
+    cnslckr: u32,
+    cslckr: u32,
+    mesr: u32,
+    /// `CCCSR`'s written bits; `RDYx` is derived from `ENx`.
+    cccsr: u32,
+    cccr: u32,
+    rsscmdr: u32,
+    otghsphycr: u32,
+    otghsphytuner2: u32,
+}
+
+/// Who is making an access to a U5's block, as Table 131 sorts them.
+#[derive(Debug, Clone, Copy)]
+struct Who {
+    secure: bool,
+    privileged: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -711,6 +886,8 @@ struct Registers {
     package: u32,
     /// What an H7's `UR0`…`UR17` read.
     ur: [u32; 18],
+    /// A U5's TZEN option bit: whether Table 131's Secure half applies.
+    tzen: bool,
     /// The sixteen line outputs, connected at realize time.
     out: Mutex<[Option<WireSource>; LINES as usize]>,
     /// What `MEMRMP` points at address zero.
@@ -763,14 +940,145 @@ impl Registers {
                 Variant::F4 => 0,
                 Variant::L4 => CFGR1_FWDIS,
                 Variant::Wb => WB_CFGR1_RESET,
-                Variant::C0 | Variant::H7 => 0,
+                Variant::C0 | Variant::H7 | Variant::U5 => 0,
+                Variant::U5g9 => U5G9_CFGR1_RESET,
             },
             vref_csr: if self.variant == Variant::Wb {
                 VREF_CSR_RESET
             } else {
                 0
             },
+            u5: if self.variant.is_u5() {
+                let g9 = self.variant == Variant::U5g9;
+                U5State {
+                    fpuimr: U5_FPUIMR_RESET,
+                    // The power-on erase is instant here, so it is done.
+                    mesr: U5_MESR_MCLR,
+                    cccsr: if g9 { U5G9_CCCSR_RESET } else { U5_CCCSR_RESET },
+                    cccr: if g9 { U5G9_CCCR_RESET } else { U5_CCCR_RESET },
+                    otghsphytuner2: if g9 { U5G9_TUNER2_RESET } else { 0 },
+                    ..U5State::default()
+                }
+            } else {
+                U5State::default()
+            },
             ..State::default()
+        }
+    }
+
+    /// What a reset leaves: `next`, the reset values, with the pin levels
+    /// kept from `old` — they are what the ports are driving — and, for any
+    /// reset but a power-on one, what a U5 keeps: `MESR.MCLR` ("not reset by
+    /// system reset", RM0456 §15.3.7) and `RSSCMDR` ("System reset: not
+    /// affected", §15.3.11).
+    fn keep_across_reset(&self, old: &State, mut next: State, cold: bool) -> State {
+        next.inputs = old.inputs;
+        if self.variant.is_u5() && !cold {
+            next.u5.mesr = (next.u5.mesr & !U5_MESR_MCLR) | (old.u5.mesr & U5_MESR_MCLR);
+            next.u5.rsscmdr = old.u5.rsscmdr;
+        }
+        next
+    }
+
+    /// Whether `who` may reach the U5 register at `offset` at all (RM0456
+    /// Table 131). A refusal is RAZ/WI, never a bus error.
+    fn u5_allowed(&self, state: &State, offset: u64, who: Who) -> bool {
+        let sec = state.u5.seccfgr;
+        let secure_if = |bit: u32| !self.tzen || sec & bit == 0 || who.secure;
+        match offset {
+            // Readable by anyone on a TZEN part; writes are judged apart.
+            0x00 => self.tzen,
+            0x08 => who.privileged && secure_if(U5_FPUSEC),
+            0x0c => who.privileged,
+            0x10 => self.tzen && who.secure && who.privileged,
+            0x14 => secure_if(U5_CLASSBSEC),
+            0x18..=0x24 => secure_if(U5_SYSCFGSEC),
+            0x2c => self.tzen && who.secure,
+            0x74 | 0x7c => self.variant == Variant::U5g9,
+            _ => true,
+        }
+    }
+
+    /// Read a U5 register as `who`.
+    fn u5_read(&self, offset: u64, who: Who) -> u32 {
+        let state = self.state.lock();
+        if !self.u5_allowed(&state, offset, who) {
+            return 0;
+        }
+        let u5 = &state.u5;
+        match offset {
+            0x00 => u5.seccfgr,
+            0x04 => state.cfgr1,
+            0x08 => u5.fpuimr,
+            0x0c => u5.cnslckr,
+            0x10 => u5.cslckr,
+            0x14 => state.cfgr2,
+            0x18 => u5.mesr,
+            0x1c => {
+                // `RDYx` (bits 10:8) follows `ENx` (bits 0, 2, 4): no
+                // settling time, and the HSI the cells need is not checked.
+                let ready = (u5.cccsr & 1) | ((u5.cccsr >> 1) & 2) | ((u5.cccsr >> 2) & 4);
+                u5.cccsr | (ready << 8)
+            }
+            // `CCVR`: the cells' own codes, which are not computed; a driver
+            // only copies them into `CCCR`.
+            0x20 => 0,
+            0x24 => u5.cccr,
+            0x2c => u5.rsscmdr,
+            0x74 => u5.otghsphycr,
+            0x7c => u5.otghsphytuner2,
+            _ => 0,
+        }
+    }
+
+    /// Write a U5 register as `who`.
+    fn u5_write(&self, offset: u64, value: u32, who: Who) {
+        let mut state = self.state.lock();
+        if !self.u5_allowed(&state, offset, who) {
+            return;
+        }
+        let g9 = self.variant == Variant::U5g9;
+        match offset {
+            0x00 => {
+                // "A nonsecure write access is WI" (§15.3.1), and `FPUSEC`
+                // "can be written only with privileged access".
+                if !who.secure {
+                    return;
+                }
+                let mut mask = U5_SECCFGR_MASK;
+                if !who.privileged {
+                    mask &= !U5_FPUSEC;
+                }
+                state.u5.seccfgr = (state.u5.seccfgr & !mask) | (value & mask);
+            }
+            0x04 => state.cfgr1 = value & self.variant.cfgr1_mask(),
+            0x08 => state.u5.fpuimr = value & U5_FPUIMR_MASK,
+            // The lock bits are `rs`: "set by software and cleared only by a
+            // system reset".
+            0x0c => state.u5.cnslckr |= value & U5_CNSLCKR_MASK,
+            0x10 => state.u5.cslckr |= value & U5_CSLCKR_MASK,
+            0x14 => state.cfgr2 |= value & U5_CFGR2_MASK,
+            // Both flags are write-one-to-clear.
+            0x18 => state.u5.mesr &= !(value & (U5_MESR_MCLR | U5_MESR_IPMEE)),
+            0x1c => state.u5.cccsr = value & if g9 { U5G9_CCCSR_RW } else { U5_CCCSR_RW },
+            0x24 => state.u5.cccr = value & if g9 { U5G9_CCCR_MASK } else { U5_CCCR_MASK },
+            0x2c => state.u5.rsscmdr = value & U5_RSSCMDR_MASK,
+            0x74 => state.u5.otghsphycr = value & U5G9_OTGHSPHYCR_MASK,
+            0x7c => {
+                state.u5.otghsphytuner2 =
+                    (U5G9_TUNER2_RESET & !U5G9_TUNER2_MASK) | (value & U5G9_TUNER2_MASK);
+            }
+            // `CCVR` is read-only; the rest is reserved.
+            _ => {}
+        }
+    }
+
+    /// The access's security and privilege. A debugger is both; a TZEN = 0
+    /// part has no Secure half to refuse.
+    fn who(&self, attrs: MemAttrs) -> Who {
+        Who {
+            secure: attrs.secure || attrs.debug || !self.tzen,
+            privileged: attrs.privileged || attrs.debug,
         }
     }
 
@@ -1056,9 +1364,7 @@ impl Gated for Registers {
         // input would publish an edge nothing made.
         let memrmp = {
             let mut state = self.state.lock();
-            let inputs = state.inputs;
-            *state = self.reset_state();
-            state.inputs = inputs;
+            *state = self.keep_across_reset(&state, self.reset_state(), false);
             state.memrmp
         };
         self.boot.select(memrmp & MEM_MODE_MASK);
@@ -1068,7 +1374,7 @@ impl Gated for Registers {
 }
 
 impl MemOps for Registers {
-    fn read(&self, offset: u64, dst: &mut [u8], _attrs: MemAttrs) -> MemResult {
+    fn read(&self, offset: u64, dst: &mut [u8], attrs: MemAttrs) -> MemResult {
         let [a, b, c, d] = dst else {
             return Err(BusError::BadAccess);
         };
@@ -1084,7 +1390,12 @@ impl MemOps for Registers {
         }
         // Nothing here clears or advances on a read, so a debug read is the
         // same read (`ROADMAP.md` §15, invariant 5).
-        let bytes = self.read_register(offset & !3).to_le_bytes();
+        let value = if self.variant.is_u5() {
+            self.u5_read(offset & !3, self.who(attrs))
+        } else {
+            self.read_register(offset & !3)
+        };
+        let bytes = value.to_le_bytes();
         (*a, *b, *c, *d) = (bytes[0], bytes[1], bytes[2], bytes[3]);
         Ok(())
     }
@@ -1112,6 +1423,12 @@ impl MemOps for Registers {
             return Err(BusError::Protected);
         }
         let value = u32::from_le_bytes([*a, *b, *c, *d]);
+        if self.variant.is_u5() {
+            // No line and no window hangs off a U5's block: nothing to
+            // republish.
+            self.u5_write(offset & !3, value, self.who(attrs));
+            return Ok(());
+        }
         if self.write_register(offset & !3, value) {
             self.refresh();
         }
@@ -1156,9 +1473,11 @@ impl Syscfg {
             "wb" => Variant::Wb,
             "c0" => Variant::C0,
             "h7" => Variant::H7,
+            "u5" => Variant::U5,
+            "u5g9" => Variant::U5g9,
             other => {
                 return Err(Error::Property(format!(
-                    "`variant` is `f4`, `l4`, `wb`, `c0` or `h7`, not `{other}`"
+                    "`variant` is `f4`, `l4`, `wb`, `c0`, `h7`, `u5` or `u5g9`, not `{other}`"
                 )));
             }
         };
@@ -1168,6 +1487,7 @@ impl Syscfg {
         let cores = r.or("cores", 1u64)?;
         let boot_cm4 = r.optional::<bool>("boot-cm4")?;
         let boot_size = r.or_size("boot-size", 0)?;
+        let tzen = r.optional::<bool>("tzen")?;
         let mut sources = [NO_SOURCE; MEM_MODES];
         if let Some(list) = r.optional_list("boot-sources")? {
             if list.len() > MEM_MODES {
@@ -1213,7 +1533,25 @@ impl Syscfg {
                 )));
             }
         };
-        let syscfg = Syscfg::build_full(variant, ports, memrmp, boot_size, sources, (package, ur));
+        let tzen = match tzen {
+            None => false,
+            Some(t) if variant.is_u5() => t,
+            Some(_) => {
+                return Err(Error::Property(format!(
+                    "`tzen` is a U5's TZEN option bit (RM0456 §15.2.2), not a `{}` SYSCFG's",
+                    variant.name()
+                )));
+            }
+        };
+        let syscfg = Syscfg::build_full(
+            variant,
+            ports,
+            memrmp,
+            boot_size,
+            sources,
+            (package, ur),
+            tzen,
+        );
         Ok(syscfg)
     }
 
@@ -1227,6 +1565,22 @@ impl Syscfg {
             0,
             [NO_SOURCE; MEM_MODES],
             (0, H7_UR),
+            false,
+        )
+    }
+
+    /// Build a U5's block with the TZEN option bit `tzen` — the route a test
+    /// takes. `tzen` is ignored on any other variant.
+    #[must_use]
+    pub fn build_tz(variant: Variant, tzen: bool) -> Syscfg {
+        Syscfg::build_full(
+            variant,
+            MAX_PORTS,
+            0,
+            0,
+            [NO_SOURCE; MEM_MODES],
+            (0, H7_UR),
+            tzen && variant.is_u5(),
         )
     }
 
@@ -1242,11 +1596,19 @@ impl Syscfg {
         boot_size: u64,
         sources: [u64; MEM_MODES],
     ) -> Syscfg {
-        Syscfg::build_full(variant, ports, memrmp_reset, boot_size, sources, (0, H7_UR))
+        Syscfg::build_full(
+            variant,
+            ports,
+            memrmp_reset,
+            boot_size,
+            sources,
+            (0, H7_UR),
+            false,
+        )
     }
 
-    /// The same, with the H7's `PKGR.PKG` (zero on every other map) and the
-    /// option-byte mirrors its `UR` words read.
+    /// The same, with the H7's `PKGR.PKG` (zero on every other map), the
+    /// option-byte mirrors its `UR` words read, and a U5's TZEN bit.
     fn build_full(
         variant: Variant,
         ports: u32,
@@ -1254,6 +1616,7 @@ impl Syscfg {
         boot_size: u64,
         sources: [u64; MEM_MODES],
         (package, ur): (u32, [u32; 18]),
+        tzen: bool,
     ) -> Syscfg {
         let ports = ports.clamp(1, MAX_PORTS);
         let boot = Arc::new(BootAlias::new(sources, boot_size));
@@ -1264,6 +1627,7 @@ impl Syscfg {
             memrmp_reset,
             package,
             ur,
+            tzen,
             out: Mutex::with_rank(LockRank::WIRE, [const { None }; LINES as usize]),
             boot: Arc::clone(&boot),
             fwdis_out: Mutex::with_rank(LockRank::WIRE, None),
@@ -1422,17 +1786,20 @@ impl Device for Syscfg {
         Ok(())
     }
 
-    fn reset(&self, _kind: ResetKind) {
+    fn reset(&self, kind: ResetKind) {
         // Both kinds: `SYSCFG` is on the APB and has no battery behind it.
         // The pin levels survive, because they are what the ports are driving
         // and each port will keep driving them (`ROADMAP.md` §4.5) — this is
         // the mux, not the pad, and a mux that invented a level for its own
         // input would publish a falling edge nothing made.
+        // A U5 keeps `MESR.MCLR` and `RSSCMDR` across all but a power-on
+        // reset.
+        let cold = matches!(kind, ResetKind::Cold);
         let memrmp = {
             let mut state = self.regs.state.lock();
-            let inputs = state.inputs;
-            *state = self.regs.reset_state();
-            state.inputs = inputs;
+            *state = self
+                .regs
+                .keep_across_reset(&state, self.regs.reset_state(), cold);
             state.memrmp
         };
         // The BOOT pins decide what is at zero out of reset, so the window goes
@@ -1450,6 +1817,8 @@ impl Device for Syscfg {
             Variant::Wb => 2,
             Variant::C0 => 3,
             Variant::H7 => 4,
+            Variant::U5 => 5,
+            Variant::U5g9 => 6,
         })?;
         w.write_u32(self.regs.ports)?;
         w.write_u32(state.memrmp)?;
@@ -1476,6 +1845,24 @@ impl Device for Syscfg {
             w.write_u32(state.vref_csr)?;
             w.write_u32(state.vref_ccr)?;
         }
+        if self.regs.variant.is_u5() {
+            // Only a U5 writes these, so the other chunks keep their shape.
+            let u5 = state.u5;
+            for value in [
+                u5.seccfgr,
+                u5.fpuimr,
+                u5.cnslckr,
+                u5.cslckr,
+                u5.mesr,
+                u5.cccsr,
+                u5.cccr,
+                u5.rsscmdr,
+                u5.otghsphycr,
+                u5.otghsphytuner2,
+            ] {
+                w.write_u32(value)?;
+            }
+        }
         Ok(())
     }
 
@@ -1486,6 +1873,8 @@ impl Device for Syscfg {
             2 => Variant::Wb,
             3 => Variant::C0,
             4 => Variant::H7,
+            5 => Variant::U5,
+            6 => Variant::U5g9,
             other => {
                 return Err(Error::State(format!(
                     "snapshot has SYSCFG variant {other}, which this build does not know"
@@ -1531,6 +1920,23 @@ impl Device for Syscfg {
             }
             state.vref_csr = r.read_u32()?;
             state.vref_ccr = r.read_u32()?;
+        }
+        if variant.is_u5() {
+            let u5 = &mut state.u5;
+            for value in [
+                &mut u5.seccfgr,
+                &mut u5.fpuimr,
+                &mut u5.cnslckr,
+                &mut u5.cslckr,
+                &mut u5.mesr,
+                &mut u5.cccsr,
+                &mut u5.cccr,
+                &mut u5.rsscmdr,
+                &mut u5.otghsphycr,
+                &mut u5.otghsphytuner2,
+            ] {
+                *value = r.read_u32()?;
+            }
         }
         *self.regs.state.lock() = state;
         // The window is derived state and is never in the chunk: it is
@@ -1631,14 +2037,22 @@ impl Instance for Syscfg {
 pub static CLASS: DeviceClass = DeviceClass {
     name: CLASS_NAME,
     version: STATE_VERSION,
-    summary: "STM32 system configuration controller: MEMRMP, PMC/CFGR1 and the EXTICR pin mux",
+    summary: "STM32 system configuration controller: MEMRMP, PMC/CFGR1, the EXTICR pin mux \
+              and the U5's SECCFGR and compensation cells",
     properties: &[
         PropertySpec {
             name: "variant",
             kind: ValueKind::Str,
             required: false,
             summary: "which family's register map: `f4` (default), `l4`, `wb` (RM0434), `c0` \
-                      (RM0490) or `h7` (RM0433)",
+                      (RM0490), `h7` (RM0433), `u5` or `u5g9` (RM0456)",
+        },
+        PropertySpec {
+            name: "tzen",
+            kind: ValueKind::Bool,
+            required: false,
+            summary: "U5 only: the TZEN option bit, which puts SECCFGR's Secure half in force \
+                      (default false)",
         },
         PropertySpec {
             name: "package",
@@ -1710,7 +2124,11 @@ pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
 #[must_use]
 pub fn schema() -> ClassSchema {
     let mut schema = ClassSchema::new(CLASS_NAME)
-        .prop(PropSchema::new("variant", ValueKind::Str).values(&["f4", "l4", "wb", "c0", "h7"]))
+        .prop(
+            PropSchema::new("variant", ValueKind::Str)
+                .values(&["f4", "l4", "wb", "c0", "h7", "u5", "u5g9"]),
+        )
+        .prop(PropSchema::new("tzen", ValueKind::Bool))
         .prop(PropSchema::new("package", ValueKind::Uint).range(0, 0xf))
         .prop(PropSchema::new("cores", ValueKind::Uint).range(1, 2))
         .prop(PropSchema::new("boot-cm4", ValueKind::Bool))

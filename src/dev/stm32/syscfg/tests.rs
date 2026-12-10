@@ -1122,3 +1122,249 @@ fn a_dual_core_h7_mirrors_bcm4_bcm7_and_the_m4s_boot_addresses() {
         .with("cores", Value::from(2u64));
     assert!(Syscfg::new(&f4).is_err());
 }
+
+/// A Secure, privileged access: what a U5's Secure boot code makes.
+const S_PRIV: MemAttrs = MemAttrs::DEFAULT.with_secure(true).with_privileged(true);
+/// A Non-secure, privileged one.
+const NS_PRIV: MemAttrs = MemAttrs::DEFAULT.with_privileged(true);
+
+fn peek_as(s: &Syscfg, offset: u64, attrs: MemAttrs) -> u32 {
+    let mut word = [0u8; 4];
+    s.regs
+        .read(offset, &mut word, attrs)
+        .expect("a word read is legal");
+    u32::from_le_bytes(word)
+}
+
+fn poke_as(s: &Syscfg, offset: u64, value: u32, attrs: MemAttrs) {
+    s.regs
+        .write(offset, &value.to_le_bytes(), attrs)
+        .expect("a refused U5 access is RAZ/WI, never a bus error");
+}
+
+#[test]
+fn a_u5_has_the_rm0456_reset_values() {
+    // RM0456 Table 133, the U535/545/575/585 column.
+    let s = Syscfg::build_tz(Variant::U5, true);
+    for (offset, value) in [
+        (0x00, 0),
+        (0x04, 0),
+        (0x08, 0x1f),
+        (0x0c, 0),
+        (0x10, 0),
+        (0x14, 0),
+        // MCLR: the power-on erase is done.
+        (0x18, 1),
+        (0x1c, 0x0a),
+        (0x20, 0),
+        (0x24, 0x7878),
+        (0x2c, 0),
+        (0x74, 0),
+        (0x7c, 0),
+    ] {
+        assert_eq!(peek_as(&s, offset, S_PRIV), value, "{offset:#x}");
+    }
+    // The U5Fx/5Gx column.
+    let g9 = Syscfg::build_tz(Variant::U5g9, true);
+    assert_eq!(peek_as(&g9, 0x04, S_PRIV), 0x1000_0000, "SRAMCACHED");
+    assert_eq!(peek_as(&g9, 0x1c, S_PRIV), 0x2a);
+    assert_eq!(peek_as(&g9, 0x24, S_PRIV), 0x0078_7878);
+    assert_eq!(peek_as(&g9, 0x7c, S_PRIV), 0x81cd_06b2);
+}
+
+#[test]
+fn u5_writable_masks_and_set_only_locks() {
+    let s = Syscfg::build_tz(Variant::U5g9, true);
+    poke_as(&s, 0x00, 0xffff_ffff, S_PRIV);
+    assert_eq!(peek_as(&s, 0x00, S_PRIV), 0b1011, "SECCFGR");
+    poke_as(&s, 0x04, 0xffff_ffff, S_PRIV);
+    assert_eq!(peek_as(&s, 0x04, S_PRIV), 0x130f_0300, "CFGR1");
+    poke_as(&s, 0x08, 0xffff_ffff, S_PRIV);
+    assert_eq!(peek_as(&s, 0x08, S_PRIV), 0x3f, "FPUIMR");
+    // The lock registers are set-only.
+    for (offset, mask) in [(0x0c, 0x3), (0x10, 0x7), (0x14, 0xf)] {
+        poke_as(&s, offset, 1, S_PRIV);
+        poke_as(&s, offset, 0, S_PRIV);
+        assert_eq!(peek_as(&s, offset, S_PRIV), 1, "{offset:#x} stays set");
+        poke_as(&s, offset, 0xffff_ffff, S_PRIV);
+        assert_eq!(peek_as(&s, offset, S_PRIV), mask, "{offset:#x}");
+    }
+    // MESR is write-one-to-clear.
+    poke_as(&s, 0x18, 0, S_PRIV);
+    assert_eq!(peek_as(&s, 0x18, S_PRIV), 1);
+    poke_as(&s, 0x18, 1, S_PRIV);
+    assert_eq!(peek_as(&s, 0x18, S_PRIV), 0);
+    // CCVR is read-only; CCCR keeps its three cells' codes.
+    poke_as(&s, 0x20, 0xffff_ffff, S_PRIV);
+    assert_eq!(peek_as(&s, 0x20, S_PRIV), 0);
+    poke_as(&s, 0x24, 0xffff_ffff, S_PRIV);
+    assert_eq!(peek_as(&s, 0x24, S_PRIV), 0x00ff_ffff);
+    poke_as(&s, 0x2c, 0xffff_ffff, S_PRIV);
+    assert_eq!(peek_as(&s, 0x2c, S_PRIV), 0xffff);
+    poke_as(&s, 0x74, 0xffff_ffff, S_PRIV);
+    assert_eq!(peek_as(&s, 0x74, S_PRIV), 0x3f);
+    // TUNER2's reserved bits keep their reset value.
+    poke_as(&s, 0x7c, 0, S_PRIV);
+    assert_eq!(peek_as(&s, 0x7c, S_PRIV), 0x81cd_0680);
+    // A U575 has neither the HSPI cell nor the OTG_HS PHY.
+    let u5 = Syscfg::build_tz(Variant::U5, true);
+    poke_as(&u5, 0x04, 0xffff_ffff, S_PRIV);
+    assert_eq!(peek_as(&u5, 0x04, S_PRIV), 0x000f_0300);
+    poke_as(&u5, 0x1c, 0xff, S_PRIV);
+    assert_eq!(peek_as(&u5, 0x1c, S_PRIV), 0x30f);
+    poke_as(&u5, 0x74, 1, S_PRIV);
+    assert_eq!(peek_as(&u5, 0x74, S_PRIV), 0);
+}
+
+#[test]
+fn u5_compensation_cells_are_ready_once_enabled() {
+    let s = Syscfg::build_tz(Variant::U5g9, true);
+    assert_eq!(
+        peek_as(&s, 0x1c, S_PRIV) & 0x700,
+        0,
+        "not ready out of reset"
+    );
+    // EN1 alone: RDY1.
+    poke_as(&s, 0x1c, 0x2a | 1, S_PRIV);
+    assert_eq!(peek_as(&s, 0x1c, S_PRIV), 0x12b);
+    // EN1, EN2, EN3: all three.
+    poke_as(&s, 0x1c, 0x15, S_PRIV);
+    assert_eq!(peek_as(&s, 0x1c, S_PRIV), 0x715);
+    // Disabled again: not ready.
+    poke_as(&s, 0x1c, 0x2a, S_PRIV);
+    assert_eq!(peek_as(&s, 0x1c, S_PRIV), 0x2a);
+}
+
+#[test]
+fn u5_seccfgr_and_privilege_follow_table_131() {
+    let s = Syscfg::build_tz(Variant::U5, true);
+    let ns_unpriv = MemAttrs::DEFAULT;
+    let s_unpriv = MemAttrs::DEFAULT.with_secure(true);
+    // A Non-secure SECCFGR write is ignored; reads are free.
+    poke_as(&s, 0x00, 0b1011, NS_PRIV);
+    assert_eq!(peek_as(&s, 0x00, NS_PRIV), 0);
+    // FPUSEC needs privilege; the others do not.
+    poke_as(&s, 0x00, 0b1011, s_unpriv);
+    assert_eq!(peek_as(&s, 0x00, NS_PRIV), 0b0011);
+    poke_as(&s, 0x00, 0b1011, S_PRIV);
+    assert_eq!(peek_as(&s, 0x00, ns_unpriv), 0b1011);
+    // Now FPUIMR, CFGR2 and the compensation cell are Secure-only: a
+    // Non-secure access reads zero and writes nothing.
+    for offset in [0x08, 0x14, 0x18, 0x1c, 0x24] {
+        let before = peek_as(&s, offset, S_PRIV);
+        assert_eq!(peek_as(&s, offset, NS_PRIV), 0, "{offset:#x}");
+        poke_as(&s, offset, 0x5, NS_PRIV);
+        assert_eq!(peek_as(&s, offset, S_PRIV), before, "{offset:#x}");
+    }
+    // CSLCKR and RSSCMDR are Secure-only whatever SECCFGR says.
+    poke_as(&s, 0x10, 1, NS_PRIV);
+    poke_as(&s, 0x2c, 1, NS_PRIV);
+    assert_eq!(peek_as(&s, 0x10, S_PRIV), 0);
+    assert_eq!(peek_as(&s, 0x2c, S_PRIV), 0);
+    // FPUIMR, CNSLCKR and CSLCKR are privileged-only.
+    poke_as(&s, 0x0c, 1, s_unpriv);
+    assert_eq!(peek_as(&s, 0x0c, S_PRIV), 0);
+    poke_as(&s, 0x0c, 1, NS_PRIV);
+    assert_eq!(peek_as(&s, 0x0c, s_unpriv), 0, "RAZ unprivileged");
+    assert_eq!(peek_as(&s, 0x0c, S_PRIV), 1);
+    assert_eq!(peek_as(&s, 0x08, s_unpriv), 0);
+    // A debugger sees everything and changes nothing on a read.
+    assert_eq!(peek_as(&s, 0x08, MemAttrs::DEBUG), 0x1f);
+    assert_eq!(peek_as(&s, 0x18, MemAttrs::DEBUG), 1);
+    assert_eq!(peek_as(&s, 0x18, MemAttrs::DEBUG), 1);
+    assert!(
+        s.regs
+            .write(0x18, &1u32.to_le_bytes(), MemAttrs::DEBUG)
+            .is_err(),
+        "a debug write is refused"
+    );
+    assert_eq!(peek_as(&s, 0x18, S_PRIV), 1);
+
+    // TZEN = 0: SECCFGR, CSLCKR and RSSCMDR are RAZ/WI; the rest has no
+    // security, and privilege still counts.
+    let open = Syscfg::build_tz(Variant::U5, false);
+    for offset in [0x00, 0x10, 0x2c] {
+        poke_as(&open, offset, 1, S_PRIV);
+        assert_eq!(peek_as(&open, offset, MemAttrs::DEBUG), 0, "{offset:#x}");
+    }
+    poke_as(&open, 0x1c, 1, ns_unpriv);
+    assert_eq!(peek_as(&open, 0x1c, ns_unpriv), 0x101);
+    assert_eq!(peek_as(&open, 0x08, ns_unpriv), 0);
+    // `tzen` is the U5's alone.
+    let tz = |variant: &str| {
+        Props::new()
+            .with("variant", Value::from(variant))
+            .with("tzen", Value::from(true))
+    };
+    assert!(Syscfg::new(&tz("u5g9")).is_ok());
+    assert!(Syscfg::new(&tz("h7")).is_err());
+}
+
+#[test]
+fn u5_mclr_and_rsscmdr_survive_all_but_a_power_on_reset() {
+    let s = Syscfg::build_tz(Variant::U5, true);
+    poke_as(&s, 0x18, 1, S_PRIV); // clear MCLR
+    poke_as(&s, 0x2c, 0x1234, S_PRIV);
+    poke_as(&s, 0x14, 1, S_PRIV);
+    poke_as(&s, 0x24, 0x1111, S_PRIV);
+    Device::reset(&s, ResetKind::Warm);
+    assert_eq!(peek_as(&s, 0x18, S_PRIV), 0, "MCLR kept");
+    assert_eq!(peek_as(&s, 0x2c, S_PRIV), 0x1234, "RSSCMDR kept");
+    assert_eq!(peek_as(&s, 0x14, S_PRIV), 0, "CFGR2's locks cleared");
+    assert_eq!(peek_as(&s, 0x24, S_PRIV), 0x7878);
+    Device::reset(&s, ResetKind::Cold);
+    assert_eq!(peek_as(&s, 0x18, S_PRIV), 1, "the power-on erase is done");
+    assert_eq!(peek_as(&s, 0x2c, S_PRIV), 0);
+}
+
+#[test]
+fn a_u5_snapshot_round_trips_to_identical_state() {
+    let saved = Syscfg::build_tz(Variant::U5g9, true);
+    for (offset, value) in [
+        (0x00, 0b1011),
+        (0x04, 0x0102_0100),
+        (0x08, 0x21),
+        (0x0c, 2),
+        (0x10, 5),
+        (0x14, 0xa),
+        (0x18, 1),
+        (0x1c, 0x15),
+        (0x24, 0x0012_3456),
+        (0x2c, 0xbeef),
+        (0x74, 0x0d),
+        (0x7c, 0x2032),
+    ] {
+        poke_as(&saved, offset, value, S_PRIV);
+    }
+    let save = |s: &Syscfg| {
+        let mut shape = MachineShape::new();
+        shape.add_device("syscfg", CLASS_NAME).unwrap();
+        let mut w = StateWriter::new(shape);
+        {
+            let mut chunk = w.chunk("syscfg", CLASS_NAME, STATE_VERSION).unwrap();
+            Device::save(s, &mut chunk).unwrap();
+        }
+        w.to_vec().unwrap()
+    };
+    let bytes = save(&saved);
+    let restored = Syscfg::build_tz(Variant::U5g9, true);
+    let reader = StateReader::new(&bytes).unwrap();
+    let chunk = reader
+        .load("syscfg", CLASS_NAME, STATE_VERSION, &Migrations::new())
+        .unwrap();
+    Device::load(&restored, &mut chunk.reader()).unwrap();
+    assert_eq!(save(&restored), bytes, "identical state");
+    for offset in (0..0x80).step_by(4) {
+        assert_eq!(
+            peek_as(&saved, offset, MemAttrs::DEBUG),
+            peek_as(&restored, offset, MemAttrs::DEBUG),
+            "{offset:#x}"
+        );
+    }
+    // A U575's chunk is not a U5G9's.
+    let reader = StateReader::new(&bytes).unwrap();
+    let chunk = reader
+        .load("syscfg", CLASS_NAME, STATE_VERSION, &Migrations::new())
+        .unwrap();
+    assert!(Device::load(&Syscfg::build_tz(Variant::U5, true), &mut chunk.reader()).is_err());
+}

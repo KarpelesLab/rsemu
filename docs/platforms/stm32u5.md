@@ -200,7 +200,8 @@ block, exactly as on the silicon. `tests/stm32u5_board.rs` proves it.
 | ICACHE, DCACHE1 | `st.icache` | the control registers and the invalidate/command handshakes; no actual caching |
 | RAMCFG | `st.ramcfg` | at `0x40026000`, `RCC_AHB1ENR.RAMCFGEN` (bit 17), behind GTZC1 on the `-tz` boards: a register set per SRAM (SRAM1–4 and the backup SRAM, plus SRAM5/6 on `stm32u5g9-tz`) whose registers read back, `ECCKEY`/`ERKEYR`'s `0xCA`, `0x53` pairs, and an `SRAMER` erase that zeroes its SRAM within the write, so `SRAMBUSY` is clear when polled (RM0456 §6). ECC errors, the write protection and the wait states are not modelled |
 | EXTI | `st.exti`, `variant = "u5"` | separate `RPR1`/`FPR1`, the `EXTICR` port mux (which lives in EXTI on a U5), one vector per line 0–15 |
-| GPIO A–I | `st.gpio`, `variant = "u5"` | adds `BRR`, `HSLVR`, `SECCFGR`; the reset values make every pin analog except the debug pins |
+| GPIO A–I (A–J on `stm32u5g9-tz`) | `st.gpio`, `variant = "u5"` | adds `BRR`, `HSLVR`, `SECCFGR`; the reset values make every pin analog except the debug pins. GPIOJ is at `0x42022400`, `RCC_AHB2ENR1.GPIOJEN` (bit 9), and EXTI's mux takes it (`ports = 10`) |
+| SYSCFG | `st.syscfg`, `variant = "u5"` (`"u5g9"` on `stm32u5g9-tz`) | at `0x46000400` (and `0x56000400` on the `-tz` boards, not behind GTZC: it is TrustZone-aware), `RCC_APB3ENR.SYSCFGEN` (bit 1): `SECCFGR`, `CFGR1`, `FPUIMR`, the `CNSLCKR`/`CSLCKR` lock bits, `CFGR2`, `MESR`, `CCCSR` whose `RDYx` flags read as `ENx`, `CCVR` (zero), `CCCR`, `RSSCMDR`, and on the U5G9 the HSPI cell and the OTG_HS PHY registers (RM0456 §15). With `tzen = true` RM0456 Table 131 decides who reaches what — refused accesses are RAZ/WI — and privilege counts either way. The lock bits are stored, not enforced on the core, and the illegal-access event to GTZC is not raised |
 | USART1–3, UART4/5, LPUART1 | `st.usart`, `variant = "u5"` | `TEACK`/`REACK`, the 8-deep FIFO mode, `PRESC`, `AUTOCR` |
 | TIM1/8 (advanced), TIM2–5 (TIM2/5 32-bit), TIM6/7 (basic), TIM15–17 | `st.tim`, `layout = "u5"` | the U5 register map with `CCR5`… `OR1` and `DCR`/`DMAR` at `0x3dc` |
 | LPTIM1, LPTIM3, LPTIM4 | `st.lptim` | at `0x46004400`/`4800`/`4C00`, `LPTIM1_IRQn` = 67, `LPTIM3_IRQn` = 98, `LPTIM4_IRQn` = 110 (`stm32u5g9xx.h`), `RCC_APB3ENR` bits 11–13, behind GTZC2 on the `-tz` boards: the sixteen-bit counter on its kernel clock — `lptim1clk` and `lptim34clk`, which RCC re-rates from `RCC_CCIPR3.LPTIM1SEL`/`LPTIM34SEL` (MSIK, LSI, HSI16, LSE; RM0456 §11.8) — with the prescaler, compare on both channels, `ARR`, the repetition counter and the update event, `PRELOAD`, one-shot and continuous starts, `COUNTRST`/`RSTARE`, and the `ARROK`/`CMPxOK`/`REPOK`/`DIEROK` write-completion flags a few kernel clocks after the write (RM0456 §56). `CNT` is worked out from time, never ticked. The external clock, encoder, trigger, input capture, outputs and DMA are not modelled. LPTIM2 is not placed |
@@ -315,13 +316,13 @@ again while its own handler ran.
 
 - **TrustZone** on `stm32u575`/`stm32u585`, above; on `stm32u585-tz`, the
   Secure register banks of the TrustZone-aware peripherals other than the
-  flash interface, TAMP and the RTC, and the MPCWM watermarks.
+  flash interface, TAMP, the RTC and SYSCFG, and the MPCWM watermarks.
 - **The SPIs' and I2Cs' trigger inputs** (`AUTOCR.TRIGEN`) and the SPI
   `RDY` pin: stored, never driven.
 - **LPDMA1**, GPDMA1's triggers, and the request lines of the blocks the
   board does not model (the ADCs, DACs, SAIs, OCTOSPIs, MDF/ADF, CORDIC,
   FMAC, UCPD, DCMI) and of the LPTIMs, which are.
-- **SYSCFG**, the ADCs, DACs, comparators, op-amps, OCTOSPI,
+- The ADCs, DACs, comparators, op-amps, OCTOSPI,
   SDMMC2, FDCAN, UCPD, SAI, MDF/ADF, DCMI, CORDIC, FMAC,
   LPTIM2, TSC, and on the U585 AES/OTFDEC. Several have
   models in the tree for other families (`stm32.octospi`);

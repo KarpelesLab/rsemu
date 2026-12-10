@@ -53,6 +53,9 @@
 # * **The RTC** has its TrustZone half (`tzen = true` on `st.rtc`, RM0456
 #   §63.3.4): SECCFGR's SEC and per-function bits, and RTC_S_IRQn (3) for
 #   the Secure functions' flags.
+# * **SYSCFG** has its TrustZone half (`tzen = true` on `st.syscfg`, RM0456
+#   §15.2.2): SYSCFG_SECCFGR takes Secure writes only, and its SYSCFGSEC,
+#   CLASSBSEC and FPUSEC bits make the registers they name Secure-only.
 # * **Not modelled**: the other TrustZone-aware peripherals' own Secure
 #   registers (GPIO, RCC, PWR, EXTI) — they answer both worlds as on the
 #   TZEN = 0 part — and the watermark controllers' hold on the external
@@ -172,6 +175,9 @@ machine "stm32u585-tz" {
     package-offset = 0x0, uid-offset = 0x200, flash-size-offset = 0x2a0
   }
   object exti "st.exti" { variant = "u5" }
+  # SYSCFG (RM0456 §15): no EXTICR on a U5, which EXTI has; the latches,
+  # the CPU lock bits and the I/O compensation cells, ready once enabled.
+  object syscfg "st.syscfg" { variant = "u5", tzen = true }
   object dbgmcu "st.dbgmcu" { variant = "u5" }
 
   # GPIO A–I. Out of reset every pin is analog (MODER all ones) except the
@@ -431,6 +437,8 @@ machine "stm32u585-tz" {
   map mem ahb2-base + 0xa8000 + 0x10000000  size 0x400  = gtzc1.sdmmc1
   map mem ahb2-base + 0xa0800               size 0x14   = gtzc1.rng
   map mem ahb2-base + 0xa0800 + 0x10000000  size 0x14   = gtzc1.rng
+  map mem apb3-base + 0x0400                size 0x400  = syscfg
+  map mem apb3-base + 0x0400 + 0x10000000   size 0x400  = syscfg
   map mem apb3-base + 0x2000                size 0x50   = gtzc2.spi3
   map mem apb3-base + 0x2000 + 0x10000000   size 0x50   = gtzc2.spi3
   map mem apb3-base + 0x2400                size 0x34   = gtzc2.lpuart1
@@ -718,6 +726,8 @@ machine "stm32u585-tz" {
   wire rcc.apb2rst17 -> tim16.reset
   wire rcc.apb2en18 -> tim17.enable
   wire rcc.apb2rst18 -> tim17.reset
+  wire rcc.apb3en1  -> syscfg.enable
+  wire rcc.apb3rst1  -> syscfg.reset
   wire rcc.apb3en5  -> spi3.enable
   wire rcc.apb3rst5  -> spi3.reset
   wire rcc.apb3en6  -> lpuart1.enable

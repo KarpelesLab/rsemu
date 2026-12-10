@@ -437,3 +437,76 @@ fn a_frame_drawn_through_the_gfxmmu_reaches_the_dsi_panel() {
     );
     assert_eq!(picture_hash(&read_frame(&**panel.panel())), hash);
 }
+
+/// `RCC_AHB2ENR1` and `RCC_APB3ENR` (RM0456 §11.8).
+const RCC_AHB2ENR1: u32 = 0x4602_0c8c;
+const RCC_APB3ENR: u32 = 0x4602_0ca8;
+/// `SYSCFG_BASE_S` and `SYSCFG_BASE_NS` (`stm32u5g9xx.h`).
+const SYSCFG_S: u32 = 0x5600_0400;
+const SYSCFG_NS: u32 = 0x4600_0400;
+/// `GPIOJ_BASE_S`.
+const GPIOJ_S: u32 = 0x5202_2400;
+/// `EXTI_BASE_S`.
+const EXTI_S: u32 = 0x5602_2000;
+
+#[test]
+fn syscfg_and_gpioj_answer_at_their_secure_aliases() {
+    let mut m = build_catalog(image(&[0xe7fe]));
+    m.run_for(GlobalTime::from_nanos(10_000)).expect("it runs");
+    let s = MemAttrs::DEFAULT.with_secure(true).with_privileged(true);
+    let ns = MemAttrs::DEFAULT.with_privileged(true);
+    let space = m.space("mem").unwrap();
+    let write = |addr: u32, value: u32, attrs: MemAttrs| {
+        space
+            .write(u64::from(addr), Width::U32, u64::from(value), attrs)
+            .unwrap_or_else(|e| panic!("{addr:#x}: {e:?}"));
+    };
+    let get = |addr: u32, attrs: MemAttrs| read(&m, addr, Width::U32, attrs);
+
+    // SYSCFG is behind RCC_APB3ENR.SYSCFGEN (bit 1): dead until then.
+    write(SYSCFG_S, 1, s);
+    assert_eq!(get(SYSCFG_S, s), Some(0));
+    write(RCC_APB3ENR, 1 << 1, s);
+    // The Safe 7's secure monitor's first SYSCFG write: SECCFGR, Secure.
+    write(SYSCFG_S, 0b1011, s);
+    assert_eq!(get(SYSCFG_S, s), Some(0b1011));
+    assert_eq!(get(SYSCFG_NS, ns), Some(0b1011), "readable by anyone");
+    write(SYSCFG_NS, 0, ns);
+    assert_eq!(
+        get(SYSCFG_S, s),
+        Some(0b1011),
+        "a Non-secure write is ignored"
+    );
+    // The U5G9's reset values, and the compensation cells ready once enabled
+    // (RM0456 §15.3.8).
+    assert_eq!(
+        get(SYSCFG_S + 0x04, s),
+        Some(0x1000_0000),
+        "CFGR1.SRAMCACHED"
+    );
+    assert_eq!(get(SYSCFG_S + 0x1c, s), Some(0x2a));
+    write(SYSCFG_S + 0x1c, 0x2a | 0x15, s);
+    assert_eq!(get(SYSCFG_S + 0x1c, s), Some(0x73f), "RDY1..RDY3");
+    // SYSCFGSEC makes CCCSR Secure-only: RAZ to the Non-secure world.
+    assert_eq!(get(SYSCFG_NS + 0x1c, ns), Some(0));
+
+    // GPIOJ, behind RCC_AHB2ENR1.GPIOJEN (bit 9). The monitor's next write
+    // is GPIOJ_SECCFGR.
+    write(RCC_AHB2ENR1, 1 << 9, s);
+    write(GPIOJ_S + 0x30, 0xffff, s);
+    assert_eq!(get(GPIOJ_S + 0x30, s), Some(0xffff));
+    // PJ0 an output, and EXTI line 0 pointed at port J (9) on its rising
+    // edge (RM0456 §22.6: EXTICR1 at +0x60, a byte a line).
+    write(EXTI_S + 0x60, 9, s);
+    write(EXTI_S, 1, s);
+    write(GPIOJ_S, 0xffff_fffd, s);
+    write(GPIOJ_S + 0x18, 1, s); // BSRR: PJ0 high
+    assert_eq!(get(GPIOJ_S + 0x10, s).map(|v| v & 1), Some(1), "IDR");
+    assert_eq!(
+        get(EXTI_S + 0x0c, s).map(|v| v & 1),
+        Some(1),
+        "RPR1: the edge"
+    );
+    write(GPIOJ_S + 0x18, 1 << 16, s); // and low again
+    assert_eq!(get(GPIOJ_S + 0x10, s).map(|v| v & 1), Some(0));
+}

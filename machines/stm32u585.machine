@@ -48,7 +48,9 @@
 #   exactly as on the silicon.
 # * **EXTI owns the GPIO mux.** On a U5 the EXTICR registers are in EXTI, not
 #   in SYSCFG, so every pin of every port is wired straight into `exti`, and
-#   each of EXTI0..EXTI15 has its own vector (11..26).
+#   each of EXTI0..EXTI15 has its own vector (11..26). What is left of
+#   SYSCFG (`st.syscfg`, `variant = "u5"`, RM0456 §15) is latches, the
+#   CPU lock bits and the I/O compensation cells, at APB3 + 0x400.
 
 machine "stm32u585" {
   param console = "console"     # USART1 — the ST-LINK virtual COM port
@@ -157,6 +159,9 @@ machine "stm32u585" {
     package-offset = 0x0, uid-offset = 0x200, flash-size-offset = 0x2a0
   }
   object exti "st.exti" { variant = "u5" }
+  # SYSCFG (RM0456 §15): no EXTICR on a U5, which EXTI has; the latches,
+  # the CPU lock bits and the I/O compensation cells, ready once enabled.
+  object syscfg "st.syscfg" { variant = "u5", tzen = false }
   object dbgmcu "st.dbgmcu" { variant = "u5" }
 
   # GPIO A–I. Out of reset every pin is analog (MODER all ones) except the
@@ -331,6 +336,7 @@ machine "stm32u585" {
   map mem 0x60000000           size 256M  = fmc.bank1   # NE1-NE4
   map mem ahb2-base + 0xa8000  size 0x400 = sdmmc1
   map mem ahb2-base + 0xa0800  size 0x14  = rng
+  map mem apb3-base + 0x0400   size 0x400 = syscfg
   map mem apb3-base + 0x2000   size 0x50  = spi3
   map mem apb3-base + 0x2400   size 0x34  = lpuart1
   map mem apb3-base + 0x2800   size 0x30  = i2c3
@@ -601,6 +607,8 @@ machine "stm32u585" {
   wire rcc.apb2rst17 -> tim16.reset
   wire rcc.apb2en18 -> tim17.enable
   wire rcc.apb2rst18 -> tim17.reset
+  wire rcc.apb3en1  -> syscfg.enable
+  wire rcc.apb3rst1  -> syscfg.reset
   wire rcc.apb3en5  -> spi3.enable
   wire rcc.apb3rst5  -> spi3.reset
   wire rcc.apb3en6  -> lpuart1.enable
