@@ -10,7 +10,7 @@ use crate::core::device::Device;
 use crate::core::hosts::HostObjects;
 use crate::core::props::Props;
 use crate::core::state::{MachineShape, Migrations, StateReader, StateWriter};
-use crate::core::wire::{Level, WireId};
+use crate::core::wire::{Level, Wire, WireId};
 
 fn sensor(model: &str) -> Sensor {
     Sensor::new(&Props::new().with("model", model)).expect("a model this tree has")
@@ -125,6 +125,33 @@ fn pwdn_and_resetb_silence_the_part() {
     assert!(s.core().frame().is_none());
     rst.sink.set_level(WireId(2), rst.line, Level::High);
     assert_eq!(read(&s, 0xcd), 0x80, "held at defaults while in reset");
+}
+
+#[test]
+fn a_net_holding_pwdn_and_resetb_weakly_still_reaches_them() {
+    // A machine's nets hold every sink weakly (`core::device`); a pin built in
+    // `sink` and kept by nobody was dead before the first edge.
+    let s = sensor("ovm7690");
+    let net = |name, src| {
+        let pin = s.sink(name, &[src]).unwrap();
+        Wire::builder()
+            .source(src)
+            .sink_weak(Arc::downgrade(&pin.sink), pin.line)
+            .build()
+    };
+    let pwdn = net(sensor::PWDN_PIN, WireId(1));
+    let rst = net(sensor::RESETB_PIN, WireId(2));
+    // A net starts low and delivers only a change: raise RESETB first, as
+    // the realize sweep does.
+    rst.set(WireId(2), Level::High);
+    pwdn.set(WireId(1), Level::High);
+    assert!(s.core().frame().is_none(), "powered down");
+    pwdn.set(WireId(1), Level::Low);
+    assert!(s.core().frame().is_some());
+    rst.set(WireId(2), Level::Low);
+    assert!(s.core().frame().is_none(), "held in reset");
+    rst.set(WireId(2), Level::High);
+    assert!(s.core().frame().is_some());
 }
 
 #[test]

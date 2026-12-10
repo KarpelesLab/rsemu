@@ -395,6 +395,13 @@ pub struct Sensor {
     wires: Arc<SlaveWires>,
     bus: Option<Arc<I2cBus>>,
     port: Arc<DvpPort>,
+    /// The `pwdn`/`resetb` sink, built once and handed out by `sink`.
+    ///
+    /// **A net holds its sinks weakly** (`core::device`): one built in `sink`
+    /// and kept by nobody would be dropped the moment it was handed over, and
+    /// the wire would deliver to nothing. The pin tells its two lines apart by
+    /// line number, so one object serves both.
+    pins: Arc<Pins>,
 }
 
 impl fmt::Debug for Sensor {
@@ -432,11 +439,15 @@ impl Sensor {
             .transpose()?;
         let core = Arc::new(Core::new(spec, address, chip_id, scene));
         let wires = Arc::new(SlaveWires::new(Arc::clone(&core) as Arc<dyn I2cSlave>));
+        let pins = Arc::new(Pins {
+            core: Arc::clone(&core),
+        });
         Ok(Sensor {
             core,
             wires,
             bus,
             port,
+            pins,
         })
     }
 
@@ -619,9 +630,7 @@ impl Device for Sensor {
                 line: line::SDA,
             }),
             PWDN_PIN | RESETB_PIN => Some(SinkPin {
-                sink: Arc::new(Pins {
-                    core: Arc::clone(&self.core),
-                }),
+                sink: Arc::clone(&self.pins) as Arc<dyn WireSink>,
                 line: if port == PWDN_PIN {
                     LINE_PWDN
                 } else {
