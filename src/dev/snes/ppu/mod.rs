@@ -423,6 +423,10 @@ pub struct SnesPpu {
     shared: Arc<Shared>,
     regs: RegionRef,
     beam: Arc<SnesPpuBeam>,
+    /// The `EXTLATCH` sink, built once and handed out by `sink`: a net holds
+    /// its sinks weakly (`core::device`), so one built in `sink` and kept by
+    /// nobody would be dropped the moment it was handed over.
+    extlatch: Arc<ExtLatchPin>,
 }
 
 impl fmt::Debug for SnesPpu {
@@ -461,7 +465,15 @@ impl SnesPpu {
         let beam = Arc::new(SnesPpuBeam {
             shared: Arc::clone(&shared),
         });
-        SnesPpu { shared, regs, beam }
+        let extlatch = Arc::new(ExtLatchPin {
+            shared: Arc::clone(&shared),
+        });
+        SnesPpu {
+            shared,
+            regs,
+            beam,
+            extlatch,
+        }
     }
 
     /// Build one from machine-description properties.
@@ -774,9 +786,7 @@ impl Device for SnesPpu {
 
     fn sink(&self, port: &str, _sources: &[WireId]) -> Option<SinkPin> {
         (port == EXTLATCH_PIN).then(|| SinkPin {
-            sink: Arc::new(ExtLatchPin {
-                shared: Arc::clone(&self.shared),
-            }) as Arc<dyn WireSink>,
+            sink: Arc::clone(&self.extlatch) as Arc<dyn WireSink>,
             line: 0,
         })
     }

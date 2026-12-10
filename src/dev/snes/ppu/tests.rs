@@ -374,12 +374,19 @@ fn a_falling_extlatch_latches_and_stat78_resets_the_flip_flops() {
 #[test]
 fn the_extlatch_pin_is_a_wire_sink() {
     let p = ppu();
-    let sink = p.sink(EXTLATCH_PIN, &[]).expect("an input");
-    assert!(p.sink("nope", &[]).is_none());
-    seek(&p, 10, 20);
     let id = WireIdAllocator::new().alloc();
-    sink.sink.set_level(id, 0, Level::High);
-    sink.sink.set_level(id, 0, Level::Low);
+    let sink = p.sink(EXTLATCH_PIN, &[id]).expect("an input");
+    assert!(p.sink("nope", &[]).is_none());
+    // Held weakly, as a machine's nets hold every sink (`core::device`): a pin
+    // built in `sink` and kept by nobody was dead before the first edge.
+    let net = Wire::builder()
+        .source(id)
+        .sink_weak(Arc::downgrade(&sink.sink), sink.line)
+        .build();
+    drop(sink);
+    seek(&p, 10, 20);
+    net.set(id, Level::High);
+    net.set(id, Level::Low);
     assert_eq!(
         p.with_engine(|e| (e.r.hlatch, e.r.vlatch, e.r.latched)),
         (20, 10, true)
