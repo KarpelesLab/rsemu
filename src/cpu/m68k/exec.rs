@@ -58,6 +58,7 @@
 //! stack-frame formats, and §8 for instruction timing. `docs/cpu/m68k.md`
 //! records where to find both. No copyleft emulator was consulted.
 
+use crate::core::exec::{Access as ExitAccess, Exit, ExitMask, ExitReason};
 use crate::core::space::{AccessCache, AddressSpace, MemAttrs, MemResult, ReadCache};
 use crate::core::value::Width;
 
@@ -603,6 +604,16 @@ pub(super) struct Derived {
     /// its block cache — it still hears from `Exec::note_write`, which runs
     /// after the store whichever way the store was made.
     stores: AccessCache,
+    /// The exit the last step produced instead of vectoring, waiting for the
+    /// run loop to hand it out (`core::exec`).
+    ///
+    /// Not derived state in the cache sense, but it lives here for the same
+    /// reasons: it is beside [`State`] under the same lock, every execution
+    /// borrow — the translated engine's interpreter fallback included —
+    /// already holds this struct, and it must never be in a snapshot or a
+    /// comparison of two cores. It is never left standing across a release of
+    /// the lock: the loop that ran the step takes it before returning.
+    pub(super) exit: Option<Exit>,
     /// Send every access to the address space, as if nothing here existed.
     ///
     /// Test builds only: it is what gives `tests_derived` an oracle, a core
@@ -619,6 +630,7 @@ impl Derived {
             fetch: ReadCache::new(),
             data: ReadCache::new(),
             stores: AccessCache::new(),
+            exit: None,
             #[cfg(test)]
             bypass: false,
         }
@@ -671,6 +683,16 @@ pub(super) struct Exec<'a> {
     /// Which processor, copied out of the configuration because nearly every
     /// path asks.
     model: Model,
+    /// Which exceptions leave the core rather than vector into the guest.
+    /// Read once per borrow, so a change takes effect at the next run.
+    exits: ExitMask,
+    /// Whether [`Exec::snap`] is taken at every instruction: on the models
+    /// whose fault frames can be returned from, and on any model whose
+    /// exceptions may leave the core, because a fault exit rewinds to the
+    /// instruction's first word and the registers it started with.
+    /// Decided once per borrow, so the per-instruction test is the one the
+    /// model alone used to make.
+    snapshots: bool,
     /// The address pins this model has.
     mask: u32,
     /// The opcode word being executed, kept for a group-0 frame's instruction
@@ -791,6 +813,7 @@ impl<'a> Exec<'a> {
         // is two compares that never differ — but it is what makes handing
         // the wrong memo to a core a slow first decode instead of a wrong one.
         derived.decode.bind(model, copro);
+        let exits = lines.exits();
         let mut exec = Exec {
             state,
             space,
@@ -798,6 +821,8 @@ impl<'a> Exec<'a> {
             lines,
             derived,
             model,
+            exits,
+            snapshots: model.has_010() || !exits.is_empty(),
             mask: model.address_mask(),
             opcode: 0,
             pc0: 0,
@@ -869,6 +894,12 @@ impl<'a> Exec<'a> {
             self.wrote_n = 0;
             self.wrote_all = false;
         }
+    }
+
+    /// Whether a step of this borrow has left an exit for the run loop.
+    #[inline]
+    pub(super) fn exited(&self) -> bool {
+        self.derived.exit.is_some()
     }
 
     /// Fold a reset the `reset` pin latched into the execution state, so the
@@ -2393,7 +2424,7 @@ impl<'a> Exec<'a> {
         // (MC68020UM §6.1.7, Table 6-2); **T1** with **T0** is reserved, and
         // is read as **T1**.
         let traced_flow = self.model.has_020() && sr0 & flags::T0 != 0;
-        if self.model.has_010() {
+        if self.snapshots {
             self.snap = Snap {
                 a: [
                     self.state.a[0],
@@ -2415,6 +2446,9 @@ impl<'a> Exec<'a> {
         // instruction boundary: the short frame, whose `RTE` refetches it
         // (MC68020UM §6.1.2, §6.2).
         if let Some(addr) = self.state.poison[0] {
+            if !self.exits.is_empty() && self.exit_at_boundary(addr) {
+                return;
+            }
             self.fault_at_boundary(addr);
             return;
         }
@@ -2455,6 +2489,11 @@ impl<'a> Exec<'a> {
                 }
             }
             Err(trap) => {
+                // The exceptional path, so the one place the exit mask is
+                // consulted: an instruction that completes never reaches it.
+                if !self.exits.is_empty() && self.exit_for(insn, trap, pc0, sr0) {
+                    return;
+                }
                 self.service(trap);
                 // An instruction whose own execution raised an exception is
                 // still traced, straight after it: the trap is processed
@@ -2488,6 +2527,23 @@ impl<'a> Exec<'a> {
     /// reaches it: format $A, "at instruction boundary", both pipe stages to
     /// be rerun (MC68020UM §6.2.1).
     fn fault_at_boundary(&mut self, addr: u32) {
+        // Only a host moving the program counter (`Exec::jump`) poisons a word
+        // the fetch could not have: an odd address, which is an address error
+        // on every model, or any refused word on a part that faults on the
+        // fetch itself. Both are taken as that fetch would have taken them.
+        if addr & 1 != 0 {
+            let fc = self.program_fc();
+            return self.service(Trap::Address {
+                addr,
+                read: true,
+                fc,
+                width: 2,
+                data: 0,
+            });
+        }
+        if !self.model.has_020() {
+            return self.service(self.fetch_fault(addr));
+        }
         if self.model.has_040() {
             return self.fault_at_boundary_040(addr);
         }
@@ -2544,6 +2600,163 @@ impl<'a> Exec<'a> {
         let pc = self.state.pc;
         let sr = self.state.sr;
         self.enter_exception(vector::BUS_ERROR, pc, sr, Frame::Format(image));
+    }
+
+    // ------------------------------------------------------------------
+    // Leaving the core (`core::exec`, level 3)
+    // ------------------------------------------------------------------
+
+    /// Whether `trap`, raised by `insn` at `pc0`, leaves the core instead of
+    /// vectoring; if it does, the exit is recorded and the core is left at
+    /// its resume point.
+    ///
+    /// * `TRAP #n` is [`ExitReason::SYSCALL`] for all sixteen vectors, with
+    ///   the vector number (32 + n) in [`Exit::detail`]: which trap means
+    ///   "system call" is the operating system's choice — Linux/m68k uses
+    ///   `TRAP #0` — not the processor's (M68000PM §4, *TRAP*). The core
+    ///   resumes past it.
+    /// * `BKPT #n` is [`ExitReason::BREAKPOINT`], with `n` in the detail, and
+    ///   the core is left on it (M68000PM §4, *BKPT*). With nothing in CPU
+    ///   space to answer the breakpoint cycle it is an illegal instruction
+    ///   (MC68020UM §6.1.10), which is what it stays — a fault, or vector 4 —
+    ///   when the mask does not name breakpoints.
+    /// * Everything else an instruction raises is [`ExitReason::FAULT`] with
+    ///   the vector number in the detail (M68000PM Table B-1): illegal and
+    ///   unimplemented encodings including `ILLEGAL`, lines A and F, a
+    ///   privilege violation, and also the zero divide, `CHK`, `CHK2`,
+    ///   `TRAPV`, `TRAPcc`, `FTRAPcc` and the floating-point exceptions. Those
+    ///   last are *traps* on the part — the frame's program counter is the
+    ///   next instruction (MC68020UM Table 6-5) — but `ExitReason` has no
+    ///   reason for "an arithmetic condition", so they are faults by vector,
+    ///   the way the MIPS core reports an overflow, and the consumer that
+    ///   delivers `SIGFPE` or `SIGTRAP` finds the next instruction at
+    ///   `exit.pc + exit.len`.
+    /// * A bus or address error is a fault with the address and the access:
+    ///   an execute when the cycle's function code is a program space
+    ///   (MC68000UM §3.1.1; MC68020UM Table 6-3), otherwise the direction of
+    ///   the cycle.
+    ///
+    /// Every exit but a syscall leaves the core *on* the instruction, rewound
+    /// to its first word with the status register and the address registers
+    /// it started with — the same restart this core's `RTE` makes from a long
+    /// fault frame (`Exec::fault`), so resuming after the consumer has mapped
+    /// the page re-executes it. Data registers are not rewound, for the
+    /// reason that restart does not need them either: nothing a faulting
+    /// instruction writes to one is read again before it is rewritten.
+    fn exit_for(&mut self, insn: Insn, trap: Trap, pc0: u32, sr0: u16) -> bool {
+        let (reason, detail, access, address, len) = match trap {
+            Trap::Vectored { vector, kind, .. } => {
+                if insn.op == Op::Trap && kind == Kind::Trap {
+                    // One word, always: `0100 1110 0100 vvvv`.
+                    (ExitReason::SYSCALL, vector, ExitAccess::None, 0, 2)
+                } else if insn.op == Op::Bkpt && self.exits.contains(ExitReason::BREAKPOINT) {
+                    // Not asked for as a breakpoint, a `BKPT` falls to the
+                    // branch below as what the part makes of it: an illegal
+                    // instruction, so a fault.
+                    let n = (self.opcode & 7) as u8;
+                    (ExitReason::BREAKPOINT, n, ExitAccess::None, 0, 2)
+                } else {
+                    let len = self.instruction_length(pc0) as u8;
+                    (ExitReason::FAULT, vector, ExitAccess::None, 0, len)
+                }
+            }
+            Trap::Address { addr, read, fc, .. } | Trap::Bus { addr, read, fc, .. } => {
+                let vector = if matches!(trap, Trap::Address { .. }) {
+                    vector::ADDRESS_ERROR
+                } else {
+                    vector::BUS_ERROR
+                };
+                let access = if fc & 3 == fc::USER_PROGRAM {
+                    ExitAccess::Execute
+                } else if read {
+                    ExitAccess::Read
+                } else {
+                    ExitAccess::Write
+                };
+                let len = self.instruction_length(pc0) as u8;
+                (ExitReason::FAULT, vector, access, addr, len)
+            }
+        };
+        if !self.exits.contains(reason) {
+            return false;
+        }
+        let mut exit = Exit::new(reason, u64::from(pc0), len).with_detail(u64::from(detail));
+        if access != ExitAccess::None {
+            exit = exit.with_access(u64::from(address), access);
+        }
+        let resume = if reason == ExitReason::SYSCALL {
+            pc0.wrapping_add(2)
+        } else {
+            self.rewind(sr0);
+            pc0
+        };
+        self.jump(resume);
+        self.derived.exit = Some(exit);
+        true
+    }
+
+    /// The exit for an opcode word that could not be fetched, now that it is
+    /// needed: a fault on executing it, at its own address. Its length is
+    /// zero, because it was never read.
+    fn exit_at_boundary(&mut self, addr: u32) -> bool {
+        if !self.exits.contains(ExitReason::FAULT) {
+            return false;
+        }
+        let vector = if addr & 1 != 0 {
+            vector::ADDRESS_ERROR
+        } else {
+            vector::BUS_ERROR
+        };
+        let pc = self.state.pc;
+        let exit = Exit::new(ExitReason::FAULT, u64::from(pc), 0)
+            .with_detail(u64::from(vector))
+            .with_access(u64::from(addr), ExitAccess::Execute);
+        self.derived.exit = Some(exit);
+        true
+    }
+
+    /// Put back the status register and the address registers the
+    /// instruction in progress started with.
+    ///
+    /// The status register first, because it decides which bank `A7` is: put
+    /// back the other way round, a stack pointer restored into the active
+    /// slot would be swapped out again.
+    fn rewind(&mut self, sr0: u16) {
+        self.state.set_sr(sr0);
+        let snap = self.snap;
+        self.state.a[..7].copy_from_slice(&snap.a);
+        self.state.set_sp(Bank::User, snap.sp[0]);
+        self.state.set_sp(Bank::Interrupt, snap.sp[1]);
+        if self.model.has_020() {
+            self.state.set_sp(Bank::Master, snap.sp[2]);
+        }
+    }
+
+    /// Move the program counter to `target` the way a jump does: refill the
+    /// prefetch queue from there, so the queue holds the words at `target`
+    /// and `target + 2`.
+    ///
+    /// A word that cannot be fetched is left *owed* rather than raised —
+    /// poisoned, as a 68020 leaves a word it could not prefetch (MC68020UM
+    /// §6.1.2) — so the fault is taken, or exits, when the instruction there
+    /// is reached, on every model (`Exec::fault_at_boundary`). That is what
+    /// lets a host move the program counter, which has nowhere to report a
+    /// fault to, and what a syscall's resume needs when the `TRAP` was the
+    /// last word on a mapped page.
+    pub(super) fn jump(&mut self, target: u32) {
+        let mut queue = [0u16; 2];
+        let mut poison = [None; 2];
+        for i in 0..2 {
+            let at = target.wrapping_add(2 * i as u32);
+            match self.fetch(at) {
+                Ok(Some(word)) => queue[i] = word,
+                Ok(None) | Err(_) => poison[i] = Some(at),
+            }
+        }
+        self.state.pc = target;
+        self.state.prefetch = queue;
+        self.state.poison = poison;
+        self.flow = false;
     }
 
     /// Execute one decoded instruction.

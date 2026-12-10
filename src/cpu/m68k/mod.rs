@@ -281,6 +281,23 @@
 //! back correctly rounded. `docs/cpu/m68k.md` lists that and the rest of
 //! what differs from the part.
 //!
+//! # Running user programs (level 3)
+//!
+//! [`M68k`] implements [`ExitingCore`]: with an [`ExitMask`] armed, a
+//! `TRAP #n` leaves the core as a syscall exit and a fault as a fault exit,
+//! instead of vectoring through a guest table nobody installed. [`M68k::enter_user`] puts the core
+//! in the state a Linux/m68k kernel leaves a new process in, and its
+//! documentation says what a consumer does about the thread pointer, which
+//! this architecture has no register for. The check lives where exceptions
+//! are taken, so an instruction that completes never reaches it, and a core
+//! whose mask is empty behaves exactly as it did before the seam existed.
+//!
+//! A Linux/m68k user binary needs the 68020 instruction set — any of the
+//! `68020`, `68030` and `68040` models and their EC/LC packages — and, for
+//! most binaries, floating point: an MC68881/MC68882 (`fpu`) on a 68020 or
+//! 68030, or a 68040's own unit. The 68000 and 68010 exit the same way, for
+//! a guest built for them.
+//!
 //! # How accurate, measured
 //!
 //! `ROADMAP.md` §0: accuracy is measured, never asserted. Against
@@ -426,6 +443,8 @@ mod tests_68040;
 #[cfg(test)]
 mod tests_derived;
 #[cfg(test)]
+mod tests_exit;
+#[cfg(test)]
 mod tests_fpu;
 #[cfg(test)]
 mod tests_transcend;
@@ -445,6 +464,7 @@ use crate::core::device::{
     Device, DeviceClass, Initiator, PropertySpec, RealizeCtx, ResetKind, SinkPin,
 };
 use crate::core::error::{Error, Result};
+use crate::core::exec::{ExitMask, ExitingCore, Run};
 use crate::core::props::{Props, ValueKind};
 use crate::core::registry::Registry;
 use crate::core::sched::{Budget, Consumed};
@@ -1258,6 +1278,16 @@ pub(crate) struct Lines {
     /// [`Lines::snapshot`] and [`Lines::restore`] leave it alone, so it is in
     /// no snapshot and not in the state hash, and a reset does not clear it.
     exceptions: crate::core::trace::Exceptions,
+    /// Which exceptions leave the core instead of vectoring into the guest —
+    /// the [`ExitMask`] of [`ExitingCore`], as raw bits.
+    ///
+    /// Here for the reason [`exceptions`](Lines::exceptions) is: every
+    /// execution borrow holds this struct, including the translated engine's
+    /// interpreter fallback, which is where every exception is taken. And it
+    /// is configuration rather than guest state, so [`Lines::snapshot`] leaves
+    /// it alone (`core::exec`, "the consumer that wanted the mask is the one
+    /// still there after a restore").
+    exits: AtomicU32,
 }
 
 impl Default for Lines {
@@ -1272,6 +1302,7 @@ impl Default for Lines {
             reset: AtomicBool::new(false),
             acks: IntAckHandlers::new(),
             exceptions: crate::core::trace::Exceptions::new(Lines::EXCEPTION_CODES),
+            exits: AtomicU32::new(ExitMask::NONE.bits()),
         }
     }
 }
@@ -1415,6 +1446,12 @@ impl Lines {
             NO_VECTOR => None,
             other => Some(other as u8),
         }
+    }
+
+    /// Which exceptions leave the core. Relaxed: the mask is configuration,
+    /// ordered against nothing but the next run.
+    pub(crate) fn exits(&self) -> ExitMask {
+        ExitMask::from_bits(self.exits.load(Ordering::Relaxed))
     }
 
     /// Latch a reset request from the `reset` pin.
@@ -2192,6 +2229,11 @@ impl M68k {
             state.reset_pending |= self.lines.take_reset_request();
             return (0, true);
         };
+        // An exit a previous stretch produced and nobody took — the mask
+        // armed, but the core driven by `step` or `run_budget`, which have no
+        // way to report one — is not this stretch's. The core was already
+        // left at its resume point, so dropping it loses nothing.
+        derived.exit = None;
         let mut used = 0u64;
         #[cfg(all(feature = "cpu-m68k-lift", feature = "jit"))]
         if self.engine != Engine::Interp {
@@ -2214,13 +2256,19 @@ impl M68k {
                     return (used, true);
                 }
                 used += n;
-                if one {
+                // Every exception is taken by the interpreter step a unit
+                // ends in, so an exit is noticed once per unit, not per
+                // instruction.
+                if one || derived.exit.is_some() {
                     break;
                 }
             }
             return (used, false);
         }
         let mut exec = Exec::new(state, space, &cfg, &self.lines, derived);
+        // Whether a step may end in an exit, decided once for the stretch so
+        // a core nobody asked to exit tests a constant in its loop.
+        let watch = !self.lines.exits().is_empty();
         // The interpreter cannot be stopped mid-instruction, so the allowance
         // is only ever the loop's condition: the instruction that runs past
         // it completes, and the caller accounts for the overshoot.
@@ -2236,7 +2284,7 @@ impl M68k {
                 return (used, true);
             }
             used += n;
-            if one {
+            if one || (watch && exec.exited()) {
                 break;
             }
         }
@@ -2281,6 +2329,130 @@ impl M68k {
         // spin. Otherwise what ran past the allowance is the next budget's.
         session.state.debt = if stalled { 0 } else { used - allowance };
         ticks
+    }
+
+    /// Run for at most `ticks`, stopping early at an exit the
+    /// [`ExitMask`] asks for — [`ExitingCore::run_to_exit`] with the budget
+    /// as a bare number.
+    ///
+    /// The accounting is [`run_budget`](M68k::run_budget)'s: the instruction
+    /// that runs past the end is carried as debt into the next call, so the
+    /// reported consumption never exceeds `ticks`. A run that exits reports
+    /// what it used up to and including the instruction that exited.
+    ///
+    /// A halted core — a double bus fault, which with every fault exiting
+    /// can only follow an exception the mask let through to the guest —
+    /// consumes nothing and does not exit; [`is_halted`](M68k::is_halted)
+    /// says so.
+    pub fn run_to_exit_ticks(&self, ticks: u64) -> Run {
+        let mut session = self.session.lock();
+        let owed = session.state.debt;
+        if owed >= ticks {
+            session.state.debt = owed - ticks;
+            return Run::completed(Consumed::new(ticks));
+        }
+        let allowance = ticks - owed;
+        let (used, stalled) = self.run_units(&mut session, allowance, false);
+        let exit = session.derived.exit.take();
+        if stalled && exit.is_none() {
+            session.state.debt = 0;
+            return Run::completed(Consumed::new(owed + used));
+        }
+        let total = owed + used;
+        session.state.debt = total.saturating_sub(ticks);
+        let consumed = Consumed::new(total.min(ticks));
+        match exit {
+            Some(exit) => Run::exited(consumed, exit),
+            None => Run::completed(consumed),
+        }
+    }
+
+    /// Put the core where a Linux/m68k kernel leaves a freshly started user
+    /// process: user state, about to execute `pc` on the stack `usp`.
+    ///
+    /// Concretely:
+    ///
+    /// - `SR` is zero: **S**, **M** and both trace bits clear, the interrupt
+    ///   mask at level 0 — user code runs with interrupts enabled, and it
+    ///   cannot change the mask, because every write to the system byte is
+    ///   privileged (M68000PM §1.3.2, §6) — and the condition codes clear;
+    /// - `USP` is `usp`, and `A7` is it, because user state selects it. The
+    ///   supervisor stack pointers are left as they were: nothing in user
+    ///   state reaches them, and an exception the exit mask hands back never
+    ///   pushes a frame;
+    /// - the program counter is `pc`, with the prefetch queue filled from
+    ///   there as a jump fills it (see [`ExitingCore::set_pc`]);
+    /// - no reset is owed and the core is neither halted nor stopped, so the
+    ///   first step executes the instruction at `pc` rather than running the
+    ///   reset sequence (which would read vectors 0 and 1);
+    /// - the floating-point unit, if the configuration has one, is in its
+    ///   reset state (M68881UM §4; M68040UM §9): `FPCR` zero, which is
+    ///   round-to-nearest, extended precision and every exception disabled,
+    ///   `FPSR` and `FPIAR` zero, and every data register a non-signalling
+    ///   NaN. A 68881/68882 needs no enabling — it answers the F line as soon
+    ///   as it is configured — and neither does a 68040's on-chip unit.
+    ///
+    /// The data and address registers other than `A7` are not touched: what
+    /// a new process finds in them is the consumer's ABI to decide.
+    ///
+    /// # The thread pointer
+    ///
+    /// Linux/m68k has **no thread-pointer register**, so there is nothing on
+    /// this core to set. The kernel keeps each thread's TLS pointer itself,
+    /// sets it through the `set_thread_area` system call and hands it back
+    /// through `get_thread_area`, which is how the C library reads it. A
+    /// level-3 consumer does the same: keep the pointer per thread and answer
+    /// those two calls from it when they arrive as
+    /// [`SYSCALL`](crate::core::exec::ExitReason::SYSCALL) exits.
+    pub fn enter_user(&self, pc: u32, usp: u32) {
+        {
+            let mut session = self.session.lock();
+            let state = &mut session.state;
+            state.reset_pending = false;
+            state.halted = false;
+            state.stopped = false;
+            state.replay = None;
+            // The bank swap happens here: user state selects `USP`.
+            state.set_sr(0);
+            state.a[7] = usp;
+            if self.fpu.present() {
+                state.fpu = fpu::Fpu::RESET;
+            }
+        }
+        // A `reset` the pin latched before this would undo it at the next
+        // step; the host has just said what state the core is in.
+        self.lines.take_reset_request();
+        self.jump(pc);
+    }
+
+    /// Move the program counter as a jump does, refilling the prefetch queue
+    /// from `pc` — see [`ExitingCore::set_pc`].
+    ///
+    /// The refill's bus cycles are not charged to the core's clock: the host
+    /// moving the program counter takes no guest time. A word that cannot be
+    /// fetched is not a fault yet; it is taken, or exits, when the core
+    /// reaches it.
+    pub fn jump(&self, pc: u32) {
+        let cfg = self.config();
+        let mut session = self.session.lock();
+        let Session {
+            state,
+            space,
+            derived,
+            ..
+        } = &mut *session;
+        let Some(space) = space.as_deref() else {
+            // Nothing to fetch from yet: both words are owed to the first
+            // step, which faults on them if the space attached by then still
+            // has nothing there.
+            state.pc = pc;
+            state.prefetch = [0, 0];
+            state.poison = [Some(pc), Some(pc.wrapping_add(2))];
+            return;
+        };
+        let cycles = state.cycles;
+        Exec::new(state, space, &cfg, &self.lines, derived).jump(pc);
+        state.cycles = cycles;
     }
 
     /// Cycles owed to the next budget — see [`run_budget`](M68k::run_budget).
@@ -2830,6 +3002,58 @@ impl M68k {
         w.write_u8(pending.dtag)?;
         w.write_bool(pending.post_instruction)?;
         Ok(())
+    }
+}
+
+/// The level-3 seam (`ROADMAP.md` §2.1): a 680x0 that hands its `TRAP`s and
+/// faults to the host instead of vectoring through a guest's table.
+///
+/// With [`ExitMask::USER`] armed and the core put in user state by
+/// [`M68k::enter_user`], this runs Linux/m68k user programs: a `TRAP #0`
+/// comes out as a [`SYSCALL`](crate::core::exec::ExitReason::SYSCALL) exit
+/// with the number in `D0` and the arguments in `D1`–`D5` and `A0`, and the
+/// consumer writes the result to `D0` (through [`M68k::set_reg`]) and runs
+/// on. `Exec::exit_for` has which exception exits as what and where the core
+/// is left.
+///
+/// What a user binary needs of the processor: the 68020 instruction set,
+/// which [`Model::M68020`] and every later model here has, and a
+/// floating-point unit for most binaries — an MC68881/MC68882 configured on a
+/// 68020 or 68030, or the MC68040's own. A binary built for the 68040 may
+/// lean on the kernel's emulation of the floating-point instructions the
+/// part leaves out; on this core those arrive as faults through vector 11,
+/// for the consumer to emulate or refuse.
+///
+/// The stack pointer is the active `A7` — `USP` in user state.
+impl ExitingCore for M68k {
+    fn exit_mask(&self) -> ExitMask {
+        self.lines.exits()
+    }
+
+    fn set_exit_mask(&self, mask: ExitMask) {
+        self.lines.exits.store(mask.bits(), Ordering::Relaxed);
+    }
+
+    fn run_to_exit(&self, budget: Budget) -> Run {
+        self.run_to_exit_ticks(budget.ticks)
+    }
+
+    fn pc(&self) -> u64 {
+        u64::from(self.session.lock().state.pc)
+    }
+
+    /// Refills the prefetch queue from the new program counter, as a jump
+    /// does — [`M68k::jump`].
+    fn set_pc(&self, pc: u64) {
+        self.jump(pc as u32);
+    }
+
+    fn sp(&self) -> u64 {
+        u64::from(self.session.lock().state.a[7])
+    }
+
+    fn set_sp(&self, sp: u64) {
+        self.session.lock().state.a[7] = sp as u32;
     }
 }
 

@@ -608,8 +608,10 @@ fn unliftable_at(state: &State, cfg: &Config, lines: &Lines, pc: u32) -> Option<
         return Some(5);
     }
     // An odd program counter is an address error on the fetch, and the
-    // block's entry word could not have been read at lift time either.
-    if pc & 1 != 0 {
+    // block's entry word could not have been read at lift time either. A
+    // poisoned opcode word — a host moved the program counter somewhere it
+    // could not fetch from (`Exec::jump`) — is the same fault, owed.
+    if pc & 1 != 0 || state.poison[0].is_some() {
         return Some(6);
     }
     if lines.interrupt_pending(state.ipl_mask()) {
