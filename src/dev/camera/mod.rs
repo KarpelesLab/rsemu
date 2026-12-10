@@ -38,9 +38,16 @@
 //! # What the sensor converts, and what it never does
 //!
 //! The host hands over RGB888, 8-bit grey, or a JPEG byte stream
-//! ([`Image`]). The sensor scales it to its output window (nearest
-//! neighbour: the scene fills the field of view), applies mirror and flip,
-//! and emits YUV 4:2:2 in any of its four byte orders, RGB565, Y8, or 8/10-bit
+//! ([`Image`]). The scene is stretched over the part's whole pixel array;
+//! the sensor's scaler takes its input window of the array ([`Crop`], where
+//! a model decodes one — otherwise the whole array) and scales it to the
+//! output size by **area averaging**: each output pixel is the mean of the
+//! scene over its exact footprint, fractional edges weighted, as the optics
+//! and the scaler of a real part integrate light. Nearest neighbour would
+//! drop and double scene columns, and a dense QR code whose modules land
+//! 2.75 pixels wide comes out as an irregular mix of 2- and 3-pixel modules
+//! no decoder reads. The arithmetic is integer fixed point throughout. The
+//! sensor then applies mirror and flip, and emits YUV 4:2:2 in any of its four byte orders, RGB565, Y8, or 8/10-bit
 //! Bayer RAW, using ITU-R BT.601's integer studio-swing equations for the
 //! luma and chroma (Recommendation BT.601-7, §2.5.1, the 8-bit coefficients
 //! rounded as written there). **A JPEG is passed through, never encoded**: a
@@ -76,6 +83,8 @@ use crate::core::error::{Error, Result};
 pub mod dvp;
 pub mod scene;
 pub mod sensor;
+
+mod scale;
 
 mod gc0308;
 mod gc0328;
@@ -502,6 +511,67 @@ pub const COLOUR_BARS: [(u8, u8, u8); 8] = [
     (0, 0, 0),
 ];
 
+/// Where a sensor's scaler takes its input: a window of the pixel array the
+/// scene is stretched over.
+///
+/// The scene fills the whole `array_width × array_height` array; the
+/// `width × height` window from `(x, y)` is what the scaler scales to the
+/// output size. A window reaching past the array is pulled back inside it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Crop {
+    /// The pixel array's width.
+    pub array_width: u32,
+    /// The pixel array's height.
+    pub array_height: u32,
+    /// The window's left edge, in array pixels.
+    pub x: u32,
+    /// The window's top edge, in array pixels.
+    pub y: u32,
+    /// The window's width, in array pixels.
+    pub width: u32,
+    /// The window's height, in array pixels.
+    pub height: u32,
+}
+
+impl Crop {
+    /// The window `width × height` from `(x, y)` of an
+    /// `array_width × array_height` array.
+    #[must_use]
+    pub fn new(
+        array_width: u32,
+        array_height: u32,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+    ) -> Crop {
+        Crop {
+            array_width,
+            array_height,
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    /// A `width × height` window centred on an `array_width × array_height`
+    /// array (a side larger than the array is the whole of it).
+    #[must_use]
+    pub fn centred(array_width: u32, array_height: u32, width: u32, height: u32) -> Crop {
+        let (width, height) = (width.min(array_width), height.min(array_height));
+        Crop::new(
+            array_width,
+            array_height,
+            (array_width - width) / 2,
+            (array_height - height) / 2,
+            width,
+            height,
+        )
+    }
+}
+
 /// How a sensor's image source is to be rendered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -518,6 +588,8 @@ pub struct Render {
     pub flip: bool,
     /// Colour bars instead of the scene.
     pub test_pattern: bool,
+    /// The scaler's input window, or `None` for the whole scene.
+    pub crop: Option<Crop>,
 }
 
 impl Render {
@@ -531,6 +603,7 @@ impl Render {
             mirror: false,
             flip: false,
             test_pattern: false,
+            crop: None,
         }
     }
 
@@ -548,14 +621,56 @@ impl Render {
         self.test_pattern = on;
         self
     }
+
+    /// The same, scaling only `crop` of the array the scene fills.
+    #[must_use]
+    pub fn with_crop(mut self, crop: Crop) -> Render {
+        self.crop = Some(crop);
+        self
+    }
+}
+
+/// The scene as the scaler delivers it, before orientation and conversion.
+enum Scaled {
+    /// One colour everywhere: black with no scene, mid-grey facing a JPEG.
+    Flat(u8),
+    /// A byte of grey a pixel.
+    Grey(Vec<u8>),
+    /// Three bytes a pixel.
+    Rgb(Vec<u8>),
+}
+
+/// Area-average `image` through `r`'s crop to `w × h`.
+fn scale_scene(image: Option<&Image>, r: &Render, w: u32, h: u32) -> Scaled {
+    let Some(img) = image else {
+        return Scaled::Flat(0);
+    };
+    let size = (img.width, img.height);
+    let geometry = match r.crop {
+        Some(c) => scale::Geometry {
+            array: (c.array_width, c.array_height),
+            window: (c.x, c.y, c.width, c.height),
+        },
+        None => scale::Geometry {
+            array: size,
+            window: (0, 0, size.0, size.1),
+        },
+    };
+    match &img.data {
+        ImageData::Rgb888(d) => Scaled::Rgb(scale::resample::<3>(d, size, geometry, (w, h))),
+        ImageData::Gray8(d) => Scaled::Grey(scale::resample::<1>(d, size, geometry, (w, h))),
+        ImageData::Jpeg(_) => Scaled::Flat(128),
+    }
 }
 
 /// Render `image` (or black, with none) as the active lines a sensor drives:
 /// one `Vec` of bus samples per line.
 ///
-/// The picture is scaled to the output window by nearest neighbour — the
-/// scene fills the field of view whatever its own size — then mirrored and
-/// flipped, then converted. A JPEG format passes the host's JPEG through in
+/// The scene is stretched over the pixel array, and the scaler's input
+/// window ([`Render::crop`], the whole array without one) is scaled to the
+/// output size by area averaging — each output pixel the mean of the scene
+/// over its footprint, in integer fixed point — then mirrored and flipped,
+/// then converted. A JPEG format passes the host's JPEG through in
 /// lines of `2 × width` bytes (the last one short), and an empty frame when
 /// the scene is not a JPEG: nothing here encodes one.
 #[must_use]
@@ -571,22 +686,22 @@ pub fn render(image: Option<&Image>, r: &Render) -> Vec<Vec<u16>> {
             .collect();
     }
     let (w, h) = (r.width.max(1), r.height.max(1));
+    let scaled = if r.test_pattern {
+        Scaled::Flat(0)
+    } else {
+        scale_scene(image, r, w, h)
+    };
     let pixel = |x: u32, y: u32| -> (u8, u8, u8) {
         let sx = if r.mirror { w - 1 - x } else { x };
         let sy = if r.flip { h - 1 - y } else { y };
         if r.test_pattern {
             return COLOUR_BARS[((sx * 8) / w) as usize];
         }
-        match image {
-            None => (0, 0, 0),
-            Some(img) => {
-                let ix = ((u64::from(sx) * u64::from(img.width.max(1))) / u64::from(w)) as u32;
-                let iy = ((u64::from(sy) * u64::from(img.height.max(1))) / u64::from(h)) as u32;
-                img.rgb_at(
-                    ix.min(img.width.saturating_sub(1)),
-                    iy.min(img.height.saturating_sub(1)),
-                )
-            }
+        let i = sy as usize * w as usize + sx as usize;
+        match &scaled {
+            Scaled::Flat(v) => (*v, *v, *v),
+            Scaled::Grey(d) => (d[i], d[i], d[i]),
+            Scaled::Rgb(d) => (d[3 * i], d[3 * i + 1], d[3 * i + 2]),
         }
     };
     let mut lines = Vec::with_capacity(h as usize);

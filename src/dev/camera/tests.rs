@@ -364,3 +364,88 @@ fn a_snapshot_round_trips_with_the_picture() {
         assert_eq!(back.core().frame(), s.core().frame(), "{model}");
     }
 }
+
+#[test]
+fn ovm7690_decodes_the_scaler_input_window() {
+    let s = sensor("ovm7690");
+    let (r, _, _) = s.core().output();
+    assert_eq!((r.width, r.height), (640, 480));
+    assert_eq!(r.crop, Some(Crop::new(640, 480, 0, 0, 640, 480)));
+    // Foundation Passport v2.4.0's values: 576x480 in, 396x330 out, and
+    // its readout window, which is stored and read back.
+    write(&s, &[0x17, 0x69, 0xa4, 0x0c, 0xf6]);
+    write(&s, &[0xc8, 0x02, 0x40, 0x01, 0xe0, 0x01, 0x8c, 0x01, 0x4a]);
+    let (r, _, _) = s.core().output();
+    assert_eq!((r.width, r.height), (396, 330));
+    assert_eq!(r.crop, Some(Crop::new(640, 480, 32, 0, 576, 480)));
+    assert_eq!(
+        [0x17, 0x18, 0x19, 0x1a].map(|reg| read(&s, reg)),
+        [0x69, 0xa4, 0x0c, 0xf6]
+    );
+
+    // The scene fills the array and the window leaves its edges out: black
+    // in the outer 32 columns of each side, white inside, is all white.
+    let grey: Vec<u8> = (0..480)
+        .flat_map(|_| (0..640u32).map(|x| if (32..608).contains(&x) { 255 } else { 0 }))
+        .collect();
+    s.core()
+        .scene()
+        .show(Some(Image::gray8(640, 480, grey).unwrap()));
+    write(&s, &[0x12, 0x01]);
+    let frame = s.core().frame().unwrap();
+    assert_eq!(frame.lines.len(), 330);
+    assert!(frame.lines.iter().flatten().all(|&v| v == 255));
+}
+
+#[test]
+fn modules_scaled_by_0_6875_keep_one_width_in_averaged_grey() {
+    // Black modules 4 scene pixels wide, every 8 pixels, on white: what the
+    // Passport's 576 -> 396 scaler makes 2.75 output pixels a module.
+    let grey: Vec<u8> = (0..480)
+        .flat_map(|_| (0..640u32).map(|x| if x % 8 < 4 { 0 } else { 255 }))
+        .collect();
+    let img = Image::gray8(640, 480, grey).unwrap();
+    let r = Render::new(PixelFormat::Raw8(Bayer::Bggr), 396, 330)
+        .with_crop(Crop::centred(640, 480, 576, 480));
+    let lines = render(Some(&img), &r);
+    assert!(lines.windows(2).all(|l| l[0] == l[1]), "columns only");
+    let row: Vec<u32> = lines[100].iter().map(|&v| 255 - u32::from(v)).collect();
+    // Module k starts at scene 32 + 8k, so at output 5.5k and covers 2.75
+    // pixels: 701.25 of ink, give or take half a level on each of the up to
+    // four pixels it touches. Nearest neighbour gives 510 or 765.
+    for k in 0..72u32 {
+        let a = (11 * k) / 2;
+        let ink: u32 = row[a as usize..(a as usize + 4).min(396)].iter().sum();
+        assert!((699..=703).contains(&ink), "module {k}: {ink}");
+    }
+    // Between modules, white: nothing dropped or doubled anywhere.
+    assert_eq!(row.iter().sum::<u32>() / 72, 701);
+}
+
+#[test]
+fn identity_scale_is_a_byte_exact_copy() {
+    let rgb: Vec<u8> = (0..37u32 * 23 * 3)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
+        .collect();
+    let whole = scale::Geometry {
+        array: (37, 23),
+        window: (0, 0, 37, 23),
+    };
+    assert_eq!(scale::resample::<3>(&rgb, (37, 23), whole, (37, 23)), rgb);
+    let grey = rgb[..37 * 23].to_vec();
+    let img = Image::gray8(37, 23, grey.clone()).unwrap();
+    let lines = render(
+        Some(&img),
+        &Render::new(PixelFormat::Raw8(Bayer::Rggb), 37, 23),
+    );
+    assert_eq!(flatten(&lines), grey);
+    // A window of a larger array, scaled 1:1, is a byte-exact crop.
+    let crop = scale::Geometry {
+        array: (37, 23),
+        window: (5, 3, 20, 10),
+    };
+    let out = scale::resample::<1>(&grey, (37, 23), crop, (20, 10));
+    for y in 0..10 {
+        assert_eq!(out[y * 20..][..20], grey[(y + 3) * 37 + 5..][..20]);
+    }
+}

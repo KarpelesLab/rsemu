@@ -14,13 +14,35 @@
 //! **The full register datasheet was not available**, so beyond those this
 //! map is a reading, flagged as such: `REG12[2]` selects RGB (RGB565 here)
 //! and `REG12[0]` RAW, as on the OV76xx line; the output size is `0xCC[1:0]
-//! :0xCD` wide and `0xCE[0]:0xCF` high (640×480 by default). Passport's init
-//! table is otherwise opaque storage. Blanking is this model's choice (128
+//! :0xCD` wide and `0xCE[0]:0xCF` high (640×480 by default).
+//!
+//! # The scaler's window (a reading)
+//!
+//! The scaler's *input* size is `0xC8[1:0]:0xC9` wide and `0xCA[0]:0xCB`
+//! high (640×480 by default: no scaling), laid out like the output size it
+//! sits beside. The scene fills the 640×480 array (the product brief's
+//! active array); the scaler takes its input window of the array and scales
+//! it to the output size, area-averaged ([`super::render`]). Passport
+//! programs 576×480 in and 396×330 out: a 0.6875 scale both ways, the 1.2:1
+//! frame keeping square pixels.
+//!
+//! **Where the window sits is this model's choice: centred on the array.**
+//! The registers `0x17`–`0x1A` (`HSTART`, `HSIZE`, `VSTART`, `VSIZE` on the
+//! OmniVision parts that name them) are the sensor's readout window in
+//! array timing units, dark and border pixels included — Passport's values
+//! (`0x69`, `0xA4`, `0x0C`, `0xF6`) read as a 656×492 readout, the whole
+//! array and its margin — and no document available here says how the
+//! scaler's input is placed inside that readout. They are stored and read
+//! back, and the input window is centred. Passport's init table is
+//! otherwise opaque storage. Blanking is this model's choice (128
 //! `PCLK`s, 16 lines); the polarities are the OmniVision default.
 
 use super::dvp::DvpTiming;
 use super::sensor::{Decoded, Regs, Spec};
-use super::{Bayer, Model, PixelFormat, Render, YuvOrder};
+use super::{Bayer, Crop, Model, PixelFormat, Render, YuvOrder};
+
+/// The active pixel array (*OV7690 product brief*: 640×480 VGA).
+const ARRAY: (u32, u32) = (640, 480);
 
 pub(super) static SPEC: Spec = Spec {
     model: Model::Ovm7690,
@@ -40,6 +62,10 @@ fn defaults(_page: usize, r: &mut [u8; 256]) {
     for &(reg, v) in &[
         (0x1c, 0x7f),
         (0x1d, 0xa2),
+        (0xc8, 0x02),
+        (0xc9, 0x80),
+        (0xca, 0x01),
+        (0xcb, 0xe0),
         (0xcc, 0x02),
         (0xcd, 0x80),
         (0xce, 0x01),
@@ -68,10 +94,17 @@ fn decode(regs: &Regs) -> Decoded {
     };
     let width = regs.r16(0, 0xcc, 0x03, 0xcd);
     let height = regs.r16(0, 0xce, 0x01, 0xcf);
+    let crop = Crop::centred(
+        ARRAY.0,
+        ARRAY.1,
+        regs.r16(0, 0xc8, 0x03, 0xc9).max(1),
+        regs.r16(0, 0xca, 0x01, 0xcb).max(1),
+    );
     let reg0c = regs.r(0, 0x0c);
     Decoded {
         render: Render::new(format, width.max(1), height.max(1))
-            .oriented(reg0c & 0x40 != 0, reg0c & 0x80 != 0),
+            .oriented(reg0c & 0x40 != 0, reg0c & 0x80 != 0)
+            .with_crop(crop),
         timing: DvpTiming::new(128, 16),
         streaming: true,
     }
