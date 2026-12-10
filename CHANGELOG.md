@@ -7,6 +7,62 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.32](https://github.com/rsemu/rsemu/compare/v0.0.31...v0.0.32) - 2026-12-10
+
+### Added
+
+- *(machine)* place LPTIM1/3/4 and RAMCFG on the STM32U5 boards
+- *(dev-ramcfg)* the STM32U5 SRAM configuration controller
+- *(dev-lptim)* the STM32U5 low-power timer on its CCIPR3 kernel clock
+- *(dev-dma2d)* convert the H7's YCbCr foreground
+- *(dev-flash-spinor)* declare a pin-only NOR seen only through its master
+- *(spi)* let a frame-level part say nothing but its master sees it
+- *(sched)* let a lazily advanced device turn its quiet promise off while it works
+- *(chardev)* tell a listener before host input is queued
+
+### Fixed
+
+- *(dev-navi)* file the PSC's reset request with its handle lock released
+- *(machine)* take a system reset at the instruction that asked for it
+- *(dev-camera)* hold a wired resetb in reset from the start
+- *(dev-flash)* keep FLASH_ACR.EMPTY across a system reset
+- *(dev-flash)* decode the 256-page U5 parts' block-based words to +0x10C
+- *(dev-jpeg)* let the H7's MDMA triggers follow the FIFO flags
+- *(dev-i2c-bridge)* catch the target up at every START, not only at a stretch
+- *(dev-optiga)* keep the rst and vcc sinks alive for the wire that holds them
+- *(dev-snes-ppu)* keep the EXTLATCH sink alive for the wire that holds it
+- *(dev-camera)* keep the pwdn/resetb sink alive for the wire that holds it
+- *(machine)* catch quiet devices up before flush
+- *(sched)* answer a device's link alike in a dispatched round with no workers
+- *(dev-usb-dwc2)* record a clock-gate edge driven ahead of the block in a dispatched round
+- *(dev-stm32-tim)* record an input edge driven ahead of the timer in a dispatched round
+
+### Other
+
+- *(dev-stm32-dma2d)* name alloc's vec! where std's prelude is absent
+- *(dev-stm32-tim)* expect worker threads only where the build has them
+- turn cargo-semver-checks back on now 0.0.31 is the baseline
+- *(sched)* say a part only its master reaches is inside a quiet device
+- *(dev-stm32-spi)* let host_time measure the NOR-polling firmware
+- *(dev-stm32-spi)* a polled NOR is the per-edge NOR with no event per frame
+- *(dev-stm32-spi)* end no round at a frame only unseen parts hear
+- record rsemu-cpu-arm 0.1.1 in the split's release note
+- *(cli)* build nvram scratch paths that WASI can make
+- *(dev-usb-dwc2)* expect worker threads only where the build has them
+- place host/nvram in the host crate of the split map
+- *(dev-stm32)* name private items in quiet_between_events without linking them
+- *(sched)* name the link answers a test runnable records
+- say that a dispatched round answers a device's link alike with or without workers
+- *(dev-stm32)* pass DMA2D and MDMA by at a round's close while they have no event
+- describe where a dispatched round places catch-ups, writer ticks and wire edges
+- *(dev-stm32-tim)* assert a dispatched run had workers, not that two run calls overlapped
+- *(dev-stm32-ltdc)* count frames forward exactly as the timing generator walks
+- *(dev-stm32)* say why DMA2D and MDMA stay caught up every round
+- *(dev-stm32)* hold a quiet USART and LTDC to a board caught up every round, round by round
+- *(dev-stm32-ltdc)* let a round's close pass by the LTDC, counting its frames to the present
+- *(dev-stm32-usart)* let a round's close pass by a timed USART on a character port
+- record that the split crates are released
+
 ## [0.0.31](https://github.com/rsemu/rsemu/compare/v0.0.30...v0.0.31) - 2026-12-09
 
 ### Added
