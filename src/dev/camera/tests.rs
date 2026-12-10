@@ -128,6 +128,27 @@ fn pwdn_and_resetb_silence_the_part() {
 }
 
 #[test]
+fn a_wired_resetb_starts_where_its_net_idles() {
+    // A net starts low and delivers only a change, so a driver that comes up
+    // low (the K210 DVP's reset bit, clear at power-on) delivers nothing. The
+    // part has to be held in reset from the moment the pin is wired, or a
+    // restore, whose sweep delivers the level, finds a different part from
+    // the one that was saved (m5stickv and maix-amigo in the catalog's
+    // resume test).
+    let s = sensor("ov7740");
+    assert!(s.core().frame().is_some(), "unwired, the part runs");
+    let pin = s.sink(sensor::RESETB_PIN, &[WireId(2)]).unwrap();
+    let net = Wire::builder()
+        .source(WireId(2))
+        .sink_weak(Arc::downgrade(&pin.sink), pin.line)
+        .build();
+    net.set(WireId(2), Level::Low);
+    assert!(s.core().frame().is_none(), "held in reset by the idle net");
+    net.set(WireId(2), Level::High);
+    assert!(s.core().frame().is_some(), "released when the driver rises");
+}
+
+#[test]
 fn a_net_holding_pwdn_and_resetb_weakly_still_reaches_them() {
     // A machine's nets hold every sink weakly (`core::device`); a pin built in
     // `sink` and kept by nobody was dead before the first edge.

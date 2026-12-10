@@ -629,14 +629,32 @@ impl Device for Sensor {
                 sink: self.wires.sink(line::SDA, sources),
                 line: line::SDA,
             }),
-            PWDN_PIN | RESETB_PIN => Some(SinkPin {
-                sink: Arc::clone(&self.pins) as Arc<dyn WireSink>,
-                line: if port == PWDN_PIN {
-                    LINE_PWDN
-                } else {
-                    LINE_RESETB
-                },
-            }),
+            PWDN_PIN | RESETB_PIN => {
+                // A net starts low and delivers only a change, so a driver
+                // that comes up low — the K210 DVP's `cmos_cfg` reset bit is
+                // clear at power-on — says nothing. Asked for this sink, the
+                // pin is wired, and the part takes the level the net holds
+                // until something moves it: `resetb` low is held in reset,
+                // `pwdn` low is powered. Otherwise a restore, whose sweep
+                // does deliver the level, would find a different part from
+                // the one that was saved.
+                if port == RESETB_PIN {
+                    let mut s = self.core.state.lock();
+                    if !s.resetb_low {
+                        self.core.reset_registers(&mut s);
+                    }
+                    s.resetb_low = true;
+                    s.generation = s.generation.wrapping_add(1);
+                }
+                Some(SinkPin {
+                    sink: Arc::clone(&self.pins) as Arc<dyn WireSink>,
+                    line: if port == PWDN_PIN {
+                        LINE_PWDN
+                    } else {
+                        LINE_RESETB
+                    },
+                })
+            }
             _ => None,
         }
     }
