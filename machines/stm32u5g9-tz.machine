@@ -285,9 +285,11 @@ machine "stm32u5g9-tz" {
   # The GPU2D (RM0456 §45): its register block, storage only. The manual
   # documents no register and no command; nothing here draws.
   object gpu2d "st.gpu2d" { }
-  # The JPEG codec (RM0456 §46): the H7's block. Its input and output
-  # FIFO requests are GPDMA1 requests 124 and 125.
-  object jpeg "st.jpeg" { clock = hclk }
+  # The JPEG codec (RM0456 §46): the H7's block, but its input and output
+  # FIFO requests are GPDMA1 requests 124 and 125, gated by CR.IDMAEN and
+  # CR.ODMAEN as the H7's MDMA triggers are not (`stm32u5g9xx.h` has
+  # JPEG_CR_IDMAEN/ODMAEN, `stm32h747xx.h` does not): the "u5" variant.
+  object jpeg "st.jpeg" { clock = hclk, variant = "u5" }
   # SDMMC1 (RM0456 §31): the H7's host controller with the U5's linked-list
   # internal DMA, mastering the same bus as the core; its card is whatever
   # a host puts in `sd-slot`.

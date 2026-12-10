@@ -4,7 +4,8 @@
 //! FIFO threshold) moving the file a byte at a time into `JPEG_DIR` a word at
 //! a time in 32-byte buffers, channel 6 on request 19 (the output FIFO
 //! threshold) moving `JPEG_DOR` into memory, every channel register written
-//! as ST's HAL writes it, then `CONFR0.START`.
+//! as ST's HAL writes it, then `CONFR0.START`. The codec's `CR` is written
+//! without any DMA enable, which the H7's codec has none of (rsemu#234).
 //!
 //! The image is made here: a 32 × 16 4:2:0 baseline JPEG of flat blocks,
 //! with its own `DHT` (Annex K's DC tables, an AC table holding only `EOB`)
@@ -257,16 +258,15 @@ fn firmware(file_len: u32) -> Vec<u8> {
     let mut code = Vec::new();
     store(&mut code, RCC_AHB3ENR, (1 << 5) | 1); // JPGDECEN, MDMAEN
     // The codec: enabled, decoding with header processing, FIFOs flushed,
-    // flags cleared, EOC and HPD interrupts and both DMA requests on.
+    // flags cleared, EOC and HPD interrupts on: `CR = 0x61`, as the firmware
+    // of rsemu#234 writes it. There is no DMA enable to set — `CR` bits 12:7
+    // are reserved on the H7 (RM0399 §35.5.6) and the MDMA triggers follow
+    // the FIFO flags (§35.3.3).
     store(&mut code, JPEG + 0x30, 1);
     store(&mut code, JPEG + 0x04, (1 << 3) | (1 << 8));
     store(&mut code, JPEG + 0x30, 1 | (1 << 13) | (1 << 14));
     store(&mut code, JPEG + 0x38, 0x60);
-    store(
-        &mut code,
-        JPEG + 0x30,
-        1 | (1 << 5) | (1 << 6) | (1 << 11) | (1 << 12),
-    );
+    store(&mut code, JPEG + 0x30, 0x61);
     // TLEN 31 (32-byte buffers), PKE, buffer trigger, bufferable writes.
     let common = (31 << 18) | (1 << 25) | (1 << 31);
     // Channel 7: bytes from the file, incrementing, into DIR as words.
@@ -286,6 +286,9 @@ fn firmware(file_len: u32) -> Vec<u8> {
     record(&mut code, JPEG + 0x10, 20);
     record(&mut code, MDMA, 24); // GISR0
     record(&mut code, ch(6, 0x14), 28); // C6BNDTR
+    // A write of the F7/U5's IDMAEN/ODMAEN, which the H7 does not keep.
+    store(&mut code, JPEG + 0x30, 0x61 | (1 << 11) | (1 << 12));
+    record(&mut code, JPEG + 0x30, 32);
     code.push(0xe7fe); // b .
     image(&code)
 }
@@ -358,6 +361,7 @@ fn the_mdma_feeds_the_jpeg_codec_and_drains_its_mcus() {
         assert_eq!(rd(&m, OUT + 20), 0x2230, "{board}: CONFR4, 2x2 and NB 3");
         assert_eq!(rd(&m, OUT + 24), (1 << 6) | (1 << 7), "{board}: GISR0");
         assert_eq!(rd(&m, OUT + 28) & 0x1ffff, 0, "{board}: C6 BNDT spent");
+        assert_eq!(rd(&m, OUT + 32), 0x61, "{board}: CR bits 12:7 reserved");
 
         // Y0 Y1 Y2 Y3 Cb Cr, twice; each block flat at 128 + its level.
         for block in 0..12usize {

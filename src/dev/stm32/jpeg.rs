@@ -8,7 +8,7 @@
 //! | `0x08` | `CONFR2` | `NMCU`: MCUs in the image, less one |
 //! | `0x0c` | `CONFR3` | `XSIZE` |
 //! | `0x10`…`0x1c` | `CONFR4`…`CONFR7` | per component: `HD`, `HA`, `QT`, `NB`, `VSF`, `HSF` |
-//! | `0x30` | `CR` | `JCEN`, the six interrupt enables, `IDMAEN`/`ODMAEN`, the FIFO flushes `IFF`/`OFF` |
+//! | `0x30` | `CR` | `JCEN`, the six interrupt enables, the FIFO flushes `IFF`/`OFF`; `IDMAEN`/`ODMAEN` on the U5 |
 //! | `0x34` | `SR` | `IFTF`, `IFNFF`, `OFTF`, `OFNEF`, `EOCF`, `HPDF`, `COF` |
 //! | `0x38` | `CFR` | write one to clear `EOCF` and `HPDF` |
 //! | `0x40` | `DIR` | the input FIFO: four bytes of the stream a word, the first in bits 7:0 |
@@ -57,10 +57,24 @@
 //! `COF` falls with it. The interrupt `irq` is `SR & CR` over the six flag
 //! bits, which line up with their enables.
 //!
-//! The four FIFO flags and `EOCF` are also driven out as requests for the
-//! MDMA — `ift`, `ifnf`, `oft`, `ofne` and `eoc`, the MDMA's request lines 17
-//! to 21 (RM0399 §14's request mapping) — the input pair while `CR.IDMAEN` is set, the
-//! output pair while `CR.ODMAEN` is, all of them while `JCEN` is.
+//! The four FIFO flags and `EOCF` are also driven out as requests — `ift`,
+//! `ifnf`, `oft`, `ofne` and `eoc` — all of them while `JCEN` is set. What
+//! else gates them is the one difference between the two parts the class
+//! models, its `variant` property:
+//!
+//! * **`"h7"`**, the default: the lines are the MDMA triggers
+//!   `jpeg_ift_trg` … `jpeg_eoc_trg` (RM0399 §35.3.2, Table 297; MDMA
+//!   requests 17 to 21, §14.3.1 Table 106) and simply **follow the flags**.
+//!   §35.3.3: "The interrupt or MDMA trigger generation is independent of
+//!   the START bit", and the input flags are generated "regardless of the
+//!   state of the JPEG codec kernel"; there is no enable on the trigger
+//!   side — an MDMA channel whose `CTBR.TSEL` names the line is what takes
+//!   it. `CR` bits 15 and 12:7 are reserved (§35.5.6; `stm32h747xx.h` has
+//!   no `JPEG_CR_IDMAEN`): they read zero and a write to them is dropped.
+//! * **`"u5"`**: the U5F9/U5G9's block (RM0456 §46), whose FIFOs are GPDMA
+//!   requests, has `CR.IDMAEN` (bit 11) and `CR.ODMAEN` (bit 12) —
+//!   `stm32u5g9xx.h`'s `JPEG_CR_IDMAEN`/`ODMAEN` — and drives the input pair
+//!   only while `IDMAEN` is set, the output pair only while `ODMAEN` is.
 //!
 //! # A conversion takes time
 //!
@@ -103,9 +117,9 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
-use crate::core::device::{Device, DeviceClass, RealizeCtx, ResetKind, SinkPin};
+use crate::core::device::{Device, DeviceClass, PropertySpec, RealizeCtx, ResetKind, SinkPin};
 use crate::core::error::{BusError, Error, Result};
-use crate::core::props::Props;
+use crate::core::props::{Props, ValueKind};
 use crate::core::sched::{LazyHandle, LazyLink};
 use crate::core::space::{AccessConstraints, MemAttrs, MemOps, MemResult, Region, RegionRef};
 use crate::core::state::{ChunkReader, ChunkWriter, Sink, Source};
@@ -114,7 +128,7 @@ use crate::core::value::{Endian, Width};
 use crate::core::wire::{Level, WireId, WireSource};
 use crate::dev::stm32::gate::{self, ClockGate, Gated};
 use crate::machine::realize::{BindCtx, Instance};
-use crate::machine::validate::{ClassSchema, PortDir};
+use crate::machine::validate::{ClassSchema, PortDir, PropSchema};
 
 use decode::{Decoder, Phase, Step};
 
@@ -192,15 +206,44 @@ pub const CR_OFNEIE: u32 = 1 << 4;
 pub const CR_EOCIE: u32 = 1 << 5;
 /// `CR.HPDIE`.
 pub const CR_HPDIE: u32 = 1 << 6;
-/// `CR.IDMAEN`: the input requests are driven.
+/// `CR.IDMAEN` (U5 only; reserved on the H7): the input requests are driven.
 pub const CR_IDMAEN: u32 = 1 << 11;
-/// `CR.ODMAEN`: the output requests are driven.
+/// `CR.ODMAEN` (U5 only; reserved on the H7): the output requests are driven.
 pub const CR_ODMAEN: u32 = 1 << 12;
 /// `CR.IFF`: flush the input FIFO. Reads zero.
 pub const CR_IFF: u32 = 1 << 13;
 /// `CR.OFF`: flush the output FIFO. Reads zero.
 pub const CR_OFF: u32 = 1 << 14;
-const CR_MASK: u32 = CR_JCEN | 0x7e | CR_IDMAEN | CR_ODMAEN;
+
+/// Which part's codec an instance is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Variant {
+    /// RM0399 §35 / RM0433: the requests are MDMA triggers that follow the
+    /// flags; `CR` has no `IDMAEN`/`ODMAEN`.
+    H7,
+    /// RM0456 §46: `CR.IDMAEN`/`ODMAEN` gate the GPDMA requests.
+    U5,
+}
+
+impl Variant {
+    /// The name a machine file writes.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Variant::H7 => "h7",
+            Variant::U5 => "u5",
+        }
+    }
+
+    /// The bits of `CR` that hold what is written.
+    const fn cr_mask(self) -> u32 {
+        match self {
+            Variant::H7 => CR_JCEN | 0x7e,
+            Variant::U5 => CR_JCEN | 0x7e | CR_IDMAEN | CR_ODMAEN,
+        }
+    }
+}
 
 /// `SR.IFTF`.
 pub const SR_IFTF: u32 = 1 << 1;
@@ -344,11 +387,17 @@ impl State {
     }
 
     /// The levels of the six outputs, one bit each in [`OUTPUTS`] order.
-    fn levels(&self) -> u8 {
+    fn levels(&self, variant: Variant) -> u8 {
         let sr = self.sr();
         let en = self.cr & CR_JCEN != 0;
-        let idma = en && self.cr & CR_IDMAEN != 0;
-        let odma = en && self.cr & CR_ODMAEN != 0;
+        let (idma, odma) = match variant {
+            // The triggers follow the flags (RM0399 §35.3.3).
+            Variant::H7 => (en, en),
+            Variant::U5 => (
+                en && self.cr & CR_IDMAEN != 0,
+                en && self.cr & CR_ODMAEN != 0,
+            ),
+        };
         u8::from(sr & self.cr & 0x7e != 0)
             | (u8::from(idma && sr & SR_IFTF != 0) << 1)
             | (u8::from(idma && sr & SR_IFNFF != 0) << 2)
@@ -481,6 +530,8 @@ impl State {
 // ---------------------------------------------------------------------------
 
 struct Shared {
+    /// Which part: what gates the requests and which `CR` bits exist.
+    variant: Variant,
     state: Mutex<State>,
     /// The six outputs, at `WIRE` rank.
     outs: Mutex<[Option<WireSource>; 6]>,
@@ -495,6 +546,7 @@ struct Shared {
 impl fmt::Debug for Shared {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut s = f.debug_struct("Shared");
+        s.field("variant", &self.variant);
         match self.state.try_lock() {
             Some(state) => s.field("state", &*state).finish_non_exhaustive(),
             None => s.field("state", &"<in use>").finish_non_exhaustive(),
@@ -503,8 +555,9 @@ impl fmt::Debug for Shared {
 }
 
 impl Shared {
-    fn new() -> Shared {
+    fn new(variant: Variant) -> Shared {
         Shared {
+            variant,
             state: Mutex::with_rank(LockRank::DEVICE, State::reset(0)),
             outs: Mutex::with_rank(LockRank::WIRE, [const { None }; 6]),
             driven: AtomicU8::new(0),
@@ -563,7 +616,7 @@ impl Shared {
     fn refresh(&self, all: bool) {
         let outs = self.outs.lock().clone();
         if all {
-            let levels = self.state.lock().levels();
+            let levels = self.state.lock().levels(self.variant);
             self.driven.store(levels, Ordering::Relaxed);
             for (i, out) in outs.iter().enumerate() {
                 if let Some(out) = out {
@@ -572,7 +625,7 @@ impl Shared {
             }
         }
         loop {
-            let levels = self.state.lock().levels();
+            let levels = self.state.lock().levels(self.variant);
             let diff = levels ^ self.driven.load(Ordering::Relaxed);
             if diff == 0 {
                 return;
@@ -632,7 +685,7 @@ impl Shared {
             CONFR4..=0x1c => st.confr[(offset / 4) as usize] = value & 0xffff,
             CR => {
                 let was = st.cr;
-                st.cr = value & CR_MASK;
+                st.cr = value & self.variant.cr_mask();
                 if was & CR_JCEN != 0 && value & CR_JCEN == 0 {
                     // The core switched off: whatever it was doing stops,
                     // and both FIFOs empty.
@@ -814,16 +867,28 @@ impl Jpeg {
     ///
     /// # Errors
     ///
-    /// [`Error::Property`] if a property was given: the class takes none.
+    /// [`Error::Property`] if `variant` is not one of the names, or if a
+    /// property this class does not know was given.
     pub fn new(props: &Props) -> Result<Jpeg> {
-        props.reader().finish()?;
-        Ok(Jpeg::new_codec())
+        let mut r = props.reader();
+        let variant = match r.or_enum("variant", "h7", &["h7", "u5"])? {
+            "u5" => Variant::U5,
+            _ => Variant::H7,
+        };
+        r.finish()?;
+        Ok(Jpeg::with_variant(variant))
     }
 
-    /// Build one directly — the route a test takes.
+    /// Build an H7 codec directly — the route a test takes.
     #[must_use]
     pub fn new_codec() -> Jpeg {
-        let shared = Arc::new(Shared::new());
+        Jpeg::with_variant(Variant::H7)
+    }
+
+    /// Build one of `variant` directly.
+    #[must_use]
+    pub fn with_variant(variant: Variant) -> Jpeg {
+        let shared = Arc::new(Shared::new(variant));
         let region = Arc::new(Region::io(
             "jpeg",
             WINDOW,
@@ -832,6 +897,12 @@ impl Jpeg {
             }) as Arc<dyn MemOps>,
         ));
         Jpeg { shared, region }
+    }
+
+    /// Which part's codec this is.
+    #[must_use]
+    pub fn variant(&self) -> Variant {
+        self.shared.variant
     }
 
     /// Whether a conversion is under way (`SR.COF`).
@@ -886,7 +957,7 @@ impl Device for Jpeg {
         for v in &mut st.confr {
             *v = r.read_u32()?;
         }
-        st.cr = r.read_u32()? & CR_MASK;
+        st.cr = r.read_u32()? & self.shared.variant.cr_mask();
         st.eocf = r.read_bool()?;
         st.hpdf = r.read_bool()?;
         st.cof = r.read_bool()?;
@@ -992,7 +1063,13 @@ pub static CLASS: DeviceClass = DeviceClass {
     summary: "STM32H7 JPEG codec: T.81 baseline decoding into MCUs in the codec's YCbCr layout, \
               header parsing into CONFR1-7, both FIFOs with their interrupts and MDMA requests \
               (RM0399 §36); encoding is not modelled",
-    properties: &[],
+    properties: &[PropertySpec {
+        name: "variant",
+        kind: ValueKind::Str,
+        required: false,
+        summary: "which part's codec: \"h7\" (RM0399 §35, default: the MDMA triggers follow the \
+                  FIFO flags) or \"u5\" (RM0456 §46: CR.IDMAEN/ODMAEN gate the GPDMA requests)",
+    }],
     construct: |props| Ok(Box::new(Jpeg::new(props)?)),
 };
 
@@ -1017,7 +1094,10 @@ pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
 /// What the validator should know about `st.jpeg`.
 #[must_use]
 pub fn schema() -> ClassSchema {
-    let mut schema = ClassSchema::new(CLASS_NAME).region("").region("regs");
+    let mut schema = ClassSchema::new(CLASS_NAME)
+        .prop(PropSchema::new("variant", ValueKind::Str).values(&["h7", "u5"]))
+        .region("")
+        .region("regs");
     for pin in OUTPUTS {
         schema = schema.port(pin, PortDir::Out);
     }

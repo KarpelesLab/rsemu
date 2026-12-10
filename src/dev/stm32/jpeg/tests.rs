@@ -14,7 +14,7 @@ use super::*;
 
 use alloc::vec::Vec;
 
-use crate::core::props::Props;
+use crate::core::props::{Props, Value};
 use crate::core::registry::Registry;
 use crate::core::state::{MachineShape, Migrations, StateReader, StateWriter};
 use crate::core::sync::AtomicU32;
@@ -397,7 +397,11 @@ struct Rig {
 
 impl Rig {
     fn new() -> Rig {
-        let dev = Jpeg::new_codec();
+        Rig::with_variant(Variant::H7)
+    }
+
+    fn with_variant(variant: Variant) -> Rig {
+        let dev = Jpeg::with_variant(variant);
         let regs = Registers {
             shared: Arc::clone(&dev.shared),
         };
@@ -702,8 +706,53 @@ fn decoding_takes_time_from_the_clock() {
 }
 
 #[test]
-fn the_fifo_flags_drive_the_mdma_requests_only_when_enabled() {
+fn on_the_h7_the_mdma_triggers_follow_the_flags() {
+    // RM0399 §35.3.3: no enable on the trigger side; §35.5.6: CR bits 15
+    // and 12:7 are reserved.
     let rig = Rig::new();
+    assert!(!rig.pin(IFT_PIN), "no JCEN, no trigger");
+    rig.poke(CR, CR_JCEN | CR_EOCIE | CR_HPDIE);
+    assert!(rig.pin(IFT_PIN) && rig.pin(IFNF_PIN), "empty input FIFO");
+    assert!(!rig.pin(OFT_PIN) && !rig.pin(OFNE_PIN) && !rig.pin(EOC_PIN));
+    rig.poke(CR, 0xffff_ffff);
+    assert_eq!(rig.peek(CR), CR_JCEN | 0x7e, "the reserved bits read zero");
+    for i in 0..9 {
+        rig.poke(DIR, i);
+    }
+    assert!(
+        !rig.pin(IFT_PIN) && rig.pin(IFNF_PIN),
+        "above the threshold"
+    );
+    rig.poke(CR, 0);
+    assert!(!rig.pin(IFT_PIN) && !rig.pin(IFNF_PIN), "JCEN cleared");
+}
+
+#[test]
+fn on_the_h7_a_decode_drives_the_output_triggers_with_no_dma_enable() {
+    let img = image(8, 8, gray(), false, 0, 2);
+    let rig = Rig::new();
+    // What the firmware of #234 writes: JCEN | EOCIE | HPDIE, nothing else.
+    rig.arm(CR_EOCIE | CR_HPDIE);
+    for chunk in img.encode().chunks(4) {
+        let mut w = [0u8; 4];
+        w[..chunk.len()].copy_from_slice(chunk);
+        rig.poke(DIR, u32::from_le_bytes(w));
+    }
+    rig.tick(10_000);
+    assert!(rig.pin(OFT_PIN) && rig.pin(OFNE_PIN) && rig.pin(EOC_PIN));
+}
+
+#[test]
+fn the_class_takes_a_variant() {
+    let u5 = Jpeg::new(&Props::new().with("variant", Value::from("u5"))).unwrap();
+    assert_eq!(u5.variant(), Variant::U5);
+    assert_eq!(Jpeg::new(&Props::new()).unwrap().variant(), Variant::H7);
+    assert!(Jpeg::new(&Props::new().with("variant", Value::from("f7"))).is_err());
+}
+
+#[test]
+fn on_the_u5_the_fifo_flags_drive_the_requests_only_when_enabled() {
+    let rig = Rig::with_variant(Variant::U5);
     rig.poke(CR, CR_JCEN);
     let sr = rig.peek(SR);
     assert_eq!(sr & (SR_IFTF | SR_IFNFF), SR_IFTF | SR_IFNFF, "empty input");
