@@ -326,7 +326,11 @@
 //! * **The map.** TrustZone splits `KEYR`, `SR` and `CR` into non-secure and
 //!   secure copies (`NSKEYR`/`SECKEYR` at `+0x08`/`+0x0C`, `NSSR`/`SECSR` at
 //!   `+0x20`/`+0x24`, `NSCR`/`SECCR` at `+0x28`/`+0x2C`), `OPTR` moves to
-//!   `+0x40`, and the block runs to `PRIVBB2R4` at `+0xFC`. By default the
+//!   `+0x40`, and the block runs to `PRIVBB2R8` at `+0x10C`: the
+//!   block-based words are a bit per page, so a part with 256-page banks has
+//!   eight per bank (`SECBB1R1`–`R8` at `+0x80`, `SECBB2R1`–`R8` at `+0xA0`,
+//!   `PRIVBB1R1`–`R8` at `+0xD0`, `PRIVBB2R1`–`R8` at `+0xF0`) and one with
+//!   128 has four, the other four reserved (RM0456 §7.9). By default the
 //!   part is **`TZEN = 0`** — the option-byte default — so firmware drives
 //!   the `NS` registers, every secure-only register (`SECKEYR`, `SECSR`,
 //!   `SECCR`, `SECBBxRy`, `SECHDPCR`) reads as zero and ignores writes, and
@@ -414,11 +418,13 @@
 //! into the OTP is collected under `NSCR.PG` whatever its security (see "The
 //! U5 OTP area").
 //!
-//! Not modelled with `TZEN = 1`: the block-based `SECBBxRy` (they read zero
-//! and make no page Secure), the `HDP` area and `SECHDPCR`, the privilege
-//! rules of `PRIVCFGR`/`PRIVBBxRy`, the TZIC's `FLASH` and `FLASH_REG`
-//! illegal-access events, and the read side: a Non-secure read of a Secure
-//! page is served from the store as any other read is.
+//! The block-based `SECBBxRy` take Secure writes only and make each page
+//! whose bit is set Secure beside the watermark — for programming and
+//! erasing, as above. Not modelled with `TZEN = 1`: the `HDP` area and
+//! `SECHDPCR`, the privilege rules of `PRIVCFGR`/`PRIVBBxRy` (storage), the
+//! TZIC's `FLASH` and `FLASH_REG` illegal-access events, and the read side:
+//! a Non-secure read of a Secure page is served from the store as any other
+//! read is.
 //!
 //! # The C0
 //!
@@ -631,8 +637,14 @@ pub const IRQ_PIN: &str = "irq";
 pub const IRQ_S_PIN: &str = "irq-s";
 
 /// How many 32-bit words the widest layout occupies: the U5 map ends at
-/// `PRIVBB2R4` (`+0xFC`).
-const WORDS: usize = 0x40;
+/// `PRIVBB2R8` (`+0x10C`) on a part with 256-page banks.
+const WORDS: usize = 0x44;
+
+/// How many register words a U5, WB or C0 snapshot carries in its body:
+/// through `+0xFC`, where the U5 map ended before the 256-page parts' last
+/// four words. A U5 carries those four at the very end of its chunk
+/// ([`Flash::save`]), where a snapshot that predates them simply stops.
+const SAVED_WORDS: usize = 0x40;
 
 /// How many register words an F4 or L4 snapshot carries. The L4 map ends at
 /// `WRP2BR` (`+0x50`), and those snapshots were written as twenty-one words
@@ -858,7 +870,7 @@ impl Variant {
     /// How many register words a snapshot of this variant carries.
     fn saved_words(self) -> usize {
         if self.is_u5() || self.is_one_bank() {
-            WORDS
+            SAVED_WORDS
         } else {
             LEGACY_WORDS
         }
@@ -890,8 +902,10 @@ impl Variant {
             Variant::F4 => 0x1c,
             // Through `WRP2BR` at `+0x50` (RM0351 §3.7.17).
             Variant::L4 | Variant::L4Plus => 0x54,
-            // Through `PRIVBB2R4` at `+0xFC` (`FLASH_TypeDef`).
-            Variant::U5 => 0x100,
+            // Through `PRIVBB2R8` at `+0x10C` (`FLASH_TypeDef` in
+            // `stm32u5g9xx.h`); on a part with 128-page banks the last
+            // four words, like each bank's `R5`-`R8`, are reserved.
+            Variant::U5 => 0x110,
             // Through `SRRVR` at `+0x84` (`FLASH_TypeDef`, `stm32wb55xx.h`).
             Variant::Wb => 0x88,
             // Through `SECR` at `+0x80` (`FLASH_TypeDef`, `stm32c011xx.h`).
@@ -1059,14 +1073,14 @@ const U5_OEM1KEYR1: u64 = 0x70;
 const U5_OEM2KEYR2: u64 = 0x7c;
 /// U5: `FLASH_PRIVCFGR` — `SPRIV` and `NSPRIV`.
 const U5_PRIVCFGR: u64 = 0xc4;
+/// U5: `FLASH_SECBB1R1`, the first secure block-based word of bank 1.
+const U5_SECBB1R1: u64 = 0x80;
+/// U5: `FLASH_SECBB2R1`.
+const U5_SECBB2R1: u64 = 0xa0;
 /// U5: `FLASH_PRIVBB1R1`, the first privilege block-based word of bank 1.
 const U5_PRIVBB1R1: u64 = 0xd0;
-/// U5: `FLASH_PRIVBB1R4`.
-const U5_PRIVBB1R4: u64 = 0xdc;
 /// U5: `FLASH_PRIVBB2R1`.
 const U5_PRIVBB2R1: u64 = 0xf0;
-/// U5: `FLASH_PRIVBB2R4`.
-const U5_PRIVBB2R4: u64 = 0xfc;
 
 /// U5 `ACR`: `LATENCY[3:0]`, `PRFTEN`, `LPM`, `SLEEP_PD`. `PDREQ1`/`PDREQ2`
 /// are left out — the bank power-down is not modelled (see the module header).
@@ -3470,7 +3484,28 @@ impl Shared {
         let value = state.word(reg);
         let field = self.u5_page_field();
         let (strt, end) = (u64::from(value & field), u64::from((value >> 16) & field));
-        strt <= end && (strt..=end).contains(&page)
+        if strt <= end && (strt..=end).contains(&page) {
+            return true;
+        }
+        // "SECBBxRy ... page secure/non-secure attribution" (RM0456 §7.9): a
+        // bit per page, 32 pages a word, beside the watermark.
+        let bb = if reg == U5_SECWM1R1 {
+            U5_SECBB1R1
+        } else {
+            U5_SECBB2R1
+        };
+        state.word(bb + (page / 32) * 4) & (1 << (page % 32)) != 0
+    }
+
+    /// Which word of the block-based bank starting at `first` (`SECBB1R1`,
+    /// `SECBB2R1`, `PRIVBB1R1` or `PRIVBB2R1`) `offset` is: eight words on a
+    /// part with 256-page banks, four on one with 128 (RM0456 §7.9;
+    /// `FLASH_TypeDef` in `stm32u5g9xx.h` against `stm32u585xx.h`).
+    fn u5_bb_word(&self, offset: u64, first: u64) -> Option<u64> {
+        let words = if u5_wide(self.size) { 8 } else { 4 };
+        (first..first + 4 * words)
+            .contains(&offset)
+            .then(|| (offset - first) / 4)
     }
 
     /// Whether any page of `[offset, offset + len)` belongs to the other
@@ -3951,9 +3986,21 @@ impl Shared {
                     ((eccr & !(1 << 24)) | (value & (1 << 24))) & !(value & 0xc000_0000);
             }
             U5_PRIVCFGR => *state.word_mut(U5_PRIVCFGR) = value & 0b11,
-            U5_PRIVBB1R1..=U5_PRIVBB1R4 | U5_PRIVBB2R1..=U5_PRIVBB2R4 => {
+            _ if self.u5_bb_word(offset, U5_PRIVBB1R1).is_some()
+                || self.u5_bb_word(offset, U5_PRIVBB2R1).is_some() =>
+            {
                 // Storage: privilege is not enforced on the array here.
                 *state.word_mut(offset) = value;
+            }
+            _ if self.u5_bb_word(offset, U5_SECBB1R1).is_some()
+                || self.u5_bb_word(offset, U5_SECBB2R1).is_some() =>
+            {
+                // Secure writes only, on a `TZEN = 1` part (RAZ/WI on the
+                // other); each set bit makes its page Secure beside the
+                // watermark (`u5_page_secure`).
+                if secure {
+                    *state.word_mut(offset) = value;
+                }
             }
             U5_OPTR | U5_NSBOOTADD0R | U5_NSBOOTADD1R | U5_SECBOOTADD0R | U5_SECWM1R1
             | U5_SECWM1R2 | U5_WRP1AR | U5_WRP1BR | U5_SECWM2R1 | U5_SECWM2R2 | U5_WRP2AR
@@ -3962,10 +4009,11 @@ impl Shared {
             {
                 self.write_option_u5(state, offset, value);
             }
-            // `PDKEY2R`, `OPSR`, the OEM keys, the `SECBB` words and
-            // `SECHDPCR`: write-only with nothing behind them, read-only, or
-            // not modelled; and on a `TZEN = 0` part `SECKEYR`, `SECSR` and
-            // `SECCR`, which are RAZ/WI there.
+            // `PDKEY2R`, `OPSR`, the OEM keys and `SECHDPCR`: write-only
+            // with nothing behind them, read-only, or not modelled; on a
+            // `TZEN = 0` part `SECKEYR`, `SECSR` and `SECCR`, which are
+            // RAZ/WI there; and the block-based words a 128-page bank does
+            // not have (`R5`-`R8`).
             _ => {}
         }
         Ok(after)
@@ -5778,6 +5826,14 @@ impl Device for Flash {
             // still loads: it simply ends here, and the area is erased.
             w.write_bytes(&otp)?;
         }
+        if variant.is_u5() {
+            // `PRIVBB2R5`-`R8` (`+0x100`-`+0x10C`), past the body's words:
+            // a snapshot from before the map reached them ends at the OTP,
+            // and they load as their reset value, zero.
+            for &word in &state.words[SAVED_WORDS..] {
+                w.write_u32(word)?;
+            }
+        }
         Ok(())
         // The wire handles are the machine's wiring, not the chip's state.
     }
@@ -5873,6 +5929,11 @@ impl Device for Flash {
                 )));
             }
             otp.copy_from_slice(saved);
+        }
+        if variant.is_u5() && r.remaining() > 0 {
+            for word in &mut state.words[SAVED_WORDS..] {
+                *word = r.read_u32()?;
+            }
         }
 
         // `TZEN` is the board's, not the guest's: a snapshot of the other

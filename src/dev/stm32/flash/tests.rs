@@ -1906,8 +1906,8 @@ fn a_u5_comes_out_of_reset_locked_with_tzen_clear_and_rdp_level_0() {
     assert_eq!(flash.peek(U5_NSBOOTADD0R) & U5_BOOTADD_MASK, 0x0800_0000);
     assert_eq!(
         Device::region(&flash, "regs").map(|r| r.len()),
-        Some(0x100),
-        "FLASH_TypeDef runs to PRIVBB2R4 at +0xFC"
+        Some(0x110),
+        "FLASH_TypeDef runs to PRIVBB2R8 at +0x10C"
     );
     // A board cannot ask for TrustZone, and a U5 has no PCROP.
     let props = Props::new()
@@ -4174,4 +4174,130 @@ fn clock_hz_is_the_f4_s_alone_and_never_zero() {
             .with("clock-hz", Value::Uint(hz));
         assert!(Flash::new(&props).is_err(), "{variant} at {hz} Hz");
     }
+}
+
+// ---------------------------------------------------------------------------
+// The block-based words on a part with 256-page banks (RM0456 §7.9)
+// ---------------------------------------------------------------------------
+
+/// A 4 MiB U5G9 with `TZEN = 1`: 256 pages a bank, eight block-based words.
+fn u5g9_tz() -> Flash {
+    Flash::new(
+        &Props::new()
+            .with("variant", Value::Str(String::from("u5")))
+            .with("size", Value::Uint(4 * 1024 * 1024))
+            .with("tzen", Value::Bool(true)),
+    )
+    .expect("a 4 MiB TrustZone U5")
+}
+
+#[test]
+fn a_4_mib_part_decodes_eight_block_based_words_a_bank_and_a_2_mib_part_four() {
+    let wide = u5g9_tz();
+    let narrow = u5_tz();
+    // SECBB1R1-R8 at 0x80, SECBB2R1-R8 at 0xA0, PRIVBB1R1-R8 at 0xD0,
+    // PRIVBB2R1-R8 at 0xF0 (`FLASH_TypeDef`, stm32u5g9xx.h).
+    for first in [0x80u64, 0xa0, 0xd0, 0xf0] {
+        for i in 0..8u64 {
+            let offset = first + 4 * i;
+            let value = 0x5a00_0000 | offset as u32;
+            for flash in [&wide, &narrow] {
+                flash.poke_as(offset, value, S).unwrap();
+            }
+            assert_eq!(wide.peek(offset), value, "{offset:#x} on 4 MiB");
+            let expect = if i < 4 { value } else { 0 };
+            assert_eq!(narrow.peek(offset), expect, "{offset:#x} on 2 MiB");
+        }
+    }
+    assert_eq!(
+        Device::region(&wide, "regs").map(|r| r.len()),
+        Some(0x110),
+        "through PRIVBB2R8 at +0x10C"
+    );
+    // SECBB takes Secure writes only; PRIVBB anyone's.
+    wide.poke_as(0x84, 0, NS).unwrap();
+    assert_eq!(wide.peek(0x84), 0x5a00_0084);
+    wide.poke_as(0x10c, 0, NS).unwrap();
+    assert_eq!(wide.peek(0x10c), 0);
+    // On a TZEN = 0 part SECBB is RAZ/WI.
+    let plain = u5();
+    plain.poke_as(0x80, 1, S).unwrap();
+    assert_eq!(plain.peek(0x80), 0);
+}
+
+#[test]
+fn a_secbb_bit_makes_its_page_secure_beside_the_watermark() {
+    let flash = u5g9_tz();
+    split_bank1(&flash);
+    // Page 128 of bank 1: SECBB1R5 bit 0 (pages 128-159).
+    flash.poke_as(0x90, 1, S).unwrap();
+    unlock_as(&flash, U5_NSKEYR, NS);
+    flash.poke_as(U5_NSCR, CR_PG | CR_ERRIE, NS).unwrap();
+    flash
+        .store_as(128 * 0x2000, &0u32.to_le_bytes(), NS)
+        .unwrap();
+    assert_eq!(
+        flash.peek(U5_NSSR),
+        SR_WRPERR | SR_OPERR,
+        "page 128 is Secure"
+    );
+    clear_sr(&flash);
+    quad_as(&flash, 129 * 0x2000, [1, 2, 3, 4], NS);
+    settle(&flash);
+    assert_eq!(word(&flash, 129 * 0x2000), 1, "page 129 is not");
+}
+
+/// `flash`'s snapshot chunk, as raw bytes.
+fn raw_chunk(flash: &Flash) -> alloc::vec::Vec<u8> {
+    let mut shape = MachineShape::new();
+    shape.add_device("eflash", CLASS_NAME).unwrap();
+    let mut w = StateWriter::new(shape);
+    {
+        let mut chunk = w.chunk("eflash", CLASS_NAME, STATE_VERSION).unwrap();
+        Device::save(flash, &mut chunk).unwrap();
+    }
+    let bytes = w.to_vec().unwrap();
+    let reader = StateReader::new(&bytes).unwrap();
+    let chunk = reader
+        .load("eflash", CLASS_NAME, STATE_VERSION, &Migrations::new())
+        .unwrap();
+    let mut r = chunk.reader();
+    r.take(r.remaining()).unwrap().to_vec()
+}
+
+/// Load raw chunk bytes into `flash`.
+fn load_raw(flash: &Flash, raw: &[u8]) {
+    let mut shape = MachineShape::new();
+    shape.add_device("eflash", CLASS_NAME).unwrap();
+    let mut w = StateWriter::new(shape);
+    {
+        let mut chunk = w.chunk("eflash", CLASS_NAME, STATE_VERSION).unwrap();
+        chunk.write_all(raw).unwrap();
+    }
+    let bytes = w.to_vec().unwrap();
+    let reader = StateReader::new(&bytes).unwrap();
+    let chunk = reader
+        .load("eflash", CLASS_NAME, STATE_VERSION, &Migrations::new())
+        .unwrap();
+    Device::load(flash, &mut chunk.reader()).unwrap();
+}
+
+#[test]
+fn the_last_four_words_survive_a_snapshot_and_an_older_one_loads_them_as_zero() {
+    let saved = u5g9_tz();
+    saved.poke_as(0x108, 0x1234_5678, S).unwrap();
+    saved.poke_as(0xfc, 0x0bad_cafe, S).unwrap();
+    let raw = raw_chunk(&saved);
+    let restored = u5g9_tz();
+    load_raw(&restored, &raw);
+    assert_eq!(restored.peek(0x108), 0x1234_5678);
+    assert_eq!(restored.peek(0xfc), 0x0bad_cafe);
+    let words = |f: &Flash| f.shared.state.lock().words;
+    assert_eq!(words(&restored), words(&saved));
+
+    // What a build before the four words wrote: the same chunk, short of them.
+    let old = u5g9_tz();
+    load_raw(&old, &raw[..raw.len() - 16]);
+    assert_eq!(old.peek(0x108), 0, "PRIVBB2R7 at its reset value");
+    assert_eq!(old.peek(0xfc), 0x0bad_cafe);
 }
