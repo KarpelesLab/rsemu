@@ -535,10 +535,14 @@
 //!   a tick early, which no driver can tell from having serviced it.
 //! * `SSCGR`, `PLLI2SCFGR`, `PLLSAICFGR`, `DCKCFGR`, `CCIPR`, `CCIPR2` and
 //!   `CRRCR` read back and select nothing: their outputs have no consumer yet.
-//!   On a U5 the same is true of `CCIPR1`…`CCIPR3`, `SRDAMR`, `PLL2`/`PLL3`'s
-//!   configuration, `MSIK`, `HSI48` and `SHSI` — each answers its ready bit
-//!   and drives no output — and of `SECCFGR`/`PRIVCFGR`, which are storage
-//!   because the model runs with TrustZone off (`TZEN` = 0).
+//!   On a U5 the same is true of `CCIPR1`, `CCIPR2`, the rest of `CCIPR3`,
+//!   `SRDAMR`, `PLL2`/`PLL3`'s configuration, `HSI48` and `SHSI` — each
+//!   answers its ready bit and drives no output — and of
+//!   `SECCFGR`/`PRIVCFGR`, which are storage because the model runs with
+//!   TrustZone off (`TZEN` = 0). `CCIPR3`'s `LPTIM1SEL` and `LPTIM34SEL`
+//!   do select: [`ClockOutput::LPTIM1`] and [`ClockOutput::LPTIM34`], each
+//!   MSIK, the LSI, HSI16 or the LSE (RM0456 §11.8), for the `st.lptim`
+//!   instances a board hangs off `pclk3`.
 //! * **U5 reset values.** `CR`, `ICSCR1`…`ICSCR3`, the `PLLxDIVR` words and
 //!   `CSR` have their manual/HAL reset values; the `MSICALx`/`HSICAL` factory
 //!   trims read zero, and the `xxxENR`/`xxxSMENR` words reset to **zero** for
@@ -715,9 +719,17 @@ impl ClockOutput {
     /// `D3CCIPR.LPUART1SEL` picks, `PCLK4` out of reset. Zero on every other
     /// family.
     pub const LPUART1: ClockOutput = ClockOutput(15);
+    /// A U5's LPTIM1 kernel clock: what `CCIPR3.LPTIM1SEL` picks — MSIK, the
+    /// LSI, HSI16 or the LSE (RM0456 §11.8, `RCC_CCIPR3`). Zero on every other
+    /// family.
+    pub const LPTIM1: ClockOutput = ClockOutput(16);
+    /// A U5's LPTIM3/LPTIM4 kernel clock: what `CCIPR3.LPTIM34SEL` picks,
+    /// among the same four as [`ClockOutput::LPTIM1`]. Zero on every other
+    /// family.
+    pub const LPTIM34: ClockOutput = ClockOutput(17);
 
     /// How many outputs there are, which is the width of a [`Clocks`] table.
-    pub const COUNT: usize = 16;
+    pub const COUNT: usize = 18;
 
     /// The name this output is known by, for a diagnostic.
     #[must_use]
@@ -739,6 +751,8 @@ impl ClockOutput {
             ClockOutput::USART16 => "usart16clk",
             ClockOutput::USART234578 => "usart234578clk",
             ClockOutput::LPUART1 => "lpuart1clk",
+            ClockOutput::LPTIM1 => "lptim1clk",
+            ClockOutput::LPTIM34 => "lptim34clk",
             _ => return None,
         })
     }
@@ -773,6 +787,8 @@ pub const OUTPUT_TREE: &[(ClockOutput, &str)] = &[
     (ClockOutput::USART16, "usart16clk"),
     (ClockOutput::USART234578, "usart234578clk"),
     (ClockOutput::LPUART1, "lpuart1clk"),
+    (ClockOutput::LPTIM1, "lptim1clk"),
+    (ClockOutput::LPTIM34, "lptim34clk"),
     (ClockOutput::HCLK2, "hclk2"),
     (ClockOutput::HCLK4, "hclk4"),
     (ClockOutput::RTCCLK, "rtcclk"),
@@ -798,6 +814,10 @@ fn parent_output(out: ClockOutput) -> Option<ClockOutput> {
         ClockOutput::TIMCLK1 | ClockOutput::USART234578 => ClockOutput::PCLK1,
         ClockOutput::TIMCLK2 | ClockOutput::USART16 => ClockOutput::PCLK2,
         ClockOutput::LPUART1 => ClockOutput::PCLK4,
+        // A U5 LPTIM kernel clock is rated against the APB3 clock its
+        // registers are on, the H7 USARTs' deviation again: MSIK, the LSI,
+        // HSI16 and the LSE are then exact ratios of the HSE.
+        ClockOutput::LPTIM1 | ClockOutput::LPTIM34 => ClockOutput::PCLK3,
         _ => return None,
     })
 }
@@ -1828,6 +1848,8 @@ const U5_PLL1FRACR: u64 = 0x38;
 const U5_BDCR: u64 = 0xf0;
 /// `RCC_CSR`.
 const U5_CSR: u64 = 0xf4;
+/// U5 `RCC_CCIPR3`: the SmartRun domain's kernel-clock selectors.
+const U5_CCIPR3: u64 = 0xe8;
 
 static U5_ENABLE: &[Bank] = &[
     bank("ahb1en", 0x88),
@@ -3281,7 +3303,47 @@ impl Registers {
         out[usize::from(ClockOutput::PCLK3.0)] = pclk3;
         out[usize::from(ClockOutput::HCLK2.0)] = hclk2;
         out[usize::from(ClockOutput::HCLK4.0)] = hclk4;
+        if self.variant == Variant::U5 {
+            let ccipr3 = state.word(U5_CCIPR3);
+            out[usize::from(ClockOutput::LPTIM1.0)] = self.u5_lptim_kernel(state, ccipr3 >> 10);
+            out[usize::from(ClockOutput::LPTIM34.0)] = self.u5_lptim_kernel(state, ccipr3 >> 8);
+        }
         out
+    }
+
+    /// What a U5 LPTIM's kernel-clock selector picks: `sel` is
+    /// `CCIPR3.LPTIM1SEL[11:10]` or `LPTIM34SEL[9:8]` (bit positions from
+    /// `stm32u5g9xx.h`), which share one encoding (RM0456 §11.8,
+    /// `RCC_CCIPR3`): 00 MSIK, 01 the LSI, 10 HSI16, 11 the LSE.
+    ///
+    /// MSIK and HSI16 are taken at their programmed rates whether or not
+    /// `MSIKON`/`HSION` stand: a kernel clock request from the peripheral
+    /// starts either RC (RM0456 §11.4, the oscillators' peripheral clock
+    /// requests). The LSI and the LSE are taken only while ready — no
+    /// request starts a 32 kHz oscillator — and give zero otherwise.
+    fn u5_lptim_kernel(&self, state: &State, sel: u32) -> Rational {
+        match sel & 0x3 {
+            0 => self.u5_msik_hz(state),
+            1 => self.source_hz(state, Osc::Lsi),
+            2 => Rational::integer(self.freq.hsi),
+            _ => self.source_hz(state, Osc::Lse),
+        }
+    }
+
+    /// The U5's MSIK rate: `ICSCR1.MSIKRANGE[27:24]` while `MSIRGSEL` is set,
+    /// `CSR.MSIKSRANGE[11:8]` otherwise (RM0456 §11.8; positions from
+    /// `stm32u5g9xx.h`), on the MSIS's range table.
+    fn u5_msik_hz(&self, state: &State) -> Rational {
+        let icscr1 = state.word(U5_ICSCR1);
+        let range = if icscr1 & (1 << 23) != 0 {
+            icscr1 >> 24
+        } else {
+            state.word(U5_CSR) >> 8
+        };
+        let (num, den) = U5_MSI_RANGES[(range & 0xf) as usize];
+        Rational::integer(num)
+            .checked_scale(1, den)
+            .unwrap_or(Rational::integer(0))
     }
 
     /// An H7's tree below `SYSCLK`: the three domains' prescalers and the
@@ -4629,6 +4691,20 @@ pub static CLASS: DeviceClass = DeviceClass {
             required: false,
             summary: "the object whose clock domain is an H7's LPUART1 kernel clock, what \
                       D3CCIPR.LPUART1SEL selects; it must hang off `pclk4`",
+        },
+        PropertySpec {
+            name: "lptim1clk",
+            kind: ValueKind::Str,
+            required: false,
+            summary: "the object whose clock domain is a U5's LPTIM1 kernel clock, what \
+                      CCIPR3.LPTIM1SEL selects; it must hang off `pclk3`",
+        },
+        PropertySpec {
+            name: "lptim34clk",
+            kind: ValueKind::Str,
+            required: false,
+            summary: "the object whose clock domain is a U5's LPTIM3/LPTIM4 kernel clock, what \
+                      CCIPR3.LPTIM34SEL selects; it must hang off `pclk3`",
         },
         PropertySpec {
             name: "hclk2",

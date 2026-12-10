@@ -33,6 +33,7 @@
 //! | [`quadspi`] | `stm32.quadspi` | the H7's QUADSPI (RM0433 §23): its 32-byte FIFO, indirect and status-polling modes, and the memory-mapped window |
 //! | [`octospim`] | `st.octospim` | the L4+ OCTOSPI I/O manager: which controller drives which port's pins |
 //! | [`tim`] | `st.tim` | a TIM timer in its basic, general-purpose or advanced form |
+//! | [`lptim`] | `st.lptim` | the U5 low-power timer: the sixteen-bit counter on its kernel clock, compare, auto-reload, repetition and the write-completion flags (RM0456 §56) |
 //! | [`exti`] | `st.exti` | the external interrupt/event controller: what turns a pin edge into an NVIC request |
 //! | [`syscfg`] | `st.syscfg` | `MEMRMP`'s boot alias and `EXTICR`, the pin multiplexer that decides which port drives each EXTI line |
 //! | [`gtzc`] | `st.gtzc` | the U5 global TrustZone controller: TZSC, TZIC and MPCBB registers, and the firewall gates in front of the securable peripherals and SRAMs (RM0456 §5) |
@@ -190,6 +191,9 @@ pub mod exti;
 #[cfg(feature = "dev-stm32-tim")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-stm32-tim")))]
 pub mod tim;
+pub mod lptim;
+#[cfg(feature = "dev-stm32-tim")]
+#[cfg_attr(docsrs, doc(cfg(feature = "dev-stm32-tim")))]
 
 #[cfg(feature = "dev-stm32-exti")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-stm32-exti")))]
@@ -485,6 +489,8 @@ pub fn register_classes(registry: &mut crate::core::Registry) -> Result<()> {
     exti::register(registry)?;
     #[cfg(feature = "dev-stm32-exti")]
     syscfg::register(registry)?;
+    #[cfg(feature = "dev-stm32-tim")]
+    lptim::register(registry)?;
     #[cfg(feature = "dev-stm32-firewall")]
     firewall::register(registry)?;
     #[cfg(feature = "dev-stm32-gtzc")]
@@ -608,6 +614,8 @@ pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
     syscfg::bind(bindings)?;
     #[cfg(feature = "dev-stm32-firewall")]
     firewall::bind(bindings)?;
+    #[cfg(feature = "dev-stm32-tim")]
+    lptim::bind(bindings)?;
     #[cfg(feature = "dev-stm32-gtzc")]
     gtzc::bind(bindings)?;
     #[cfg(feature = "dev-stm32-gpdma")]
@@ -732,6 +740,8 @@ pub fn schemas() -> Vec<ClassSchema> {
     out.push(gtzc::schema());
     #[cfg(feature = "dev-stm32-gpdma")]
     out.push(gpdma::schema());
+    #[cfg(feature = "dev-stm32-tim")]
+    out.push(lptim::schema());
     #[cfg(feature = "dev-stm32-crc")]
     out.extend([crc::schema()]);
     #[cfg(feature = "dev-stm32-fmc")]

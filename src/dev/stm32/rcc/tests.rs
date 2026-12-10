@@ -1232,6 +1232,46 @@ fn a_u5_boots_on_the_4mhz_msis() {
 }
 
 #[test]
+fn the_u5_lptim_kernel_clocks_follow_ccipr3() {
+    const CCIPR3: u64 = 0xe8;
+    let rcc = u5::rcc();
+    let clocks = rcc.clocks();
+    // Out of reset both selectors are 00: MSIK, at 4 MHz.
+    assert_eq!(
+        clocks.rate(ClockOutput::LPTIM1),
+        Rational::integer(4_000_000)
+    );
+    assert_eq!(
+        clocks.rate(ClockOutput::LPTIM34),
+        Rational::integer(4_000_000)
+    );
+    // 0xA00: LPTIM1SEL = LPTIM34SEL = 10, HSI16 — whether or not HSION
+    // stands, since the kernel clock request starts it.
+    poke(&rcc, CCIPR3, 0xa00);
+    assert_eq!(
+        clocks.rate(ClockOutput::LPTIM1),
+        Rational::integer(16_000_000)
+    );
+    assert_eq!(
+        clocks.rate(ClockOutput::LPTIM34),
+        Rational::integer(16_000_000)
+    );
+    // LPTIM1SEL = 01, the LSI: nothing until LSIRDY. LPTIM34SEL = 11, the
+    // LSE: the same until LSERDY.
+    poke(&rcc, CCIPR3, 0x700);
+    assert!(clocks.rate(ClockOutput::LPTIM1).is_zero());
+    assert!(clocks.rate(ClockOutput::LPTIM34).is_zero());
+    // MSIK follows MSIKRANGE once MSIRGSEL is set: range 0 is 48 MHz.
+    poke(&rcc, CCIPR3, 0);
+    poke(&rcc, u5::ICSCR1, 1 << 23);
+    assert_eq!(
+        clocks.rate(ClockOutput::LPTIM1),
+        Rational::integer(48_000_000)
+    );
+    assert_eq!(ClockOutput::LPTIM34.name(), Some("lptim34clk"));
+}
+
+#[test]
 fn the_u5_msis_range_follows_msirgsel() {
     let rcc = u5::rcc();
     // With MSIRGSEL clear the range is `CSR.MSISSRANGE`; writing a new

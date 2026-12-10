@@ -2610,7 +2610,11 @@ dev-stm32-quadspi = ["bus-spi"]
 # output wire a board routes to a pin. Lazily advanced on its own clock domain,
 # so an update interrupt lands on the tick it is due on. Input capture, the
 # slave-mode controller, DMA and dead-time insertion are deliberately absent and
-# the module says so. Written from ST RM0090 §17-19. `no_std + alloc`, no
+# the module says so. Written from ST RM0090 §17-19. Also the STM32U5's
+# low-power timer, `st.lptim` (src/dev/stm32/lptim.rs): the sixteen-bit
+# counter on the kernel clock RCC_CCIPR3 selects, compare, auto-reload,
+# repetition and the ARROK/CMPxOK/REPOK/DIEROK write-completion flags, worked
+# out from time rather than ticked (RM0456 §56). `no_std + alloc`, no
 # `unsafe`, no dependencies.
 dev-stm32-tim = []
 
