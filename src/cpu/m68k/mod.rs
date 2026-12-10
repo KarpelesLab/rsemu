@@ -292,8 +292,9 @@
 //! are taken, so an instruction that completes never reaches it, and a core
 //! whose mask is empty behaves exactly as it did before the seam existed.
 //!
-//! A Linux/m68k user binary needs the 68020 instruction set — any of the
-//! `68020`, `68030` and `68040` models and their EC/LC packages — and, for
+//! A Linux/m68k user binary needs the 68020 instruction set and all 32
+//! address lines — the `68020`, `68030`, `68ec030`, `68040`, `68lc040` and
+//! `68ec040` models, but not the `68ec020`, which drives only 24 — and, for
 //! most binaries, floating point: an MC68881/MC68882 (`fpu`) on a 68020 or
 //! 68030, or a 68040's own unit. The 68000 and 68010 exit the same way, for
 //! a guest built for them.
