@@ -164,11 +164,14 @@ impl fmt::Debug for ResetLine {
 impl WireSink for ResetLine {
     fn set_level(&self, _src: WireId, _line: u32, level: Level) {
         let was = self.high.swap(level.is_high(), Ordering::AcqRel);
-        if level.is_high()
-            && !was
-            && let Some(machine) = self.machine.lock().as_ref()
-        {
-            machine.request();
+        if level.is_high() && !was {
+            // Cloned out so the request — which ends the executing turn
+            // under the scheduler's own leaf lock — runs with this one
+            // released, as every other reset source does.
+            let machine = self.machine.lock().clone();
+            if let Some(machine) = machine {
+                machine.request();
+            }
         }
     }
 }
