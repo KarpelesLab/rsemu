@@ -346,6 +346,13 @@ pub struct Optiga {
     wires: Arc<SlaveWires>,
     /// The bus to hook onto at realize time, if the machine named one.
     bus: Option<Arc<I2cBus>>,
+    /// Every `rst` and `vcc` sink handed out by `sink`.
+    ///
+    /// **A net holds its sinks weakly** (`core::device`), so a sink built in
+    /// `sink` and kept by nobody is dropped the moment it is handed over and
+    /// the wire delivers to nothing. This is the strong half, as `SlaveWires`
+    /// keeps one for SCL and SDA.
+    pins: Mutex<Vec<Arc<ResetPin>>>,
 }
 
 struct Shared {
@@ -636,7 +643,12 @@ impl Optiga {
             .map(|name| buses::attach(props, name))
             .transpose()?;
         let wires = Arc::new(SlaveWires::new(Arc::clone(&shared) as Arc<dyn I2cSlave>));
-        Ok(Optiga { shared, wires, bus })
+        Ok(Optiga {
+            shared,
+            wires,
+            bus,
+            pins: Mutex::with_rank(LockRank::WIRE, Vec::new()),
+        })
     }
 
     /// The address the part answers now (`BASE_ADDR` can move it).
@@ -1318,15 +1330,16 @@ impl Device for Optiga {
                 sink: self.wires.sink(line::SDA, sources),
                 line: line::SDA,
             }),
-            RST_PIN | VCC_PIN => Some(SinkPin {
-                sink: Arc::new(ResetPin {
+            RST_PIN | VCC_PIN => {
+                let pin = Arc::new(ResetPin {
                     shared: Arc::clone(&self.shared),
                     wires: Arc::clone(&self.wires),
                     supply: port == VCC_PIN,
                     inputs: FanIn::new(sources),
-                }),
-                line: 0,
-            }),
+                });
+                self.pins.lock().push(Arc::clone(&pin));
+                Some(SinkPin { sink: pin, line: 0 })
+            }
             _ => None,
         }
     }

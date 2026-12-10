@@ -20,6 +20,7 @@ use purecrypto::hash::{Digest, Hmac, Sha256};
 use crate::core::entropy::EntropyMeter;
 use crate::core::props::Media;
 use crate::core::state::{MachineShape, Migrations, StateReader, StateWriter};
+use crate::core::wire::Wire;
 
 // ---------------------------------------------------------------------------
 // A master, from the protocol specification
@@ -1734,6 +1735,37 @@ fn a_part_held_in_reset_acknowledges_nothing() {
     assert!(!acks(&bus));
     drive(&vcc, true);
     assert!(acks(&bus), "no startup time asked for: answers at once");
+}
+
+#[test]
+fn a_net_holding_the_reset_pins_weakly_still_reaches_them() {
+    // A machine's nets hold every sink weakly (`core::device`). When `sink`
+    // built the pin and kept nothing, the net's reference was dead before the
+    // first edge and neither pin ever moved (#232).
+    let (dev, bus) = plain();
+    let net = |name| {
+        let pin = dev.sink(name, &[PIN_SOURCE]).expect("the pin exists");
+        Wire::builder()
+            .source(PIN_SOURCE)
+            .sink_weak(Arc::downgrade(&pin.sink), pin.line)
+            .build()
+    };
+    let rst = net(RST_PIN);
+    let vcc = net(VCC_PIN);
+    // A net starts low and delivers only a change, so raise both first, as
+    // the realize sweep does.
+    rst.set(PIN_SOURCE, Level::High);
+    vcc.set(PIN_SOURCE, Level::High);
+    assert!(!dev.held_in_reset());
+    rst.set(PIN_SOURCE, Level::Low);
+    assert!(dev.held_in_reset());
+    assert!(!acks(&bus));
+    rst.set(PIN_SOURCE, Level::High);
+    assert!(!dev.held_in_reset());
+    vcc.set(PIN_SOURCE, Level::Low);
+    assert!(dev.held_in_reset());
+    vcc.set(PIN_SOURCE, Level::High);
+    assert!(acks(&bus));
 }
 
 #[test]
