@@ -962,6 +962,7 @@ impl SlaveCore {
             bits.shift = 0;
             bits.count = 0;
             bits.master_nacked = false;
+            slave.start_condition();
             // Nothing is driven: between bytes SDA is already released, and
             // pulling it low here would be indistinguishable from the START we
             // just saw.

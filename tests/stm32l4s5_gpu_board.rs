@@ -1102,6 +1102,8 @@ const GPU_CMD: u16 = 0x76;
 const GPU_REPLY: &[u8; 6] = b"1.3.3\0";
 /// Where the C011 keeps its reply, in flash.
 const GPU_REPLY_AT: u32 = c0::FLASH + 0x1c0;
+/// The C011 firmware's "not ready" padding, in flash.
+const GPU_NOT_READY: u32 = GPU_REPLY_AT + 0x10;
 /// The C011 counts STOPs here and keeps the last byte written to it at +4.
 const GPU_STOPS: u32 = c0::COUNTER;
 
@@ -1112,6 +1114,18 @@ const GPU_STOPS: u32 = c0::COUNTER;
 /// I2C slave clock stretching), so every byte of a transaction waits for
 /// this loop.
 fn gpu_slave_firmware() -> Vec<u8> {
+    gpu_slave_firmware_with(false)
+}
+
+/// [`gpu_slave_firmware`], or with `exec_on_stop` the way the Coldcard Q's
+/// GPU firmware answers a command (rsemu#233): the reply is not ready until
+/// the loop has served the write's `STOPF` and executed the command, and a
+/// read addressed before that gets [`GPU_NOT_READY`]'s `FF` padding. The
+/// loop still looks at `ADDR` first, so a read whose `ADDR` is already set
+/// when the loop first sees the write's `STOPF` is answered `FF`, which is
+/// what the firmware would answer on silicon had the C011 not run between
+/// the STOP and the read.
+fn gpu_slave_firmware_with(exec_on_stop: bool) -> Vec<u8> {
     let mut a = Asm::default();
     a.li(0, c0::RCC)
         .modify(0, c0i2c::RCC_APBENR1, 0, c0i2c::I2C1EN);
@@ -1119,7 +1133,7 @@ fn gpu_slave_firmware() -> Vec<u8> {
     a.put(0, c0i2c::OAR1, 1 << 15 | u32::from(GPU_ADDR) << 1);
     a.put(0, c0i2c::CR1, 1);
     a.li(3, GPU_STOPS).movs(1, 0).str(1, 3, 0);
-    a.li(6, GPU_REPLY_AT);
+    a.li(6, GPU_REPLY_AT).li(7, GPU_NOT_READY);
     a.label("g_loop").ldr(1, 0, c0i2c::ISR);
     a.movs(2, c0i2c::ADDR).tst(1, 2).bcc(NE, "g_addr");
     a.movs(2, c0i2c::RXNE).tst(1, 2).bcc(NE, "g_rxne");
@@ -1131,7 +1145,12 @@ fn gpu_slave_firmware() -> Vec<u8> {
     a.label("g_work").subs(5, 1).bcc(NE, "g_work");
     a.b("g_loop");
     // A new transaction: rewind the reply.
-    a.label("g_addr").li(6, GPU_REPLY_AT);
+    a.label("g_addr");
+    if exec_on_stop {
+        a.mov(6, 7);
+    } else {
+        a.li(6, GPU_REPLY_AT);
+    }
     a.movs(2, c0i2c::ADDR).str(2, 0, c0i2c::ICR).b("g_loop");
     a.label("g_rxne")
         .ldr(2, 0, c0i2c::RXDR)
@@ -1142,7 +1161,15 @@ fn gpu_slave_firmware() -> Vec<u8> {
     a.label("g_stopf")
         .movs(2, c0i2c::STOPF)
         .str(2, 0, c0i2c::ICR);
-    a.ldr(2, 3, 0).adds(2, 1).str(2, 3, 0).b("g_loop");
+    a.ldr(2, 3, 0).adds(2, 1).str(2, 3, 0);
+    if exec_on_stop {
+        // Execute what was written: the version command readies the reply,
+        // anything else (the read's own STOP) leaves it not ready.
+        a.li(7, GPU_NOT_READY).ldr(2, 3, 4).cmp_i(2, GPU_CMD);
+        a.bcc(NE, "g_loop");
+        a.li(7, GPU_REPLY_AT).movs(2, 0).str(2, 3, 4);
+    }
+    a.b("g_loop");
     a.label("g_nackf")
         .movs(2, c0i2c::NACKF)
         .str(2, 0, c0i2c::ICR);
@@ -1154,6 +1181,7 @@ fn gpu_slave_firmware() -> Vec<u8> {
     assert!(img.len() <= at, "the code runs into the reply");
     img.resize(at, 0xff);
     img.extend_from_slice(GPU_REPLY);
+    img.resize((GPU_NOT_READY - c0::FLASH) as usize + GPU_REPLY.len(), 0xff);
     img
 }
 
@@ -1177,6 +1205,13 @@ const SCL_PATIENCE: u16 = 255;
 /// [`FAILED`] there instead; `MARK + 4` counts the SCL releases that
 /// were seen.
 fn gpu_slave_host_firmware() -> Vec<u8> {
+    gpu_slave_host_firmware_with(0)
+}
+
+/// [`gpu_slave_host_firmware`] with `gap` turns of a delay loop (about a
+/// microsecond each at the L4S5's 4 MHz) between the write's STOP and the
+/// read's START: the time a driver spends between the two.
+fn gpu_slave_host_firmware_with(gap: u32) -> Vec<u8> {
     const SCL_SET: u32 = 1 << 6;
     const SCL_CLR: u32 = 1 << 22;
     const SDA_SET: u32 = 1 << 7;
@@ -1196,6 +1231,10 @@ fn gpu_slave_host_firmware() -> Vec<u8> {
     a.bl("i2c_start").movs(0, GPU_ADDR << 1).bl("i2c_tx");
     a.cmp_i(0, 0).bcc(NE, "nacked");
     a.movs(0, GPU_CMD).bl("i2c_tx").bl("i2c_stop");
+    if gap > 0 {
+        a.li(5, gap);
+        a.label("h_gap").subs(5, 1).bcc(NE, "h_gap");
+    }
     // Read the answer: ACK all but the last byte.
     a.bl("i2c_start").movs(0, GPU_ADDR << 1 | 1).bl("i2c_tx");
     a.cmp_i(0, 0).bcc(NE, "nacked");
@@ -1281,7 +1320,16 @@ fn gpu_slave_host_firmware() -> Vec<u8> {
 /// bytes it read, or how many SCL releases it saw before a stretch
 /// outlasted its patience.
 fn read_gpu_slave(quantum: Option<GlobalTime>) -> (Machine, Result<Vec<u8>, u64>) {
-    let (mut m, _lcd) = board_with(gpu_slave_host_firmware(), gpu_slave_firmware(), quantum);
+    run_gpu_slave(gpu_slave_host_firmware(), gpu_slave_firmware(), quantum)
+}
+
+/// Run `host` against `gpu` until the host finishes or fails.
+fn run_gpu_slave(
+    host: Vec<u8>,
+    gpu: Vec<u8>,
+    quantum: Option<GlobalTime>,
+) -> (Machine, Result<Vec<u8>, u64>) {
+    let (mut m, _lcd) = board_with(host, gpu, quantum);
     let mut elapsed = 0;
     while mark(&m) == 0 && elapsed < 20_000 {
         run_us(&mut m, 250);
@@ -1321,6 +1369,40 @@ fn a_bit_banged_read_of_the_c011s_polled_slave_survives_the_default_quantum() {
 #[test]
 fn a_bit_banged_read_of_the_c011s_polled_slave_at_a_fine_quantum() {
     let (_m, got) = read_gpu_slave(Some(GlobalTime::from_nanos(20_000)));
+    assert_eq!(got.as_deref(), Ok(&GPU_REPLY[..]));
+}
+
+/// The host's pause between the write's STOP and the read's START in the
+/// #233 case: about a hundred microseconds, the C011's loop many times over.
+const GPU_GAP_LOOPS: u32 = 100;
+
+/// rsemu#233: under the default quantum, a polled C011 that executes its
+/// command when it serves the write's `STOPF` has done so by the time the
+/// read that follows the STOP is addressed, as it has on silicon, where the
+/// C011 runs throughout the host's pause rather than at the end of its turn.
+#[test]
+fn a_read_after_a_stop_finds_the_command_the_c011_executed_on_stopf() {
+    let (m, got) = run_gpu_slave(
+        gpu_slave_host_firmware_with(GPU_GAP_LOOPS),
+        gpu_slave_firmware_with(true),
+        None,
+    );
+    assert_eq!(
+        got.as_deref(),
+        Ok(&GPU_REPLY[..]),
+        "the read was answered before the C011 served the write's STOPF"
+    );
+    assert_eq!(peek(&m, "gpu.mem", GPU_STOPS, Width::U32), 2, "two STOPs");
+}
+
+/// The same at a 20 us quantum, which is how an embedder worked around #233.
+#[test]
+fn a_read_after_a_stop_at_a_fine_quantum() {
+    let (_m, got) = run_gpu_slave(
+        gpu_slave_host_firmware_with(GPU_GAP_LOOPS),
+        gpu_slave_firmware_with(true),
+        Some(GlobalTime::from_nanos(20_000)),
+    );
     assert_eq!(got.as_deref(), Ok(&GPU_REPLY[..]));
 }
 

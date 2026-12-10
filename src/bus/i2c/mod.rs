@@ -461,6 +461,20 @@ pub trait I2cSlave: Send + Sync + fmt::Debug {
     /// A STOP, or a repeated START that went to another device.
     fn stop(&self);
 
+    /// SDA fell while SCL was high: a START or a repeated START (§3.1.4),
+    /// before any bit of the address that follows it.
+    ///
+    /// Only a wired front end ([`wires::SlaveWires`]) sees the condition
+    /// apart from its address, so only it calls this; a transactional bus
+    /// has one [`address`](I2cSlave::address) call for both. Nothing about
+    /// the transfer is decided here. It is for a model that has to act on
+    /// the instant the bus leaves idle: `i2c.bridge` brings the chip behind
+    /// it up to the host's present before the address can reach it.
+    ///
+    /// Called with the wire engine's lock held, as every other call from
+    /// the engine is. Defaults to nothing, which is every part.
+    fn start_condition(&self) {}
+
     /// Whether this device is holding SCL low (§3.1.9).
     ///
     /// Most parts cannot — "most target devices do not include an SCL driver so

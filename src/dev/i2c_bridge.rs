@@ -91,8 +91,19 @@
 //!   its chance to serve the byte. While the stretch lasts, the bridge's
 //!   poll bounds every round, so the two chips advance a poll at a time
 //!   until it ends.
+//! * **A START ends the host's turn too.** A stretch only brings the target
+//!   up to the instant its peripheral has already seen the event: a read
+//!   addressed after a STOP in the same host turn sets `ADDR` while the
+//!   target still stands at the previous transaction, and firmware that
+//!   executes a command when it serves `STOPF` finds `STOPF` and `ADDR`
+//!   together and answers before the command has run (rsemu#233). On
+//!   silicon the target runs throughout the host's pause between the two.
+//!   So the bridge also yields at every START condition
+//!   ([`I2cSlave::start_condition`]): the target executes up to the START
+//!   before the address that follows it is clocked in.
 //!
-//! What it costs is a round per stretch, and nothing between transactions.
+//! What it costs is a round per transaction and one per stretch, and
+//! nothing between transactions.
 //! A board can still ask for a finer interleaving of everything with a
 //! `quantum` statement in its machine file.
 //!
@@ -189,6 +200,17 @@ impl I2cSlave for Face {
 
     fn stop(&self) {
         self.bus.stop();
+    }
+
+    fn start_condition(&self) {
+        // End the host's turn at the START, so the chip behind the bridge
+        // executes everything up to here (a STOPF it has still to serve
+        // among it) before the address that follows can reach it (module
+        // docs, *Two chips*). Takes no lock of the scheduler's.
+        let handle = self.lazy.lock().clone();
+        if let Some(handle) = handle {
+            handle.yield_executing();
+        }
     }
 
     fn stretching(&self) -> bool {

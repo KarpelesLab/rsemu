@@ -32,7 +32,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::core::state::SliceSource;
-use crate::core::sync::{AtomicBool, LockRank, Mutex};
+use crate::core::sync::{AtomicBool, AtomicU32, LockRank, Mutex};
 use crate::core::wire::{Level, Wire, WireId, WireSource};
 
 // ---------------------------------------------------------------------------
@@ -66,6 +66,10 @@ struct Recorder {
     stretch: AtomicBool,
     /// Refuse every data byte, to exercise the NACK paths.
     refuse: bool,
+    /// START conditions seen apart from their address
+    /// ([`I2cSlave::start_condition`]); not in the log, which both link
+    /// models must fill identically.
+    starts: AtomicU32,
 }
 
 impl Recorder {
@@ -77,6 +81,7 @@ impl Recorder {
             replies: Mutex::with_rank(LockRank::LEAF, replies.to_vec()),
             stretch: AtomicBool::new(false),
             refuse: false,
+            starts: AtomicU32::new(0),
         })
     }
 
@@ -125,6 +130,11 @@ impl I2cSlave for Recorder {
 
     fn stop(&self) {
         self.log.lock().push(Call::Stop);
+    }
+
+    fn start_condition(&self) {
+        self.starts
+            .fetch_add(1, crate::core::sync::Ordering::Relaxed);
     }
 
     fn stretching(&self) -> bool {
@@ -624,6 +634,35 @@ fn a_ten_bit_address_takes_two_bytes_and_a_repeated_start_to_read() {
 // ---------------------------------------------------------------------------
 // The things only the wired model can express
 // ---------------------------------------------------------------------------
+
+#[test]
+fn a_wired_target_is_told_of_every_start_before_its_address() {
+    // §3.1.4: a START and a repeated START are the same condition, and the
+    // target engine sees each before the first address bit.
+    let addr = Address::Seven(0x65);
+    let slave = Recorder::new(addr, &[0x31]);
+    let harness = Harness::new(1, &[Arc::clone(&slave) as Arc<dyn I2cSlave>]);
+    let starts = || slave.starts.load(crate::core::sync::Ordering::Relaxed);
+
+    assert_eq!(harness.run(MasterOp::Start).0, MasterEvent::Started);
+    assert_eq!(starts(), 1);
+    assert!(slave.take_log().is_empty(), "no address yet");
+    harness.run(MasterOp::Write(addr.first_byte(Direction::Write)));
+    harness.run(MasterOp::Write(0x76));
+    harness.run(MasterOp::Stop);
+    assert_eq!(starts(), 1, "a STOP is not a START");
+    harness.run(MasterOp::Start);
+    harness.run(MasterOp::Write(addr.first_byte(Direction::Write)));
+    harness.run(MasterOp::Start);
+    assert_eq!(starts(), 3, "a repeated START counts too");
+    harness.run(MasterOp::Write(addr.first_byte(Direction::Read)));
+    assert_eq!(
+        harness.run(MasterOp::Read(Ack::Nack)).0,
+        MasterEvent::Read(0x31)
+    );
+    harness.run(MasterOp::Stop);
+    assert_eq!(starts(), 3);
+}
 
 #[test]
 fn a_slave_that_stretches_the_clock_stalls_a_wired_master() {

@@ -192,8 +192,15 @@ Three things it had to settle:
   (`LazyHandle::yield_executing`), so the target executes up to that instant
   and serves the byte before the host polls SCL again. Before that, a stretch
   lasted until the target's next turn — up to the 1 ms default quantum — and a
-  driver with a few hundred microseconds of patience lost the transaction. A
-  board can still ask for a finer interleaving everywhere with a `quantum =
+  driver with a few hundred microseconds of patience lost the transaction.
+  The bridge also ends the host's turn at every START condition
+  (`I2cSlave::start_condition`, #233): a stretch catches the target up only to
+  an event its peripheral has already latched, so a read addressed after a
+  STOP in the same host turn reached a target that had not yet served the
+  write's `STOPF`, and firmware that executes its command there answered the
+  read with its not-ready padding. Yielding at the START lets the target run
+  through the host's pause, as it does on silicon, before the address is
+  clocked in: one round per transaction. A board can still ask for a finer interleaving everywhere with a `quantum =
   20us` statement in its machine file.
 - **Time passes between a byte and its acknowledge.** A transactional read takes
   both at one instant; a bit-banged one takes nine clocks. `st.sysboot` used to
