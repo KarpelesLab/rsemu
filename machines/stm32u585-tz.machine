@@ -99,6 +99,11 @@ machine "stm32u585-tz" {
   object pclk3   "clock" { clock = hclk }
   object timclk1 "clock" { clock = pclk1 }
   object timclk2 "clock" { clock = pclk2 }
+  # The LPTIM kernel clocks, what RCC_CCIPR3.LPTIM1SEL and LPTIM34SEL
+  # pick (MSIK, LSI, HSI16, LSE; RM0456 §11.8). Out of reset both are
+  # MSIK at 4 MHz, which is PCLK3's rate; RCC re-rates them.
+  object lptim1clk  "clock" { clock = pclk3 }
+  object lptim34clk "clock" { clock = pclk3 }
   # RTCCLK, what RCC_BDCR.RTCSEL picks: LSE, LSI (or LSI / 128) or
   # HSE / 32 (RM0456 §11.4.14). RCC re-rates it and holds `rtcen` low until
   # RTCEN is set and that source runs, which out of a backup-domain
@@ -142,6 +147,7 @@ machine "stm32u585-tz" {
     sysclk  = "sysclk", hclk = "hclk"
     pclk1   = "pclk1", pclk2 = "pclk2", pclk3 = "pclk3"
     timclk1 = "timclk1", timclk2 = "timclk2"
+    lptim1clk = "lptim1clk", lptim34clk = "lptim34clk"
     rtcclk  = "rtcclk"
     # The reset controller: a cause resets the whole chip, not the core alone.
     system-reset = true
@@ -195,10 +201,20 @@ machine "stm32u585-tz" {
   object tim16 "st.tim" { clock = timclk2, variant = "general", layout = "u5", channels = 1 }
   object tim17 "st.tim" { clock = timclk2, variant = "general", layout = "u5", channels = 1 }
 
+  # LPTIM1, LPTIM3 and LPTIM4 (RM0456 §56), on APB3, each counting its
+  # kernel clock: LPTIM1 on its own, LPTIM3 and LPTIM4 sharing one.
+  object lptim1 "st.lptim" { clock = lptim1clk }
+  object lptim3 "st.lptim" { clock = lptim34clk }
+  object lptim4 "st.lptim" { clock = lptim34clk }
   object iwdg "st.iwdg" { clock = lsi, variant = "u5" }
   # WWDG_CFR.WDGTB is three bits at 13:11 on a U5 (two at 8:7 on an F4).
   object wwdg "st.wwdg" { clock = pclk1, wdgtb-shift = 11, wdgtb-width = 3 }
   object crc  "st.crc"  { variant = "u5" }
+  # RAMCFG (RM0456 §6): a register set per SRAM, whose erase clears the
+  # `ram` each link names.
+  object ramcfg "st.ramcfg" {
+    sram1 = sram1, sram2 = sram2, sram3 = sram3, sram4 = sram4, bkpsram = bkpsram
+  }
   # The RNG runs on HSI48. Its numbers come from `seed`, not from the host:
   # docs/platforms/stm32f407.md has why.
   object rng  "st.rng"  { clock = hse * 3, seed = seed, variant = "u5" }
@@ -273,16 +289,18 @@ machine "stm32u585-tz" {
     variant = "u5-gtzc1", tzen = true
     crc = crc, crs = crs, dcache1 = dcache1, dma2d = dma2d, fmc = fmc
     hash = hash, i2c1 = i2c1, i2c2 = i2c2, i2c4 = i2c4, icache = icache
-    iwdg = iwdg, otg = otgfs, pka = pka, rng = rng, saes = saes
-    sdmmc1 = sdmmc1, spi1 = spi1, spi2 = spi2, tim1 = tim1, tim15 = tim15
-    tim16 = tim16, tim17 = tim17, tim2 = tim2, tim3 = tim3, tim4 = tim4
-    tim5 = tim5, tim6 = tim6, tim7 = tim7, tim8 = tim8, uart4 = uart4
-    uart5 = uart5, usart1 = usart1, usart2 = usart2, usart3 = usart3
-    wwdg = wwdg, sram1 = sram1, sram2 = sram2, sram3 = sram3
+    iwdg = iwdg, otg = otgfs, pka = pka, ramcfg = ramcfg, rng = rng
+    saes = saes, sdmmc1 = sdmmc1, spi1 = spi1, spi2 = spi2, tim1 = tim1
+    tim15 = tim15, tim16 = tim16, tim17 = tim17, tim2 = tim2, tim3 = tim3
+    tim4 = tim4, tim5 = tim5, tim6 = tim6, tim7 = tim7, tim8 = tim8
+    uart4 = uart4, uart5 = uart5, usart1 = usart1, usart2 = usart2
+    usart3 = usart3, wwdg = wwdg, sram1 = sram1, sram2 = sram2
+    sram3 = sram3
   }
   object gtzc2 "st.gtzc" {
     variant = "u5-gtzc2", tzen = true
-    i2c3 = i2c3, lpuart1 = lpuart1, spi3 = spi3, sram4 = sram4
+    i2c3 = i2c3, lptim1 = lptim1, lptim3 = lptim3, lptim4 = lptim4
+    lpuart1 = lpuart1, spi3 = spi3, sram4 = sram4
   }
   # Both TZICs raise the one GTZC_IRQn.
   object gtzcirq "wire.or" { inputs = 2 }
@@ -356,10 +374,12 @@ machine "stm32u585-tz" {
   map mem apb2-base + 0x4800 + 0x10000000   size 0x3e4  = gtzc1.tim17
   map mem ahb1-base + 0x0000                size 0x1000 = gpdma1
   map mem ahb1-base + 0x0000 + 0x10000000   size 0x1000 = gpdma1
-  map mem ahb1-base + 0x2000                size 0x100  = eflash
-  map mem ahb1-base + 0x2000 + 0x10000000   size 0x100  = eflash
+  map mem ahb1-base + 0x2000                size 0x110  = eflash
+  map mem ahb1-base + 0x2000 + 0x10000000   size 0x110  = eflash
   map mem ahb1-base + 0x3000                size 0x18   = gtzc1.crc
   map mem ahb1-base + 0x3000 + 0x10000000   size 0x18   = gtzc1.crc
+  map mem ahb1-base + 0x6000                size 0x140  = gtzc1.ramcfg
+  map mem ahb1-base + 0x6000 + 0x10000000   size 0x140  = gtzc1.ramcfg
   map mem ahb1-base + 0xb000                size 0xc00  = gtzc1.dma2d
   map mem ahb1-base + 0xb000 + 0x10000000   size 0xc00  = gtzc1.dma2d
   map mem ahb1-base + 0x10400               size 0x30   = gtzc1.icache
@@ -409,6 +429,12 @@ machine "stm32u585-tz" {
   map mem apb3-base + 0x2400 + 0x10000000   size 0x34   = gtzc2.lpuart1
   map mem apb3-base + 0x2800                size 0x30   = gtzc2.i2c3
   map mem apb3-base + 0x2800 + 0x10000000   size 0x30   = gtzc2.i2c3
+  map mem apb3-base + 0x4400                size 0x38   = gtzc2.lptim1
+  map mem apb3-base + 0x4400 + 0x10000000   size 0x38   = gtzc2.lptim1
+  map mem apb3-base + 0x4800                size 0x38   = gtzc2.lptim3
+  map mem apb3-base + 0x4800 + 0x10000000   size 0x38   = gtzc2.lptim3
+  map mem apb3-base + 0x4c00                size 0x38   = gtzc2.lptim4
+  map mem apb3-base + 0x4c00 + 0x10000000   size 0x38   = gtzc2.lptim4
   map mem apb3-base + 0x7800                size 0x400  = rtc
   map mem apb3-base + 0x7800 + 0x10000000   size 0x400  = rtc
   map mem apb3-base + 0x7c00                size 0x400  = tamp
@@ -468,6 +494,7 @@ machine "stm32u585-tz" {
   wire uart4.irq     -> cpu.irq64   # UART4
   wire uart5.irq     -> cpu.irq65   # UART5
   wire lpuart1.irq   -> cpu.irq66   # LPUART1
+  wire lptim1.irq    -> cpu.irq67   # LPTIM1
   wire tim15.irq     -> cpu.irq69   # TIM15
   wire tim16.irq     -> cpu.irq70   # TIM16
   wire tim17.irq     -> cpu.irq71   # TIM17
@@ -488,10 +515,12 @@ machine "stm32u585-tz" {
   wire rng.irq       -> cpu.irq94   # RNG
   wire hash.irq      -> cpu.irq96   # HASH
   wire pka.irq       -> cpu.irq97   # PKA
+  wire lptim3.irq    -> cpu.irq98   # LPTIM3
   wire spi3.irq      -> cpu.irq99   # SPI3
   wire i2c4.er       -> cpu.irq100  # I2C4_ER
   wire i2c4.ev       -> cpu.irq101  # I2C4_EV
   wire icache.irq    -> cpu.irq107  # ICACHE
+  wire lptim4.irq    -> cpu.irq110  # LPTIM4
   wire dcache1.irq   -> cpu.irq111  # DCACHE1
   wire dma2d.irq     -> cpu.irq118  # DMA2D
   wire gtzc1.irq     -> gtzcirq.in0
@@ -603,6 +632,8 @@ machine "stm32u585-tz" {
   wire rcc.ahb1rst0  -> gpdma1.reset
   wire rcc.ahb1en12 -> crc.enable
   wire rcc.ahb1rst12 -> crc.reset
+  wire rcc.ahb1en17 -> ramcfg.enable
+  wire rcc.ahb1rst17 -> ramcfg.reset
   wire rcc.ahb1en18 -> dma2d.enable
   wire rcc.ahb1rst18 -> dma2d.reset
   wire rcc.ahb2en0  -> gpioa.enable
@@ -685,6 +716,12 @@ machine "stm32u585-tz" {
   wire rcc.apb3rst6  -> lpuart1.reset
   wire rcc.apb3en7  -> i2c3.enable
   wire rcc.apb3rst7  -> i2c3.reset
+  wire rcc.apb3en11 -> lptim1.enable
+  wire rcc.apb3rst11 -> lptim1.reset
+  wire rcc.apb3en12 -> lptim3.enable
+  wire rcc.apb3rst12 -> lptim3.reset
+  wire rcc.apb3en13 -> lptim4.enable
+  wire rcc.apb3rst13 -> lptim4.reset
   wire rcc.apb3en21 -> rtc.enable
   wire rcc.apb3en21 -> tamp.enable
   wire rcc.ahb2enb0  -> fmc.enable

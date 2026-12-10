@@ -58,9 +58,9 @@ GTZC1_GATED = {
     "spi2", "usart2", "usart3", "uart4", "uart5", "i2c1", "i2c2", "i2c4",
     "tim1", "spi1", "tim8", "usart1", "tim15", "tim16", "tim17", "crc",
     "icache", "dcache1", "otgfs", "hash", "rng", "saes", "pka", "fmc", "dma2d",
-    "sdmmc1", "crs",
+    "sdmmc1", "crs", "ramcfg",
 }
-GTZC2_GATED = {"spi3", "lpuart1", "i2c3"}
+GTZC2_GATED = {"spi3", "lpuart1", "i2c3", "lptim1", "lptim3", "lptim4"}
 
 # The U5G9's graphics blocks, behind GTZC1 too (RM0456 Table 4, the
 # U5Fx/5Gx column; `GTZC_CFGR2_LTDCUSB_Pos`, `_DSI_Pos`,
@@ -321,6 +321,11 @@ def body(name, p):
     w("  object pclk3   \"clock\" { clock = hclk }")
     w("  object timclk1 \"clock\" { clock = pclk1 }")
     w("  object timclk2 \"clock\" { clock = pclk2 }")
+    w("  # The LPTIM kernel clocks, what RCC_CCIPR3.LPTIM1SEL and LPTIM34SEL")
+    w("  # pick (MSIK, LSI, HSI16, LSE; RM0456 §11.8). Out of reset both are")
+    w("  # MSIK at 4 MHz, which is PCLK3's rate; RCC re-rates them.")
+    w("  object lptim1clk  \"clock\" { clock = pclk3 }")
+    w("  object lptim34clk \"clock\" { clock = pclk3 }")
     w("  # RTCCLK, what RCC_BDCR.RTCSEL picks: LSE, LSI (or LSI / 128) or")
     w("  # HSE / 32 (RM0456 §11.4.14). RCC re-rates it and holds `rtcen` low until")
     w("  # RTCEN is set and that source runs, which out of a backup-domain")
@@ -385,6 +390,7 @@ def body(name, p):
     w("    sysclk  = \"sysclk\", hclk = \"hclk\"")
     w("    pclk1   = \"pclk1\", pclk2 = \"pclk2\", pclk3 = \"pclk3\"")
     w("    timclk1 = \"timclk1\", timclk2 = \"timclk2\"")
+    w("    lptim1clk = \"lptim1clk\", lptim34clk = \"lptim34clk\"")
     w("    rtcclk  = \"rtcclk\"")
     w("    # The reset controller: a cause resets the whole chip, not the core alone.")
     w("    system-reset = true")
@@ -453,10 +459,22 @@ def body(name, p):
             s += f", width = {width}"
         w(s + " }")
     w("")
+    w("  # LPTIM1, LPTIM3 and LPTIM4 (RM0456 §56), on APB3, each counting its")
+    w("  # kernel clock: LPTIM1 on its own, LPTIM3 and LPTIM4 sharing one.")
+    w("  object lptim1 \"st.lptim\" { clock = lptim1clk }")
+    w("  object lptim3 \"st.lptim\" { clock = lptim34clk }")
+    w("  object lptim4 \"st.lptim\" { clock = lptim34clk }")
     w("  object iwdg \"st.iwdg\" { clock = lsi, variant = \"u5\" }")
     w("  # WWDG_CFR.WDGTB is three bits at 13:11 on a U5 (two at 8:7 on an F4).")
     w("  object wwdg \"st.wwdg\" { clock = pclk1, wdgtb-shift = 11, wdgtb-width = 3 }")
     w("  object crc  \"st.crc\"  { variant = \"u5\" }")
+    w("  # RAMCFG (RM0456 §6): a register set per SRAM, whose erase clears the")
+    w("  # `ram` each link names.")
+    w("  object ramcfg \"st.ramcfg\" {")
+    w("    sram1 = sram1, sram2 = sram2, sram3 = sram3, sram4 = sram4, bkpsram = bkpsram")
+    if g9:
+        w("    sram5 = sram5, sram6 = sram6")
+    w("  }")
     w("  # The RNG runs on HSI48. Its numbers come from `seed`, not from the host:")
     w("  # docs/platforms/stm32f407.md has why.")
     w("  object rng  \"st.rng\"  { clock = hse * 3, seed = seed, variant = \"u5\" }")
@@ -583,7 +601,14 @@ def body(name, p):
         w("  }")
         w("  object gtzc2 \"st.gtzc\" {")
         w("    variant = \"u5-gtzc2\", tzen = true")
-        w("    " + ", ".join(f"{n} = {n}" for n in sorted(GTZC2_GATED) + ["sram4"]))
+        line = "   "
+        for n in sorted(GTZC2_GATED) + ["sram4"]:
+            item = f" {n} = {n},"
+            if len(line) + len(item) > 76:
+                w(line.rstrip(","))
+                line = "   "
+            line += item
+        w(line.rstrip(","))
         w("  }")
         w("  # Both TZICs raise the one GTZC_IRQn.")
         w("  object gtzcirq \"wire.or\" { inputs = 2 }")
@@ -653,8 +678,11 @@ def body(name, p):
         ("apb2-base + 0x4400", "0x3e4", "tim16"),
         ("apb2-base + 0x4800", "0x3e4", "tim17"),
         ("ahb1-base + 0x0000", "0x1000", "gpdma1"),
-        ("ahb1-base + 0x2000", "0x100", "eflash"),
+        # Through PRIVBB2R8 (+0x10C), reserved below a 4 MiB part.
+        ("ahb1-base + 0x2000", "0x110", "eflash"),
         ("ahb1-base + 0x3000", "0x18", "crc"),
+        # Seven register sets on the U5Fx/5Gx, five (no SRAM5/SRAM6) below.
+        ("ahb1-base + 0x6000", "0x1c0" if g9 else "0x140", "ramcfg"),
         ("ahb1-base + 0xb000", "0xc00", "dma2d"),
     ]
     if g9:
@@ -685,6 +713,9 @@ def body(name, p):
         ("apb3-base + 0x2000", "0x50", "spi3"),
         ("apb3-base + 0x2400", "0x34", "lpuart1"),
         ("apb3-base + 0x2800", "0x30", "i2c3"),
+        ("apb3-base + 0x4400", "0x38", "lptim1"),
+        ("apb3-base + 0x4800", "0x38", "lptim3"),
+        ("apb3-base + 0x4c00", "0x38", "lptim4"),
         ("apb3-base + 0x7800", "0x400", "rtc"),
         ("apb3-base + 0x7c00", "0x400", "tamp"),
         ("ahb3-base + 0x0800", "0x98", "pwr"),
@@ -762,6 +793,9 @@ def body(name, p):
         ("uart4.irq", 64, "UART4"),
         ("uart5.irq", 65, "UART5"),
         ("lpuart1.irq", 66, "LPUART1"),
+        ("lptim1.irq", 67, "LPTIM1"),
+        ("lptim3.irq", 98, "LPTIM3"),
+        ("lptim4.irq", 110, "LPTIM4"),
         ("fmc.irq", 75, "FMC"),
         ("sdmmc1.irq", 78, "SDMMC1"),
         ("tim15.irq", 69, "TIM15"),
@@ -860,7 +894,13 @@ def body(name, p):
     w("  # header's RCC_xxxENR_yyyEN_Pos; RCC names the second register of a pair")
     w("  # with a `b` (AHB2ENR2 is `ahb2enb`, APB1ENR2 is `apb1enb`).")
     w("  # ---------------------------------------------------------------------")
-    gates = [("ahb3", 2, "pwr"), ("ahb1", 0, "gpdma1"), ("ahb1", 12, "crc"), ("ahb1", 18, "dma2d")]
+    gates = [
+        ("ahb3", 2, "pwr"),
+        ("ahb1", 0, "gpdma1"),
+        ("ahb1", 12, "crc"),
+        ("ahb1", 17, "ramcfg"),
+        ("ahb1", 18, "dma2d"),
+    ]
     gates += [("ahb2", i, f"gpio{c}") for i, c in enumerate(PORTS)]
     if p["hash"]:
         gates.append(("ahb2", 17, "hash"))
@@ -899,6 +939,9 @@ def body(name, p):
         ("apb3", 5, "spi3"),
         ("apb3", 6, "lpuart1"),
         ("apb3", 7, "i2c3"),
+        ("apb3", 11, "lptim1"),
+        ("apb3", 12, "lptim3"),
+        ("apb3", 13, "lptim4"),
         # RTCAPBEN clocks the RTC's and TAMP's APB; it has no reset bit.
         ("apb3", 21, "rtc"),
         ("apb3", 21, "tamp"),
