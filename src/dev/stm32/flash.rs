@@ -434,8 +434,10 @@
 //! one-bank shape below — `KEYR` `+0x08`, `SR` `+0x10` with `CFGBSY`, `CR`
 //! `+0x14`, `OPTR` `+0x20`, `PCROP` areas A and B, the double word with its
 //! all-zero exception, `EOP`/`OPERR` only under their enables, a wrong key
-//! as a bus error, `ACR.EMPTY` — without the second CPU, and with these
-//! differences:
+//! as a bus error, `ACR.EMPTY` (whose empty check runs at a power-on reset
+//! and at `OBL_LAUNCH` only, any other reset keeping what software wrote
+//! there: RM0490 §3.1.4, RM0434 §2.3) — without the second CPU, and with
+//! these differences:
 //!
 //! * **2 KiB pages**, at most 128 (16 on a 32 KiB C011), `CR.PNB[6:0]`.
 //! * **The CPU may mass-erase** (`MER1`), and it is aborted with `WRPERR`
@@ -4405,6 +4407,11 @@ impl Shared {
                 self.fail(state, SR_PGSERR);
             } else {
                 state.load_option_bytes(self.variant);
+                // The empty check is part of the option-byte load (RM0490
+                // §3.1.4, RM0434 §3.3.2), so it runs here; the system reset
+                // that follows keeps its answer, and so does a board on which
+                // nothing resets this device.
+                self.empty_check(state);
                 after.reset = true;
             }
         }
@@ -5715,18 +5722,36 @@ impl Device for Flash {
         Ok(())
     }
 
-    fn reset(&self, _kind: ResetKind) {
-        // Both kinds, and **the array survives both**: flash is non-volatile,
-        // which is the whole reason this is a device rather than a `ram`
-        // object. The option bytes are reloaded from storage, which is what
-        // makes `OPTSTRT` mean something.
+    fn reset(&self, kind: ResetKind) {
+        // Every kind, and **the array survives every kind**: flash is
+        // non-volatile, which is the whole reason this is a device rather
+        // than a `ram` object. The option bytes are reloaded from storage,
+        // which is what makes `OPTSTRT` mean something.
+        //
+        // `ACR.EMPTY` is the exception on the one-bank parts. The empty
+        // check runs only at option-byte loading — a power-on reset or
+        // `OBL_LAUNCH`, which runs it itself (`write_cr_wb`) — and "the
+        // system reset has no impact on this flag" (RM0490 Rev 6 §3.1.4;
+        // "It is not affected by the system reset", §4.7.1). RM0434 Rev 16
+        // §2.3 says the same of the WB: the flag "is updated only during the
+        // loading of option bytes", and "a power reset or setting the
+        // OBL_LAUNCH bit" is what clears it, and §3.4.2 counts the exit from
+        // Standby or Shutdown as such a power reset — `Wake` here, which
+        // reruns the check with `Cold`. Any other reset keeps what software
+        // last wrote there, which is how firmware asks to come back up in
+        // the bootloader (RM0490 Table 9, note 1).
         {
             let mut state = self.shared.state.lock();
             let tick = state.tick;
             let stored = state.stored;
+            let empty = state.word(ACR) & WB_ACR_EMPTY;
             *state = State::reset(self.shared.variant, stored);
             state.tick = tick;
-            self.shared.empty_check(&mut state);
+            if kind.is_power_on() {
+                self.shared.empty_check(&mut state);
+            } else if self.shared.variant.is_one_bank() {
+                *state.word_mut(ACR) |= empty;
+            }
             self.shared.republish(&state);
         }
         self.shared.refresh_irq();

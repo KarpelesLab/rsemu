@@ -96,7 +96,11 @@ protocol, AN2606 §5 for the C011's) — a device, not guest code.
   `nBOOT_SEL`, `nBOOT0`, `nBOOT1`, the BOOT0 pin (the `boot0` argument, or a
   wire to `sysboot.boot0`) and, for a part booting from main flash,
   `FLASH_ACR.EMPTY` — the empty check that sends a **blank part** to the
-  bootloader. It drives the answer onto `syscfg.mem-mode0`/`mem-mode1`, which
+  bootloader. The flash runs that check only at option-byte loading — a
+  power-on reset or `OBL_LAUNCH` — and a system reset (NRST, `SYSRESETREQ`)
+  keeps whatever software last wrote to `EMPTY` (RM0490 §3.1.4, §4.7.1), so
+  an application that sets it and resets comes back up in the bootloader.
+  It drives the answer onto `syscfg.mem-mode0`/`mem-mode1`, which
   is `CFGR1.MEM_MODE`'s reset value. With system memory at zero the core
   boots into two instructions of this crate's own (`WFI; B .-4`) and idles;
   an application that jumps into system memory starts the bootloader the

@@ -1070,6 +1070,143 @@ fn a_system_reset_on_one_board_leaves_a_board_built_from_the_same_options_alone(
 }
 
 // ---------------------------------------------------------------------------
+// Back into the bootloader through FLASH_ACR.EMPTY (#237)
+// ---------------------------------------------------------------------------
+
+/// `FLASH_ACR` and its `EMPTY` bit (RM0490 §4.7.1).
+const FLASH_ACR: u32 = 0x4002_2000;
+const ACR_EMPTY: u32 = 1 << 16;
+/// The system-memory reset vector: `st.sysboot`'s idle loop, Thumb.
+const ROM_RESET: u64 = 0x1fff_00c1;
+
+/// Counts the boot in [`BOOTS`] and sets `FLASH_ACR.EMPTY`; then, if
+/// [`TRIGGER`] is armed, asks for a system reset, and otherwise counts in
+/// [`COUNTER`] for ever. What firmware on these parts does to come back up in
+/// the ROM bootloader without touching the option bytes (RM0490 Table 9,
+/// note 1: "Boot forced to system memory when EMPTY flag ... is set").
+fn arm_bootloader_firmware() -> Vec<u8> {
+    let mut a = Asm::default();
+    a.label("reset");
+    a.li(4, BOOTS).ldr(1, 4, 0).adds(1, 1).str(1, 4, 0);
+    a.li(0, FLASH_ACR)
+        .ldr(1, 0, 0)
+        .li(2, ACR_EMPTY)
+        .orrs(1, 2)
+        .str(1, 0, 0);
+    a.li(0, TRIGGER)
+        .ldr(1, 0, 0)
+        .li(2, ARMED)
+        .cmp(1, 2)
+        .bcc(NE, "count");
+    a.li(0, AIRCR).li(1, SYSRESETREQ).str(1, 0, 0);
+    a.label("wait").b("wait");
+    a.label("count");
+    a.li(4, COUNTER).movs(1, 0).str(1, 4, 0);
+    a.label("loop");
+    a.ldr(1, 4, 0).adds(1, 1).str(1, 4, 0);
+    a.b("loop");
+    image(&a, &[], &[])
+}
+
+/// "The system reset has no impact on this flag" (RM0490 Rev 6 §3.1.4): an
+/// application that sets `FLASH_ACR.EMPTY` and resets with `SYSRESETREQ`
+/// comes back up in system memory, which `st.sysboot` decides on.
+#[test]
+fn software_sets_flash_empty_and_a_system_reset_boots_the_bootloader() {
+    let mut m = boot(arm_bootloader_firmware());
+    assert_eq!(
+        peek(&m, "mem", FLASH_ACR, Width::U32) & u64::from(ACR_EMPTY),
+        0,
+        "a programmed part"
+    );
+    assert_ne!(peek(&m, "mem", 0x4, Width::U32), ROM_RESET, "boots flash");
+    m.space("mem")
+        .expect("the memory space")
+        .write(
+            u64::from(TRIGGER),
+            Width::U32,
+            u64::from(ARMED),
+            MemAttrs::DEFAULT,
+        )
+        .expect("SRAM");
+    run_us(&mut m, 2_000);
+
+    // The core restarts on the pulse itself (`sysreset.out -> cpu.reset`), so
+    // the application may come round again before the whole-board reset at
+    // the quantum boundary latches the boot decision; once it has, the
+    // application never boots again.
+    assert!(m.requested_resets() >= 1, "the board was reset");
+    let boots = peek(&m, "mem", BOOTS, Width::U32);
+    run_us(&mut m, 2_000);
+    assert_eq!(
+        peek(&m, "mem", BOOTS, Width::U32),
+        boots,
+        "the application did not come back"
+    );
+    assert_eq!(
+        peek(&m, "mem", FLASH_ACR, Width::U32) & u64::from(ACR_EMPTY),
+        u64::from(ACR_EMPTY),
+        "EMPTY survived the system reset"
+    );
+    assert_eq!(
+        peek(&m, "mem", 0x4, Width::U32),
+        ROM_RESET,
+        "system memory is at zero"
+    );
+    assert_eq!(peek(&m, "mem", COUNTER, Width::U32), 0, "and never counted");
+
+    // A power-on reset reruns the empty check: the part is programmed, so
+    // the boot decision goes back to the main flash.
+    m.reset(rsemu::core::ResetKind::Cold);
+    assert_eq!(
+        peek(&m, "mem", FLASH_ACR, Width::U32) & u64::from(ACR_EMPTY),
+        0,
+        "the power-on empty check sees the application"
+    );
+    assert_eq!(
+        peek(&m, "mem", 0x4, Width::U32) & !1,
+        u64::from(CODE),
+        "the main flash is at zero"
+    );
+}
+
+/// The same through the NRST pad, as a host chip that reflashes this one
+/// does: the application sets `EMPTY`, the pad pulses, the bootloader runs.
+#[test]
+fn software_sets_flash_empty_and_an_nrst_pulse_boots_the_bootloader() {
+    let mut options = catalog::build_options().expect("the catalog agrees with itself");
+    options
+        .realize
+        .media
+        .insert("gpu-firmware", arm_bootloader_firmware());
+    let registry = catalog::registry().expect("a registry");
+    let mut m = nrst_board(&options, &registry);
+    run_us(&mut m, 1_000);
+    assert_eq!(peek(&m, "gpu.mem", BOOTS, Width::U32), 1);
+    assert_ne!(peek(&m, "gpu.mem", COUNTER, Width::U32), 0, "it runs");
+
+    // NRST low, then released.
+    ctl_write(&m, 0x14, 0);
+    ctl_write(&m, 0x04, 1 << 6);
+    ctl_write(&m, 0x00, 1 << 12);
+    run_us(&mut m, 200);
+    ctl_write(&m, 0x14, 1 << 6);
+    run_us(&mut m, 1_000);
+
+    assert_eq!(
+        peek(&m, "gpu.mem", FLASH_ACR, Width::U32) & u64::from(ACR_EMPTY),
+        u64::from(ACR_EMPTY),
+        "EMPTY survived the pin reset"
+    );
+    assert_eq!(peek(&m, "gpu.mem", 0x4, Width::U32), ROM_RESET);
+    assert_eq!(
+        peek(&m, "gpu.mem", BOOTS, Width::U32),
+        1,
+        "the application did not come back"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // The AHB-to-APB bridge (#217)
 // ---------------------------------------------------------------------------
 

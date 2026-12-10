@@ -2668,7 +2668,11 @@ fn a_wb_empty_check_follows_the_first_double_word_across_a_reset() {
     let flash = wb_open();
     assert_ne!(flash.peek(ACR) & WB_ACR_EMPTY, 0);
     flash.load_image(0, &0x2003_0000u32.to_le_bytes()).unwrap();
+    // A system reset is not an option-byte load (RM0434 §2.3): the flag
+    // stays until power-on.
     Device::reset(&flash, ResetKind::Warm);
+    assert_ne!(flash.peek(ACR) & WB_ACR_EMPTY, 0);
+    Device::reset(&flash, ResetKind::Cold);
     assert_eq!(flash.peek(ACR) & WB_ACR_EMPTY, 0);
     // Firmware may overwrite it.
     flash.poke(ACR, WB_ACR_RESET | WB_ACR_EMPTY | 3).unwrap();
@@ -3039,6 +3043,52 @@ fn a_c0_snapshot_round_trips_a_half_double_word_and_a_pending_erase() {
     assert_eq!(save(&restored), bytes);
     settle(&restored);
     assert_eq!(word(&restored, 5 * C0_PAGE), 0xffff_ffff, "the erase ran");
+}
+
+/// `ACR.EMPTY` "is not affected by the system reset ... The bit can be set
+/// and reset by software" and is "updated only at OBL" (RM0490 Rev 6
+/// §4.7.1, §3.1.4): a warm reset keeps what software wrote, and a power-on
+/// reset or `OBL_LAUNCH` reruns the check.
+#[test]
+fn a_c0_empty_flag_survives_a_system_reset_and_is_rechecked_at_option_byte_loading() {
+    let flash = c0();
+    flash.load_image(0, &0x2000_1800u32.to_le_bytes()).unwrap();
+    Device::reset(&flash, ResetKind::Cold);
+    assert_eq!(flash.peek(ACR) & WB_ACR_EMPTY, 0, "programmed");
+
+    // Software sets it, and a system reset keeps it.
+    flash.poke(ACR, C0_ACR_RESET | WB_ACR_EMPTY).unwrap();
+    Device::reset(&flash, ResetKind::Warm);
+    assert_eq!(flash.peek(ACR), C0_ACR_RESET | WB_ACR_EMPTY, "kept");
+    // So does a snapshot.
+    let bytes = save(&flash);
+    let restored = c0();
+    restore(&restored, &bytes);
+    assert_ne!(restored.peek(ACR) & WB_ACR_EMPTY, 0, "restored");
+    assert_eq!(save(&restored), bytes, "identical state");
+    // A power-on reset reruns the check.
+    Device::reset(&flash, ResetKind::Cold);
+    assert_eq!(flash.peek(ACR) & WB_ACR_EMPTY, 0, "rechecked at power-on");
+    // As does leaving Shutdown.
+    flash.poke(ACR, C0_ACR_RESET | WB_ACR_EMPTY).unwrap();
+    Device::reset(&flash, ResetKind::Wake);
+    assert_eq!(flash.peek(ACR) & WB_ACR_EMPTY, 0, "rechecked on wake");
+
+    // Software clears it on a blank part, and a system reset keeps that too.
+    let blank = c0();
+    assert_ne!(blank.peek(ACR) & WB_ACR_EMPTY, 0);
+    blank.poke(ACR, C0_ACR_RESET).unwrap();
+    Device::reset(&blank, ResetKind::Warm);
+    assert_eq!(blank.peek(ACR) & WB_ACR_EMPTY, 0, "a clear is kept");
+
+    // `OBL_LAUNCH` loads the option bytes, and the empty check with them.
+    unlock(&blank);
+    opt_unlock(&blank);
+    assert!(blank.poke(L4_CR, L4_CR_OBL_LAUNCH).unwrap(), "it resets");
+    assert_ne!(blank.peek(ACR) & WB_ACR_EMPTY, 0, "rechecked by OBL_LAUNCH");
+    // The system reset it generates keeps the loader's answer.
+    Device::reset(&blank, ResetKind::Warm);
+    assert_ne!(blank.peek(ACR) & WB_ACR_EMPTY, 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -4089,8 +4139,8 @@ fn the_port_skips_protected_pages_and_refuses_a_mass_erase_under_them() {
     flash.poke(L4_WRP1AR, 0x7f).unwrap();
     port.mass_erase().unwrap();
     assert!(flash.contents().iter().all(|&b| b == 0xff));
-    // And the empty check sees it at the next reset.
-    Device::reset(&flash, ResetKind::Warm);
+    // And the empty check sees it at the next option-byte load.
+    Device::reset(&flash, ResetKind::Cold);
     assert_ne!(port.register(ACR) & WB_ACR_EMPTY, 0);
 }
 
