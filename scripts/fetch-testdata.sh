@@ -2680,7 +2680,8 @@ build_usermode_guests() {
 
 	mkdir -p "$dest"
 	local pair target suffix guest name out built=0 targets=0
-	for pair in riscv64gc-unknown-linux-musl:riscv64 aarch64-unknown-linux-musl:aarch64; do
+	for pair in riscv64gc-unknown-linux-musl:riscv64 aarch64-unknown-linux-musl:aarch64 \
+		x86_64-unknown-linux-musl:x86_64; do
 		target="${pair%%:*}"
 		suffix="${pair##*:}"
 		if ! rustc --target "$target" --print target-libdir 2>/dev/null |
