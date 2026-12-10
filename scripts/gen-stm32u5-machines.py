@@ -253,9 +253,9 @@ def header_g9(name, p):
 #   `replace`s `dsi` with its `panel` named; the GFXMMU (`st.gfxmmu`,
 #   0x4002C000) and its four virtual buffers at 0x24000000; the GPU2D
 #   (`st.gpu2d`, 0x4002F000), registers only — RM0456 documents none of its
-#   commands; the DMA2D as on the U585; the JPEG codec (`st.jpeg`,
-#   0x4002A000), the H7's block, on GPDMA1 requests 124/125; DCACHE2
-#   (0x40031800), the GPU2D's data cache, as DCACHE1.
+#   commands; the DMA2D as on the U585 with the YCbCr input; the JPEG
+#   codec (`st.jpeg`, 0x4002A000), the H7's block, on GPDMA1 requests
+#   124/125; DCACHE2 (0x40031800), the GPU2D's data cache, as DCACHE1.
 # * **DBGMCU_IDCODE.DEV_ID** is 0x476 (RM0456 §75.12.4) and FLASH_SIZE
 #   reads 4096.
 # * **USB** is OTG_HS on this die; the model is the U585's OTG_FS core at
@@ -503,12 +503,19 @@ def body(name, p):
     w("  # bus as the core.")
     w(f"  object gpdma1 \"st.gpdma\" {{ clock = hclk, space = mem, tzen = {'true' if tz else 'false'} }}")
     w("  # DMA2D, the Chrom-ART accelerator (RM0456, its DMA2D chapter): a bus")
-    w("  # master on the same bus, a pixel access per HCLK cycle.")
+    if g9:
+        w("  # master on the same bus, a pixel access per HCLK cycle. The U585's")
+        w("  # block plus the H7's YCbCr foreground for the JPEG codec's output")
+        w("  # (`stm32u5g9xx.h` has `DMA2D_FGPFCCR_CSS`, `stm32u585xx.h` does not):")
+        w("  # the \"h7\" variant.")
+    else:
+        w("  # master on the same bus, a pixel access per HCLK cycle.")
     if tz:
         w("  # Not TrustZone-aware: GTZC1's TZSC says whether its accesses are")
         w("  # Secure and privileged (SECCFGR3/PRIVCFGR3 bit 5), through the link")
         w("  # below.")
-    w("  object dma2d \"st.dma2d\" { clock = hclk, space = mem, variant = \"u5\" }")
+    variant = "h7" if g9 else "u5"
+    w(f"  object dma2d \"st.dma2d\" {{ clock = hclk, space = mem, variant = \"{variant}\" }}")
     w("  # The FSMC (RM0456 §27): its registers at FMC_R_BASE and bank 1's four")
     w("  # sub-banks at 0x60000000, forwarded into `fmcbus`, the pins. Nothing is")
     w("  # soldered to them here; a board fragment maps a panel or an SRAM there.")

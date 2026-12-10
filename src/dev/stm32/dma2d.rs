@@ -18,9 +18,16 @@
 //!   of the F7's bits, a three-bit `CR.MODE` with the two fixed-colour
 //!   blending modes, `CR.LOM` (line offsets in bytes rather than pixels),
 //!   sixteen-bit line offsets, and `OPFCCR.SB`.
-//! * ST's CMSIS device headers `stm32f427xx.h` and `stm32u585xx.h` for every
-//!   register offset, bit position and field width, checked against the
-//!   manuals.
+//! * ST **RM0399** (STM32H745/755/747/757), the DMA2D chapter — the `"h7"`
+//!   variant: the U5's block plus the **YCbCr foreground** of §19.3.14
+//!   (`FGPFCCR.CM = 1011` and `CSS`, §19.5.8) and its configuration errors
+//!   (§19.3.13). The U5F9/U5G9's block is the same: `stm32u5g9xx.h` has
+//!   `DMA2D_FGPFCCR_CSS` where `stm32u585xx.h` does not.
+//! * ITU-T **T.871** (JFIF) §7 for the YCbCr-to-RGB coefficients, which the
+//!   manual does not give.
+//! * ST's CMSIS device headers `stm32f427xx.h`, `stm32u585xx.h`,
+//!   `stm32h747xx.h` and `stm32u5g9xx.h` for every register offset, bit
+//!   position and field width, checked against the manuals.
 //!
 //! **No emulator source of any licence was consulted, and no driver, HAL or
 //! LL source either** (`CLAUDE.md`, provenance). In particular this is not
@@ -52,7 +59,8 @@
 //! | `101` (U5) | blending, fixed background | FG | BG is `BGCOLR` with `BGPFCCR.ALPHA` |
 //!
 //! Every input colour mode of `xGPFCCR.CM` is converted: ARGB8888, RGB888,
-//! RGB565, ARGB1555, ARGB4444, L8, AL44, AL88, L4, A8 and A4. Every output
+//! RGB565, ARGB1555, ARGB4444, L8, AL44, AL88, L4, A8 and A4, and on the
+//! `"h7"` variant the foreground's YCbCr (below). Every output
 //! mode of `OPFCCR.CM` is produced: ARGB8888, RGB888, RGB565, ARGB1555 and
 //! ARGB4444.
 //!
@@ -79,6 +87,39 @@
 //!
 //! The output converter drops the low bits of each component — RM0090
 //! §11.3.7 — after `OPFCCR.AI` and `RBS`.
+//!
+//! ## YCbCr (the `"h7"` variant)
+//!
+//! RM0399 §19.3.14: with `FGPFCCR.CM = 1011` the foreground is the JPEG
+//! codec's output, eight-bit samples in 64-byte 8 × 8 blocks, grouped into
+//! MCUs as `FGPFCCR.CSS` says (Table 148):
+//!
+//! | `CSS` | sampling | MCU | blocks, in memory order |
+//! | --- | --- | --- | --- |
+//! | `00` | 4:4:4 | 8 × 8 | `Y Cb Cr` |
+//! | `01` | 4:2:2 | 16 × 8 | `Y1 Y2 Cb12 Cr12` |
+//! | `10` | 4:2:0 | 16 × 16 | `Y1 Y2 Y3 Y4 Cb1234 Cr1234` |
+//!
+//! The Y blocks of an MCU go left to right, then top to bottom; each block
+//! is in raster order; a chroma block covers the whole MCU, one sample for
+//! each two pixels across (4:2:2, 4:2:0) and each two lines down (4:2:0).
+//! The MCUs follow one another left to right along a row of the image
+//! `PL + LO` pixels wide — `LO` counted in pixels here, `LOM` or not — and
+//! the rows top to bottom, which is how the codec writes them.
+//!
+//! The conversion is JFIF's (T.871 §7: full-range BT.601),
+//!
+//! ```text
+//!   R = Y + 1.402 (Cr − 128)
+//!   G = Y − 0.344136 (Cb − 128) − 0.714136 (Cr − 128)
+//!   B = Y + 1.772 (Cb − 128)
+//! ```
+//!
+//! exactly, in integers: the coefficients are six-place decimals, so each
+//! component is worked out in millionths, rounded to the nearest integer
+//! (half up) and clamped to 0-255; no float is involved. The pixel's alpha is 0xFF, and then `AI`, `AM` and `RBS` apply
+//! as for any other mode. A pixel costs what any other foreground pixel
+//! does; its three byte reads are not counted apart.
 //!
 //! ## Blending, and the rounding chosen
 //!
@@ -149,10 +190,16 @@
 //! * the same of the background for the modes that read it;
 //! * for every mode but memory-to-memory: a reserved `OPFCCR.CM` or an `OMAR`
 //!   not aligned for it;
-//! * a reserved `MODE` (the U5's `110` and `111`).
+//! * a reserved `MODE` (the U5's `110` and `111`);
+//! * on the `"h7"` variant, a YCbCr foreground (RM0399 §19.3.13) in
+//!   memory-to-memory mode, with the reserved `CSS = 11`, or with `PL + LO`
+//!   not a multiple of the MCU's width: eight pixels for 4:4:4, sixteen for
+//!   4:2:2 and 4:2:0. YCbCr is the foreground's only: in `BGPFCCR`, or on
+//!   another variant, `1011` is a reserved mode like any other.
 //!
 //! And when `xGPFCCR.START` is written for a CLUT load whose `xGCMAR` is not
-//! word-aligned while `CCM` says ARGB8888. `CAEIF` rises when the CPU reads or
+//! word-aligned while `CCM` says ARGB8888, or — `"h7"` — for a CLUT load
+//! with `FGPFCCR.CM` YCbCr. `CAEIF` rises when the CPU reads or
 //! writes a CLUT while that CLUT is being loaded; the read returns zero and
 //! the write is lost.
 //!
@@ -194,9 +241,10 @@
 //!
 //! # Not modelled
 //!
-//! * **YCbCr input** (`CM = 1011` and `CSS` on the H7 and later F7s): a
-//!   reserved mode here, so a configuration error. An H743 board can use the
-//!   `"f7"` variant for everything else.
+//! * **YCbCr on the F7**: the F76x/F77x's block (RM0410) has it, but the
+//!   `"f7"` variant is RM0385's, where `1011` is reserved.
+//! * The part loads a YCbCr transfer's chroma blocks into the foreground
+//!   CLUT (§19.3.14); here the CLUT keeps what it held.
 //! * **`OPFCCR.SB`** (U5): stored and read back; the output bytes are not
 //!   swapped.
 //! * The AHB FIFOs and bursts: see the rate above.
@@ -352,6 +400,11 @@ const CM_AL88: u32 = 7;
 const CM_L4: u32 = 8;
 const CM_A8: u32 = 9;
 const CM_A4: u32 = 10;
+/// `1011`: YCbCr, the foreground only, on the `"h7"` variant (RM0399 §19.5.8).
+const CM_YCBCR: u32 = 11;
+
+/// `FGPFCCR.CSS`, bits 19:18: the chroma subsampling of a YCbCr foreground.
+const PFCCR_CSS_SHIFT: u32 = 18;
 
 /// Bits per pixel of each input colour mode, or `None` for a reserved code.
 const fn input_bpp(cm: u32) -> Option<u32> {
@@ -399,6 +452,8 @@ pub enum Variant {
     /// RM0456: the F7's plus `LOM`, the fixed-colour blends, sixteen-bit line
     /// offsets and `OPFCCR.SB`.
     U5,
+    /// RM0399 (and the U5F9/U5G9's): the U5's plus the YCbCr foreground.
+    H7,
 }
 
 impl Variant {
@@ -409,22 +464,36 @@ impl Variant {
             Variant::F4 => "f4",
             Variant::F7 => "f7",
             Variant::U5 => "u5",
+            Variant::H7 => "h7",
         }
+    }
+
+    /// Whether the block has the U5's additions: the three-bit `MODE`,
+    /// `LOM`, sixteen-bit offsets and `OPFCCR.SB`.
+    const fn has_u5(self) -> bool {
+        matches!(self, Variant::U5 | Variant::H7)
+    }
+
+    /// Whether the foreground takes YCbCr (RM0399 §19.3.14).
+    const fn has_ycbcr(self) -> bool {
+        matches!(self, Variant::H7)
     }
 
     /// The writable bits of `CR`.
     const fn cr_mask(self) -> u32 {
         match self {
             Variant::F4 | Variant::F7 => 0x0003_3f07,
-            Variant::U5 => 0x0007_3f47,
+            Variant::U5 | Variant::H7 => 0x0007_3f47,
         }
     }
 
-    /// The writable bits of `FGPFCCR`/`BGPFCCR`.
-    const fn pfccr_mask(self) -> u32 {
+    /// The writable bits of `FGPFCCR` (`fg`) or `BGPFCCR`: only the H7's
+    /// foreground has `CSS`.
+    const fn pfccr_mask(self, fg: bool) -> u32 {
         match self {
             Variant::F4 => 0xff03_ff3f,
-            Variant::F7 | Variant::U5 => 0xff33_ff3f,
+            Variant::H7 if fg => 0xff3f_ff3f,
+            Variant::F7 | Variant::U5 | Variant::H7 => 0xff33_ff3f,
         }
     }
 
@@ -433,7 +502,7 @@ impl Variant {
         match self {
             Variant::F4 => 0x0000_0007,
             Variant::F7 => 0x0030_0007,
-            Variant::U5 => 0x0030_0107,
+            Variant::U5 | Variant::H7 => 0x0030_0107,
         }
     }
 
@@ -441,7 +510,7 @@ impl Variant {
     const fn lo_mask(self) -> u32 {
         match self {
             Variant::F4 | Variant::F7 => 0x3fff,
-            Variant::U5 => 0xffff,
+            Variant::U5 | Variant::H7 => 0xffff,
         }
     }
 
@@ -450,7 +519,7 @@ impl Variant {
         match offset {
             CR => self.cr_mask(),
             FGOR | BGOR | OOR => self.lo_mask(),
-            FGPFCCR | BGPFCCR => self.pfccr_mask(),
+            FGPFCCR | BGPFCCR => self.pfccr_mask(offset == FGPFCCR),
             FGCOLR | BGCOLR => 0x00ff_ffff,
             OPFCCR => self.opfccr_mask(),
             NLR => 0x3fff_ffff,
@@ -514,6 +583,49 @@ struct Plane {
     offset: u32,
     /// `CR.LOM` (U5).
     lom: bool,
+    /// A YCbCr foreground's MCU shape, `None` for every other format.
+    mcu: Option<Mcu>,
+}
+
+/// The MCU of a YCbCr foreground (RM0399 §19.3.14, Table 148).
+#[derive(Debug, Clone, Copy)]
+struct Mcu {
+    /// `log2` of the pixels across and the lines down one chroma sample
+    /// covers: 0 or 1 each.
+    hs: u32,
+    vs: u32,
+}
+
+impl Mcu {
+    /// `FGPFCCR.CSS`, or `None` for the reserved `11`.
+    const fn from_css(css: u32) -> Option<Mcu> {
+        match css {
+            0 => Some(Mcu { hs: 0, vs: 0 }),
+            1 => Some(Mcu { hs: 1, vs: 0 }),
+            2 => Some(Mcu { hs: 1, vs: 1 }),
+            _ => None,
+        }
+    }
+
+    /// Pixels across.
+    const fn width(self) -> u32 {
+        8 << self.hs
+    }
+
+    /// Lines down.
+    const fn height(self) -> u32 {
+        8 << self.vs
+    }
+
+    /// Y blocks in an MCU.
+    const fn y_blocks(self) -> u32 {
+        1 << (self.hs + self.vs)
+    }
+
+    /// Bytes in an MCU: its Y blocks, a Cb and a Cr.
+    const fn bytes(self) -> u32 {
+        (self.y_blocks() + 2) * 64
+    }
 }
 
 impl Plane {
@@ -535,6 +647,55 @@ impl Plane {
         };
         (self.base.wrapping_add((bit >> 3) as u32), (bit & 7) as u32)
     }
+
+    /// The addresses of pixel `x` of line `y`'s Y, Cb and Cr samples in a
+    /// YCbCr plane of MCUs (see "YCbCr", in the module docs). `pl + offset`
+    /// is a multiple of the MCU's width, checked at `START`.
+    ///
+    /// Computed in 32 bits and wrapping, as `locate` is.
+    fn locate_ycbcr(&self, mcu: Mcu, pl: u32, y: u32, x: u32) -> [u32; 3] {
+        let per_row = pl.wrapping_add(self.offset) / mcu.width();
+        let (col, lx) = (x / mcu.width(), x % mcu.width());
+        let (row, ly) = (y / mcu.height(), y % mcu.height());
+        let at = self.base.wrapping_add(
+            row.wrapping_mul(per_row)
+                .wrapping_add(col)
+                .wrapping_mul(mcu.bytes()),
+        );
+        let block = (ly / 8) * (mcu.width() / 8) + lx / 8;
+        let luma = at.wrapping_add(block * 64 + (ly % 8) * 8 + lx % 8);
+        let chroma = at.wrapping_add(mcu.y_blocks() * 64 + (ly >> mcu.vs) * 8 + (lx >> mcu.hs));
+        [luma, chroma, chroma.wrapping_add(64)]
+    }
+}
+
+/// JFIF's YCbCr to RGB (ITU-T T.871 §7), exactly: the coefficients are
+/// six-place decimals, so each component is worked out in millionths, in
+/// integers, then rounded half up and clamped to 0-255. Returns `0xRRGGBB`.
+const fn ycbcr_to_rgb(y: u32, cb: u32, cr: u32) -> u32 {
+    // 1.402, 0.344136, 0.714136 and 1.772, in millionths.
+    const CR_R: i32 = 1_402_000;
+    const CB_G: i32 = 344_136;
+    const CR_G: i32 = 714_136;
+    const CB_B: i32 = 1_772_000;
+    const ONE: i32 = 1_000_000;
+    /// Millionths to the nearest integer, half up, clamped. At most
+    /// 255 · 10⁶ + 1.772 · 10⁶ · 128, well inside an `i32`.
+    const fn round(v: i32) -> u32 {
+        let v = (v + ONE / 2).div_euclid(ONE);
+        if v < 0 {
+            0
+        } else if v > 255 {
+            255
+        } else {
+            v as u32
+        }
+    }
+    let (y, cb, cr) = (y as i32 * ONE, cb as i32 - 128, cr as i32 - 128);
+    let r = round(y + CR_R * cr);
+    let g = round(y - CB_G * cb - CR_G * cr);
+    let b = round(y + CB_B * cb);
+    (r << 16) | (g << 8) | b
 }
 
 /// One layer's input pixel format converter.
@@ -621,6 +782,11 @@ impl Pfc {
             CM_L4 => self.lookup(clut, raw & 0xf),
             CM_A8 => (raw & 0xff, self.colr),
             CM_A4 => (widen(raw, 4), self.colr),
+            // `0xYYCbCr`, as `Shared::pixel` reads it; opaque (§19.3.14).
+            CM_YCBCR => (
+                0xff,
+                ycbcr_to_rgb((raw >> 16) & 0xff, (raw >> 8) & 0xff, raw & 0xff),
+            ),
             // Refused as a configuration error before a transfer can start.
             _ => (0, 0),
         };
@@ -897,7 +1063,7 @@ impl Shared {
 
     /// `CR.MODE`, or `None` for a code this variant calls reserved.
     fn mode(&self, cr: u32) -> Option<Mode> {
-        let code = (cr >> CR_MODE_SHIFT) & if self.variant == Variant::U5 { 7 } else { 3 };
+        let code = (cr >> CR_MODE_SHIFT) & if self.variant.has_u5() { 7 } else { 3 };
         match code {
             0 => Some(Mode::M2m),
             1 => Some(Mode::Pfc),
@@ -914,7 +1080,7 @@ impl Shared {
     fn job(&self, st: &State) -> Option<Job> {
         let cr = st.reg(CR);
         let mode = self.mode(cr)?;
-        let lom = self.variant == Variant::U5 && cr & CR_LOM != 0;
+        let lom = self.variant.has_u5() && cr & CR_LOM != 0;
         let nlr = st.reg(NLR);
         let (nl, pl) = (nlr & 0xffff, (nlr >> 16) & 0x3fff);
         if nl == 0 || pl == 0 {
@@ -938,9 +1104,29 @@ impl Shared {
                 bpp,
                 offset,
                 lom,
+                mcu: None,
             })
         };
-        let fg = if mode.reads_fg() {
+        let fg_ycbcr = self.variant.has_ycbcr() && st.reg(FGPFCCR) & 0xf == CM_YCBCR;
+        let fg = if mode.reads_fg() && fg_ycbcr {
+            // RM0399 §19.3.13: not in memory-to-memory mode, not the
+            // reserved `CSS`, and `PL + LO` a whole number of MCUs.
+            if mode == Mode::M2m {
+                return None;
+            }
+            let mcu = Mcu::from_css((st.reg(FGPFCCR) >> PFCCR_CSS_SHIFT) & 3)?;
+            let offset = st.reg(FGOR);
+            if !(pl + offset).is_multiple_of(mcu.width()) {
+                return None;
+            }
+            Plane {
+                base: st.reg(FGMAR),
+                bpp: 8,
+                offset,
+                lom: false,
+                mcu: Some(mcu),
+            }
+        } else if mode.reads_fg() {
             layer(FGPFCCR, FGMAR, FGOR)?
         } else {
             Plane::default()
@@ -966,6 +1152,7 @@ impl Shared {
             bpp: out_bpp,
             offset: st.reg(OOR),
             lom,
+            mcu: None,
         };
         let opfccr = st.reg(OPFCCR);
         let ocolr = match out_bpp {
@@ -1084,13 +1271,15 @@ impl Shared {
             return;
         }
         let layer = usize::from(offset == BGPFCCR);
-        let value = value & self.variant.pfccr_mask();
+        let value = value & self.variant.pfccr_mask(layer == 0);
         *st.reg_mut(offset) = value & !PFCCR_START;
         if value & PFCCR_START == 0 {
             return;
         }
-        // An ARGB8888 CLUT is read a word at a time and must be word-aligned.
-        if value & PFCCR_CCM == 0 && !st.reg(cmar_of(layer)).is_multiple_of(4) {
+        // An ARGB8888 CLUT is read a word at a time and must be word-aligned;
+        // a YCbCr foreground has the CLUT for its chroma (RM0399 §19.3.13).
+        let ycbcr = layer == 0 && self.variant.has_ycbcr() && value & 0xf == CM_YCBCR;
+        if ycbcr || (value & PFCCR_CCM == 0 && !st.reg(cmar_of(layer)).is_multiple_of(4)) {
             *st.reg_mut(ISR) |= ISR_CEIF;
             return;
         }
@@ -1372,6 +1561,14 @@ impl Shared {
         x: u32,
     ) -> MemResult {
         let read = |plane: &Plane| -> MemResult<u32> {
+            if let Some(mcu) = plane.mcu {
+                // `0xYYCbCr`, for `Pfc::convert`.
+                let mut v = 0;
+                for addr in plane.locate_ycbcr(mcu, job.pl, y, x) {
+                    v = (v << 8) | read_raw(bus, attrs, addr, 0, 8)?;
+                }
+                return Ok(v);
+            }
             let (addr, shift) = plane.locate(job.pl, y, x);
             read_raw(bus, attrs, addr, shift, plane.bpp)
         };
@@ -1629,9 +1826,10 @@ impl Dma2d {
     /// one this class does not know was given.
     pub fn new(props: &Props) -> Result<Dma2d> {
         let mut r = props.reader();
-        let variant = match r.or_enum("variant", "f4", &["f4", "f7", "u5"])? {
+        let variant = match r.or_enum("variant", "f4", &["f4", "f7", "u5", "h7"])? {
             "f7" => Variant::F7,
             "u5" => Variant::U5,
+            "h7" => Variant::H7,
             _ => Variant::F4,
         };
         r.finish()?;
@@ -1836,8 +2034,9 @@ pub static CLASS: DeviceClass = DeviceClass {
         name: "variant",
         kind: ValueKind::Str,
         required: false,
-        summary: "which family's block: \"f4\" (RM0090, default), \"f7\" (RM0385: AI, RBS) or \
-                  \"u5\" (RM0456: LOM, the fixed-colour blends)",
+        summary: "which family's block: \"f4\" (RM0090, default), \"f7\" (RM0385: AI, RBS), \
+                  \"u5\" (RM0456: LOM, the fixed-colour blends) or \"h7\" (RM0399: the U5's \
+                  plus the YCbCr foreground)",
     }],
     construct: |props| Ok(Box::new(Dma2d::new(props)?)),
 };
@@ -1864,7 +2063,7 @@ pub fn bind(bindings: &mut crate::machine::Bindings) -> Result<()> {
 #[must_use]
 pub fn schema() -> ClassSchema {
     let schema = ClassSchema::new(CLASS_NAME)
-        .prop(PropSchema::new("variant", ValueKind::Str).values(&["f4", "f7", "u5"]))
+        .prop(PropSchema::new("variant", ValueKind::Str).values(&["f4", "f7", "u5", "h7"]))
         .region("")
         .region("regs")
         .port(IRQ_PIN, PortDir::Out);

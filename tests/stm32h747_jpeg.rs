@@ -7,13 +7,16 @@
 //! as ST's HAL writes it, then `CONFR0.START`. The codec's `CR` is written
 //! without any DMA enable, which the H7's codec has none of (rsemu#234).
 //!
+//! Then the DMA2D turns the MCUs into RGB565 through its YCbCr foreground
+//! (rsemu#235), as the same firmware does next.
+//!
 //! The image is made here: a 32 × 16 4:2:0 baseline JPEG of flat blocks,
 //! with its own `DHT` (Annex K's DC tables, an AC table holding only `EOB`)
 //! and a `DQT` of eights, so every sample of a block is exactly 128 plus
 //! its DC level. The bytes are this test's own, written from ITU-T T.81.
 //!
 //! Every address and bit is `stm32h747xx.h`'s (cmsis-device-h7,
-//! Apache-2.0), checked against RM0399 §14 and §36. The Thumb-2 encodings
+//! Apache-2.0), checked against RM0399 §14, §19 and §35. The Thumb-2 encodings
 //! are those of `tests/stm32h747_board.rs`.
 
 #![cfg(feature = "machine-stm32h747")]
@@ -28,12 +31,15 @@ const MDMA: u32 = 0x5200_0000;
 const JPEG: u32 = 0x5200_3000;
 const JPEG_DIR: u32 = JPEG + 0x40;
 const JPEG_DOR: u32 = JPEG + 0x44;
+const DMA2D: u32 = 0x5200_1000;
 /// `NVIC_ISPR3`: external interrupts 96-127.
 const NVIC_ISPR3: u32 = 0xe000_e20c;
 /// Where the program leaves what it read, the file, and the decoded MCUs.
 const OUT: u32 = 0x2400_0000;
 const FILE: u32 = 0x2400_1000;
 const MCUS: u32 = 0x2400_4000;
+/// Where the DMA2D puts the image, RGB565.
+const RGB: u32 = 0x2400_6000;
 const STACK: u32 = 0x2002_0000;
 const ENTRY: u32 = 0x0800_0100;
 
@@ -77,6 +83,14 @@ fn poll_set(code: &mut Vec<u16>, addr: u32, bit: u16) {
     code.push(ldr_imm(6, 0, 0));
     code.push(((31 - bit) << 6) | (6 << 3) | 6);
     code.push(0xd5fc);
+}
+
+/// Spin while bit `bit` of `addr` is set: `lsls` it into N, `bmi` back.
+fn poll_clear(code: &mut Vec<u16>, addr: u32, bit: u16) {
+    mov32(code, 0, addr);
+    code.push(ldr_imm(6, 0, 0));
+    code.push(((31 - bit) << 6) | (6 << 3) | 6);
+    code.push(0xd4fc);
 }
 
 fn record(code: &mut Vec<u16>, addr: u32, off: u16) {
@@ -256,7 +270,7 @@ fn channel(
 
 fn firmware(file_len: u32) -> Vec<u8> {
     let mut code = Vec::new();
-    store(&mut code, RCC_AHB3ENR, (1 << 5) | 1); // JPGDECEN, MDMAEN
+    store(&mut code, RCC_AHB3ENR, (1 << 5) | (1 << 4) | 1); // JPGDECEN, DMA2DEN, MDMAEN
     // The codec: enabled, decoding with header processing, FIFOs flushed,
     // flags cleared, EOC and HPD interrupts on: `CR = 0x61`, as the firmware
     // of rsemu#234 writes it. There is no DMA enable to set — `CR` bits 12:7
@@ -289,6 +303,23 @@ fn firmware(file_len: u32) -> Vec<u8> {
     // A write of the F7/U5's IDMAEN/ODMAEN, which the H7 does not keep.
     store(&mut code, JPEG + 0x30, 0x61 | (1 << 11) | (1 << 12));
     record(&mut code, JPEG + 0x30, 32);
+    // The DMA2D turns the MCUs into RGB565, as the firmware of rsemu#235
+    // does: M2M_PFC, FGPFCCR = 0xFF09000B (YCbCr, CSS 4:2:0, AM 01, ALPHA
+    // 0xFF), OPFCCR RGB565, no offsets, polling CR.START.
+    for (off, value) in [
+        (0x0c, MCUS),        // FGMAR
+        (0x10, 0),           // FGOR
+        (0x1c, 0xff09_000b), // FGPFCCR
+        (0x34, 2),           // OPFCCR
+        (0x3c, RGB),         // OMAR
+        (0x40, 0),           // OOR
+        (0x44, (32 << 16) | 16),
+        (0x00, 0x0001_0001), // CR: M2M_PFC | START
+    ] {
+        store(&mut code, DMA2D + off, value);
+    }
+    poll_clear(&mut code, DMA2D, 0); // CR.START
+    record(&mut code, DMA2D + 0x04, 36); // ISR
     code.push(0xe7fe); // b .
     image(&code)
 }
@@ -323,6 +354,25 @@ fn load_file(m: &Machine, file: &[u8]) {
             )
             .expect("AXI SRAM");
     }
+}
+
+/// T.871 §7, worked in millionths: `(R, G, B)`.
+fn jfif(y: u8, cb: u8, cr: u8) -> (u32, u32, u32) {
+    let (y, cb, cr) = (
+        i64::from(y) * 1_000_000,
+        i64::from(cb) - 128,
+        i64::from(cr) - 128,
+    );
+    let round = |v: i64| ((v + 500_000).div_euclid(1_000_000)).clamp(0, 255) as u32;
+    (
+        round(y + 1_402_000 * cr),
+        round(y - 344_136 * cb - 714_136 * cr),
+        round(y + 1_772_000 * cb),
+    )
+}
+
+fn rgb565((r, g, b): (u32, u32, u32)) -> u32 {
+    ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3)
 }
 
 fn boards() -> Vec<&'static str> {
@@ -377,6 +427,25 @@ fn the_mdma_feeds_the_jpeg_codec_and_drains_its_mcus() {
             }
         }
         assert_eq!(rd(&m, MCUS + OUT_BYTES), 0, "{board}: and nothing past");
+
+        // The DMA2D's RGB565, pixel for pixel against T.871 §7 applied to
+        // the samples the codec wrote — wherever in its MCU each one is.
+        // TCIF, and neither CEIF nor TEIF (TWIF too: LWR is left at zero).
+        assert_eq!(rd(&m, OUT + 36) & 0x23, 0x02, "{board}: DMA2D ISR");
+        let byte = |addr: u32| (rd(&m, addr & !3) >> (8 * (addr & 3))) as u8;
+        for y in 0..16u32 {
+            for x in 0..32u32 {
+                let mcu = MCUS + (x / 16) * 384;
+                let (lx, ly) = (x % 16, y);
+                let block = (ly / 8) * 2 + lx / 8;
+                let luma = byte(mcu + block * 64 + (ly % 8) * 8 + lx % 8);
+                let c = mcu + 256 + (ly / 2) * 8 + lx / 2;
+                let want = rgb565(jfif(luma, byte(c), byte(c + 64)));
+                let at = RGB + 2 * (y * 32 + x);
+                let got = (rd(&m, at & !3) >> (8 * (at & 3))) & 0xffff;
+                assert_eq!(got, want, "{board}: pixel ({x}, {y})");
+            }
+        }
     }
 }
 

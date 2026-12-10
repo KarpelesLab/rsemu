@@ -919,6 +919,287 @@ fn the_u5_blends_over_a_fixed_foreground() {
 }
 
 // ---------------------------------------------------------------------------
+// the H7's YCbCr foreground (RM0399 §19.3.13, §19.3.14)
+// ---------------------------------------------------------------------------
+
+/// `FGPFCCR.CSS`.
+const CSS_444: u32 = 0 << 18;
+const CSS_422: u32 = 1 << 18;
+const CSS_420: u32 = 2 << 18;
+
+/// Lay a `width` × `height` image out as the JPEG codec does, in MCUs of
+/// Table 148's block order: each MCU's Y blocks left to right then top to
+/// bottom, then its Cb block and its Cr block, the MCUs in raster order.
+/// `luma(x, y)` is a pixel's Y; `chroma(mcu, cx, cy)` an MCU's chroma
+/// sample `(cb, cr)`.
+fn mcu_image(
+    css: u32,
+    width: u32,
+    height: u32,
+    luma: impl Fn(u32, u32) -> u8,
+    chroma: impl Fn(u32, u32, u32) -> (u8, u8),
+) -> Vec<u8> {
+    let (mw, mh) = match css {
+        CSS_444 => (8, 8),
+        CSS_422 => (16, 8),
+        _ => (16, 16),
+    };
+    let mut out = Vec::new();
+    for mrow in 0..height / mh {
+        for mcol in 0..width / mw {
+            for by in 0..mh / 8 {
+                for bx in 0..mw / 8 {
+                    for i in 0..64 {
+                        out.push(luma(mcol * mw + bx * 8 + i % 8, mrow * mh + by * 8 + i / 8));
+                    }
+                }
+            }
+            let mcu = mrow * (width / mw) + mcol;
+            for cr in [false, true] {
+                for i in 0..64 {
+                    let (b, r) = chroma(mcu, i % 8, i / 8);
+                    out.push(if cr { r } else { b });
+                }
+            }
+        }
+    }
+    out
+}
+
+/// An H7 rig with `image` at `SRC`, set to convert it (`pl` × `nl`) into
+/// `out_cm` at `DST`.
+fn ycbcr_rig(image: &[u8], fgpfccr: u32, out_cm: u32, pl: u32, nl: u32) -> Rig {
+    let rig = Rig::new(Variant::H7);
+    for (i, &b) in image.iter().enumerate() {
+        rig.put(SRC + i as u32, Width::U8, u64::from(b));
+    }
+    rig.poke(FGPFCCR, fgpfccr);
+    rig.poke(FGMAR, SRC);
+    rig.poke(OPFCCR, out_cm);
+    rig.poke(OMAR, DST);
+    rig.poke(NLR, nlr(pl, nl));
+    rig
+}
+
+#[test]
+fn the_h7_converts_an_mcu_ordered_420_foreground_to_rgb565() {
+    // Two 4:2:0 MCUs side by side: 32 × 16. Gray (chroma 128) but for four
+    // chroma samples, whose 2 × 2 pixels take the colours below.
+    let luma = |x: u32, y: u32| match (x / 16, x % 16 >= 8 && y >= 8) {
+        (0, true) => 60, // MCU 0's Y4
+        (0, false) => 128,
+        _ => 100,
+    };
+    let chroma = |mcu: u32, cx: u32, cy: u32| match (mcu, cx, cy) {
+        (0, 0, 0) => (128, 255),
+        (0, 4, 4) => (160, 70),
+        (1, 7, 7) => (255, 128),
+        (1, 3, 5) => (90, 200),
+        _ => (128, 128),
+    };
+    let image = mcu_image(CSS_420, 32, 16, luma, chroma);
+    assert_eq!(image.len(), 2 * 384);
+    let rig = ycbcr_rig(&image, CSS_420 | CM_YCBCR, CM_RGB565, 32, 16);
+    rig.poke(CR, M2M_PFC | CR_START);
+    rig.finish();
+    assert_eq!(rig.isr() & (ISR_TCIF | ISR_CEIF), ISR_TCIF);
+    let px = |x: u32, y: u32| rig.get(DST + 2 * (y * 32 + x), Width::U16) as u32;
+    // The values are T.871 §7's equations worked exactly, rounded to the
+    // nearest and clamped, then cut to 5:6:5.
+    for (x, y, want, what) in [
+        // Y 128, Cr 255: (255, 37, 128).
+        (0, 0, 0xf930, "MCU 0, chroma (0, 0)"),
+        (1, 1, 0xf930, "the same sample, down and across"),
+        (2, 0, 0x8410, "the next sample: gray 128"),
+        // Y 60, Cb 160, Cr 70: (0, 90, 117).
+        (8, 8, 0x02ce, "MCU 0's Y4, chroma (4, 4)"),
+        (9, 9, 0x02ce, "MCU 0's Y4, chroma (4, 4), down and across"),
+        (10, 8, 0x39e7, "gray 60"),
+        (7, 8, 0x8410, "MCU 0's Y3 at gray 128"),
+        // Y 128 in MCU 1 is 100; Cb 255: (100, 56, 255).
+        (30, 14, 0x61df, "MCU 1, chroma (7, 7)"),
+        (31, 15, 0x61df, "MCU 1, chroma (7, 7), the last pixel"),
+        // Y 100, Cb 90, Cr 200: (201, 62, 33).
+        (22, 10, 0xc9e4, "MCU 1, chroma (3, 5)"),
+        (23, 11, 0xc9e4, "MCU 1, chroma (3, 5), down and across"),
+        (16, 0, 0x632c, "MCU 1 at gray 100"),
+    ] {
+        assert_eq!(px(x, y), want, "({x}, {y}): {what}");
+    }
+}
+
+#[test]
+fn every_subsampling_puts_each_pixel_where_table_148_says() {
+    // Distinct lumas and gray chroma: the ARGB8888 output is the luma itself
+    // in each of R, G and B, so every pixel's source byte is checked.
+    let luma = |x: u32, y: u32| (x * 7 + y * 29 + 3) as u8;
+    for (css, w, h) in [(CSS_444, 24, 16), (CSS_422, 32, 16), (CSS_420, 32, 32)] {
+        let image = mcu_image(css, w, h, luma, |_, _, _| (128, 128));
+        let rig = ycbcr_rig(&image, css | CM_YCBCR, CM_ARGB8888, w, h);
+        rig.poke(CR, M2M_PFC | CR_START);
+        rig.finish();
+        for y in 0..h {
+            for x in 0..w {
+                let l = u32::from(luma(x, y));
+                assert_eq!(
+                    rig.get(DST + 4 * (y * w + x), Width::U32) as u32,
+                    0xff00_0000 | l << 16 | l << 8 | l,
+                    "CSS {}: ({x}, {y})",
+                    css >> 18
+                );
+            }
+        }
+    }
+    // 4:2:2's chroma is one sample a pixel pair, every line its own: Cb 255
+    // at (3, 5) is pixels 6 and 7 of line 5, nothing above or below.
+    let image = mcu_image(
+        CSS_422,
+        16,
+        8,
+        |_, _| 128,
+        |_, cx, cy| {
+            if (cx, cy) == (3, 5) {
+                (255, 128)
+            } else {
+                (128, 128)
+            }
+        },
+    );
+    let rig = ycbcr_rig(&image, CSS_422 | CM_YCBCR, CM_ARGB8888, 16, 8);
+    rig.poke(CR, M2M_PFC | CR_START);
+    rig.finish();
+    let px = |x: u32, y: u32| rig.get(DST + 4 * (y * 16 + x), Width::U32) as u32;
+    assert_eq!(px(6, 5), 0xff80_54ff);
+    assert_eq!(px(7, 5), 0xff80_54ff);
+    assert_eq!(px(6, 4), 0xff80_8080);
+    assert_eq!(px(8, 5), 0xff80_8080);
+}
+
+#[test]
+fn a_ycbcr_pixel_is_opaque_before_am_and_strides_by_pl_plus_lo() {
+    // Two 4:4:4 MCUs across the image, of which the transfer takes the
+    // first eight pixels of each line: PL 8, LO 8.
+    let luma = |x: u32, y: u32| (x + 16 * y) as u8;
+    let image = mcu_image(CSS_444, 16, 8, luma, |_, _, _| (128, 128));
+    let rig = ycbcr_rig(&image, CSS_444 | CM_YCBCR, CM_ARGB8888, 8, 8);
+    rig.poke(FGOR, 8);
+    rig.poke(CR, M2M_PFC | CR_START);
+    rig.finish();
+    assert_eq!(rig.isr() & ISR_CEIF, 0);
+    for y in 0..8 {
+        for x in 0..8 {
+            let l = u32::from(luma(x, y));
+            assert_eq!(
+                rig.get(DST + 4 * (y * 8 + x), Width::U32) as u32,
+                0xff00_0000 | l << 16 | l << 8 | l
+            );
+        }
+    }
+    // AM = 01 replaces the 0xFF; AM = 10 multiplies it.
+    rig.poke(FGPFCCR, 0x4001_0000 | CSS_444 | CM_YCBCR);
+    rig.poke(CR, M2M_PFC | CR_START);
+    rig.finish();
+    assert_eq!(rig.get(DST, Width::U32) >> 24, 0x40);
+    rig.poke(FGPFCCR, 0x4002_0000 | CSS_444 | CM_YCBCR);
+    rig.poke(CR, M2M_PFC | CR_START);
+    rig.finish();
+    assert_eq!(rig.get(DST, Width::U32) >> 24, 0x40);
+}
+
+#[test]
+fn the_ycbcr_configuration_errors_are_those_of_section_19_3_13() {
+    let image = vec![0x80; 4 * 384];
+    let refused = |rig: &Rig, cr: u32, what: &str| {
+        rig.poke(IFCR, ISR_ALL);
+        rig.poke(CR, cr | CR_START);
+        assert_eq!(rig.isr() & ISR_CEIF, ISR_CEIF, "{what}: CEIF");
+        assert!(!rig.dev.is_busy(), "{what}: nothing starts");
+    };
+    let accepted = |rig: &Rig, cr: u32, what: &str| {
+        rig.poke(IFCR, ISR_ALL);
+        rig.poke(CR, cr | CR_START);
+        assert_eq!(rig.isr() & ISR_CEIF, 0, "{what}: no CEIF");
+        rig.finish();
+        assert_eq!(rig.isr() & ISR_TCIF, ISR_TCIF, "{what}: done");
+    };
+
+    // Memory-to-memory: there is no YCbCr output to copy into.
+    let rig = ycbcr_rig(&image, CSS_420 | CM_YCBCR, CM_RGB565, 16, 16);
+    refused(&rig, M2M, "M2M");
+    accepted(&rig, M2M_PFC, "PFC");
+
+    // 4:4:4 wants PL + LO a multiple of 8, the others of 16.
+    let rig = ycbcr_rig(&image, CSS_444 | CM_YCBCR, CM_RGB565, 12, 8);
+    refused(&rig, M2M_PFC, "4:4:4, PL 12");
+    rig.poke(FGOR, 4);
+    accepted(&rig, M2M_PFC, "4:4:4, PL 12 + LO 4");
+    for css in [CSS_422, CSS_420] {
+        let rig = ycbcr_rig(&image, css | CM_YCBCR, CM_RGB565, 8, 8);
+        refused(&rig, M2M_PFC, "PL 8");
+        rig.poke(FGOR, 8);
+        accepted(&rig, M2M_PFC, "PL 8 + LO 8");
+    }
+
+    // The reserved CSS.
+    let rig = ycbcr_rig(&image, (3 << 18) | CM_YCBCR, CM_RGB565, 16, 16);
+    refused(&rig, M2M_PFC, "CSS 11");
+
+    // A CLUT load with the foreground in YCbCr: refused, nothing loads.
+    let rig = Rig::new(Variant::H7);
+    rig.poke(FGCMAR, CLUT_IMG);
+    rig.poke(FGPFCCR, CSS_420 | CM_YCBCR | PFCCR_START);
+    assert_eq!(rig.isr() & ISR_CEIF, ISR_CEIF, "a CLUT load");
+    assert_eq!(rig.peek(FGPFCCR) & PFCCR_START, 0);
+    assert!(!rig.dev.is_busy());
+
+    // The background has no YCbCr, and no CSS bits.
+    let rig = ycbcr_rig(&image, CM_ARGB8888, CM_RGB565, 16, 16);
+    rig.poke(BGPFCCR, CSS_420 | CM_YCBCR);
+    assert_eq!(rig.peek(BGPFCCR), CM_YCBCR, "BGPFCCR has no CSS");
+    rig.poke(BGMAR, BG);
+    refused(&rig, M2M_BLEND, "a YCbCr background");
+    assert_eq!(rig.peek(FGPFCCR), CM_ARGB8888);
+    rig.poke(FGPFCCR, CSS_420 | CM_ARGB8888);
+    assert_eq!(rig.peek(FGPFCCR), CSS_420 | CM_ARGB8888, "FGPFCCR has");
+
+    // Nor has the U5's block (RM0456; `stm32u585xx.h` has no CSS): 1011 is
+    // a reserved mode there, as before.
+    let rig = Rig::new(Variant::U5);
+    for (i, &b) in image.iter().enumerate() {
+        rig.put(SRC + i as u32, Width::U8, u64::from(b));
+    }
+    rig.poke(FGPFCCR, CSS_420 | CM_YCBCR);
+    assert_eq!(rig.peek(FGPFCCR), CM_YCBCR, "no CSS on the U5");
+    rig.poke(FGMAR, SRC);
+    rig.poke(OPFCCR, CM_RGB565);
+    rig.poke(OMAR, DST);
+    rig.poke(NLR, nlr(16, 16));
+    refused(&rig, M2M_PFC, "the U5");
+}
+
+#[test]
+fn the_conversion_is_t871_worked_exactly() {
+    // Gray, the corners and a few colours, against the equations of T.871
+    // §7 worked by hand to the nearest integer and clamped.
+    for ((y, cb, cr), rgb) in [
+        ((0, 128, 128), 0x00_0000),
+        ((255, 128, 128), 0xff_ffff),
+        ((128, 128, 255), 0xff_2580),
+        ((128, 255, 128), 0x80_54ff),
+        ((128, 0, 0), 0x00_ff00),
+        ((76, 85, 255), 0xfe_0000),
+        ((29, 255, 107), 0x00_00fe),
+        ((100, 90, 200), 0xc9_3e21),
+        ((60, 160, 70), 0x00_5a75),
+        // Close to a half: 0.344136 · 126 + 0.714136 · 31 = 65.499352, so
+        // G is 65 — where sixteen-bit fixed-point coefficients give 66.
+        ((0, 2, 97), 0x00_4100),
+    ] {
+        assert_eq!(ycbcr_to_rgb(y, cb, cr), rgb, "Y {y} Cb {cb} Cr {cr}");
+    }
+}
+
+// ---------------------------------------------------------------------------
 // debug, reset, the gate, the snapshot, the class
 // ---------------------------------------------------------------------------
 

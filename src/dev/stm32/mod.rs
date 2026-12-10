@@ -23,7 +23,7 @@
 //! | [`dma`] | `st.dma` | a DMA controller in either family layout: eight streams (RM0090 §10) or seven channels (RM0351 §11) |
 //! | [`dsi`] | `st.dsi` | the F469's DSI Host and wrapper: generic/DCS packets to a panel, video and adapted command mode from the LTDC, TE, the regulator and PLL (RM0386); the U5's by `variant = "u5"` (RM0456 §44) |
 //! | [`ltdc`] | `st.ltdc` | the LCD-TFT display controller of the F429/F7/H7: two blended layers of guest memory scanned out on the pixel clock, shadow registers, line and reload interrupts (RM0433 §32) |
-//! | [`dma2d`] | `st.dma2d` | the Chrom-ART accelerator of the F42x/F7/U5: fills, copies, pixel-format conversion and blending as a bus master, both CLUTs (RM0090 §11) |
+//! | [`dma2d`] | `st.dma2d` | the Chrom-ART accelerator of the F42x/F7/U5/H7: fills, copies, pixel-format conversion (the H7's YCbCr foreground too) and blending as a bus master, both CLUTs (RM0090 §11) |
 //! | [`mdma`] | `st.mdma` | the H7's master DMA: sixteen channels of buffer, block, repeated-block and linked-list transfers on peripheral or software requests (RM0399 §14) |
 //! | [`jpeg`] | `st.jpeg` | the H7's hardware JPEG codec: T.81 baseline decoding into MCUs, header parsing, its FIFOs and MDMA requests (RM0399 §36); the U5F9/U5G9's is the same block (RM0456 §46) |
 //! | [`gfxmmu`] | `st.gfxmmu` | the U5's Chrom-GRC graphic MMU: four virtual frame buffers mapped onto physical memory line by line through its look-up table (RM0456 §21) |

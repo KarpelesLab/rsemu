@@ -413,8 +413,11 @@ machine "stm32h743" {
   # H7's block a three-bit `CR.MODE` with the two fixed-colour blends,
   # `CR.LOM`, sixteen-bit line offsets and `OPFCCR.SB` — the additions
   # `st.dma2d` has as its "u5" variant — and the header agrees
-  # (`DMA2D_CR_LOM`, `DMA2D_OPFCCR_SB`). It runs on the AXI/AHB3 clock.
-  object dma2d "st.dma2d" { clock = hclk, space = mem, variant = "u5" }
+  # (`DMA2D_CR_LOM`, `DMA2D_OPFCCR_SB`). On top of those, the YCbCr
+  # foreground the JPEG codec's output is converted through (RM0399
+  # §19.3.14, `DMA2D_FGPFCCR_CSS`): the "h7" variant. It runs on the
+  # AXI/AHB3 clock.
+  object dma2d "st.dma2d" { clock = hclk, space = mem, variant = "h7" }
 
   # The MDMA (RM0433 §14), the D1 domain's master DMA, on the AXI clock:
   # sixteen channels of buffer, block, repeated-block and linked-list
