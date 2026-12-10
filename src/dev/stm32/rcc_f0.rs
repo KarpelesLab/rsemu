@@ -54,7 +54,9 @@
 //! (§6.4.10: "reset flags … by power reset only").
 //!
 //! With `system-reset = true` that edge also resets the whole machine, warm,
-//! at the next quantum boundary, as the pulse resets the whole chip. A board
+//! as the pulse resets the whole chip: a `SYSRESETREQ` ends the core's round
+//! at the instruction that wrote it, and the machine is reset there, before
+//! the core takes the reset its own pin latched. A board
 //! that carries this chip beside another leaves it false, or one chip's
 //! watchdog would reset the other, and resets the core by wiring the same
 //! source to `cpu.reset`.

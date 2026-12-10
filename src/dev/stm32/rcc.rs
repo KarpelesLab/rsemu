@@ -45,8 +45,11 @@
 //! power-on reset (§5.4.11).
 //!
 //! With **`system-reset = true`** the pulse also does what it does on the
-//! part: it resets the whole machine, warm, at the next quantum boundary
-//! ([`MachineReset`](crate::core::device::MachineReset)) — every peripheral
+//! part: it resets the whole machine, warm
+//! ([`MachineReset`](crate::core::device::MachineReset)) — at the instruction
+//! that pulsed it when that is a core's (`SYSRESETREQ`), whose round ends
+//! there so the core comes out of reset with the chip, and otherwise at the
+//! next quantum boundary — every peripheral
 //! back to its reset state with the core, RAM and the backup domain kept,
 //! and the cause still in `CSR` when the firmware comes back up. Without it
 //! the pin only latches, and resetting is whatever the board wired the same

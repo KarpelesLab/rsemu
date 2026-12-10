@@ -82,7 +82,8 @@ the board fits no crystal. The tree hangs off HSI48.
 `SYSRESETREQ` and the IWDG each latch their cause, and `PINRSTF` with it, in
 `RCC_CSR` (RM0091 §6.1.2: every internal source acts through NRST), and
 restart the core. With `system-reset = true` they also reset the whole
-machine at the next quantum boundary, so the core restarts twice. A board
+machine, warm, at the instant of the cause — the round ends at the `AIRCR`
+store — so the core comes out of one reset, with the chip. A board
 that carries this chip beside another leaves it false.
 
 ## Not modelled

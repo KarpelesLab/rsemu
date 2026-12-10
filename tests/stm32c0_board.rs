@@ -1037,10 +1037,14 @@ fn a_system_reset_on_one_board_leaves_a_board_built_from_the_same_options_alone(
 
     let boots = peek(&resetting, "mem", BOOTS, Width::U32);
     assert!(boots >= 3, "the armed board reset itself: {boots} boot(s)");
-    // The core restarts on the pulse itself (`sysreset.out -> cpu.reset`); the
-    // whole-board reset follows at the next quantum boundary, once however
-    // many pulses that quantum saw.
-    assert!(resetting.requested_resets() >= 1, "and the board with it");
+    // Every boot but the one in progress ended in a whole-board reset, taken
+    // at the instruction that asked for it, so the core never restarts
+    // without the board.
+    let resets = resetting.requested_resets();
+    assert!(
+        resets == boots - 1 || resets == boots,
+        "and the board with it, each time: {resets} reset(s) for {boots} boot(s)"
+    );
     assert_eq!(
         peek(&resetting, "mem", COUNTER, Width::U32),
         0,
@@ -1131,16 +1135,23 @@ fn software_sets_flash_empty_and_a_system_reset_boots_the_bootloader() {
         .expect("SRAM");
     run_us(&mut m, 2_000);
 
-    // The core restarts on the pulse itself (`sysreset.out -> cpu.reset`), so
-    // the application may come round again before the whole-board reset at
-    // the quantum boundary latches the boot decision; once it has, the
-    // application never boots again.
-    assert!(m.requested_resets() >= 1, "the board was reset");
-    let boots = peek(&m, "mem", BOOTS, Width::U32);
+    // SYSRESETREQ is a system reset: the core comes out of it with the rest
+    // of the chip, the boot latch included, so the application boots once
+    // and the very next boot is system memory's. The round ends at the
+    // `AIRCR` store and the board reset is taken there, before the core
+    // fetches a vector (`MachineReset::request`); it used to restart on the
+    // pulse alone and boot the application again a few hundred times before
+    // the quantum boundary.
+    assert_eq!(m.requested_resets(), 1, "the board was reset once");
+    assert_eq!(
+        peek(&m, "mem", BOOTS, Width::U32),
+        1,
+        "the application booted exactly once"
+    );
     run_us(&mut m, 2_000);
     assert_eq!(
         peek(&m, "mem", BOOTS, Width::U32),
-        boots,
+        1,
         "the application did not come back"
     );
     assert_eq!(
@@ -1167,6 +1178,57 @@ fn software_sets_flash_empty_and_a_system_reset_boots_the_bootloader() {
         peek(&m, "mem", 0x4, Width::U32) & !1,
         u64::from(CODE),
         "the main flash is at zero"
+    );
+}
+
+/// A power-on reset that moves the boot decision — from system memory, where
+/// `FLASH_ACR.EMPTY` sent the last system reset, back to the main flash once
+/// the empty check reruns — boots the core where the decision now points.
+///
+/// The core takes its vectors through SYSCFG's alias at zero, which follows
+/// what `st.sysboot` latches at its own reset (RM0490 §3.1, Table 9; §9.1.1
+/// `MEM_MODE`, "After reset these bits take the value selected by the actual
+/// boot mode configuration"). So no vector may be fetched before every device
+/// has been reset — the core's sequence runs at its first step, after
+/// `Machine::reset` has been through them all — and a reset a device asked
+/// for before the power cycle must not be carried out after it, rebooting
+/// the freshly powered part a second time.
+#[test]
+fn a_power_on_reset_boots_from_the_memory_its_boot_decision_maps() {
+    let mut m = boot(arm_bootloader_firmware());
+    m.space("mem")
+        .expect("the memory space")
+        .write(
+            u64::from(TRIGGER),
+            Width::U32,
+            u64::from(ARMED),
+            MemAttrs::DEFAULT,
+        )
+        .expect("SRAM");
+    run_us(&mut m, 2_000);
+    assert_eq!(peek(&m, "mem", 0x4, Width::U32), ROM_RESET, "in the ROM");
+    assert_eq!(m.requested_resets(), 1);
+
+    // A reset somebody asked for and the machine has not yet carried out,
+    // then the power cycle.
+    m.reset_request().expect("a reset request").request();
+    m.reset(rsemu::core::ResetKind::Cold);
+    assert_eq!(
+        peek(&m, "mem", 0x4, Width::U32) & !1,
+        u64::from(CODE),
+        "the main flash is at zero"
+    );
+    run_us(&mut m, 1_000);
+    assert_eq!(
+        peek(&m, "mem", BOOTS, Width::U32),
+        1,
+        "the application booted, from the main flash, once"
+    );
+    assert_ne!(peek(&m, "mem", COUNTER, Width::U32), 0, "and runs");
+    assert_eq!(
+        m.requested_resets(),
+        1,
+        "the request from before the power cycle was dropped with it"
     );
 }
 
