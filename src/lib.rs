@@ -141,7 +141,7 @@ pub use rsemu_jit as jit;
 
 #[cfg(feature = "usermode")]
 #[cfg_attr(docsrs, doc(cfg(feature = "usermode")))]
-pub mod usermode;
+pub use rsemu_usermode as usermode;
 
 #[cfg(feature = "wasm")]
 #[cfg_attr(docsrs, doc(cfg(feature = "wasm")))]

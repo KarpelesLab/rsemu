@@ -42,7 +42,6 @@ exclude = [
     "/CHANGELOG.md",
     # Test-only modules that are not named `tests`: each is declared under
     # `cfg(test)` (or `cfg(all(test, ...))`), so a dependent never compiles it.
-    "/src/usermode/proof.rs",
     "/src/**/conformance.rs",
     "/src/dev/rp2/regsweep.rs",
 ]
@@ -135,6 +134,11 @@ rsemu-cpu-x86 = { version = "0.2", default-features = false, optional = true }
 # at github.com/rsemu/rsemu-cpu-arm. Not optional: the module was not
 # feature-gated here.
 rsemu-cpu-arm = { version = "0.2", default-features = false }
+
+# Linux user-mode emulation for the rsemu emulator, which was `crate::usermode`
+# here; the old paths re-export it. The code lives at
+# github.com/rsemu/rsemu-usermode.
+rsemu-usermode = { version = "0.2", default-features = false, optional = true }
 
 # PNG and APNG encoding for `host::display::png`: headless frame capture for CI,
 # the docs' screenshots, and the frame-hash regression. First-party (Karpelès
@@ -567,7 +571,7 @@ full = [
 
 # Pulls in `std`. Without it the crate is `no_std + alloc`, which CI builds on
 # every commit — the emulation core must never depend on `std` (ROADMAP.md §0).
-std = ["rsemu-core/std", "rsemu-float?/std", "rsemu-ir?/std", "rsemu-jit?/std", "rsemu-bus/std", "rsemu-cpu-mos6502?/std", "rsemu-cpu-w65c816?/std", "rsemu-cpu-z80?/std", "rsemu-cpu-sm83?/std", "rsemu-cpu-spc700?/std", "rsemu-cpu-mips?/std", "rsemu-cpu-sh4a?/std", "rsemu-cpu-xtensa?/std", "rsemu-cpu-m68k?/std", "rsemu-cpu-riscv?/std", "rsemu-cpu-x86?/std", "rsemu-cpu-arm/std"]
+std = ["rsemu-core/std", "rsemu-float?/std", "rsemu-ir?/std", "rsemu-jit?/std", "rsemu-bus/std", "rsemu-cpu-mos6502?/std", "rsemu-cpu-w65c816?/std", "rsemu-cpu-z80?/std", "rsemu-cpu-sm83?/std", "rsemu-cpu-spc700?/std", "rsemu-cpu-mips?/std", "rsemu-cpu-sh4a?/std", "rsemu-cpu-xtensa?/std", "rsemu-cpu-m68k?/std", "rsemu-cpu-riscv?/std", "rsemu-cpu-x86?/std", "rsemu-cpu-arm/std", "rsemu-usermode?/std"]
 
 # Guest RAM read, written and cleared a machine word at a time
 # (src/core/space/store.rs): an aligned 2-, 4- or 8-byte access is one host
@@ -921,7 +925,7 @@ float = ["dep:rsemu-float", "rsemu-float/float"]
 # §9.1), so guest floating point is bit-reproducible across hosts. RV32 is a
 # construction property rather than a build flag, so one build runs both. Adds
 # no dependencies and is `no_std + alloc`.
-cpu-riscv = ["float", "dep:rsemu-cpu-riscv", "rsemu-cpu-riscv/cpu-riscv"]
+cpu-riscv = ["float", "dep:rsemu-cpu-riscv", "rsemu-cpu-riscv/cpu-riscv", "rsemu-usermode?/cpu-riscv"]
 
 # The RISC-V IR frontend (src/cpu/riscv/lift.rs): lifting guest instructions
 # into `ir::Block`s — the first frontend for the translation IR, and the half
@@ -1613,7 +1617,7 @@ jit-wasm = ["jit", "rsemu-jit/jit-wasm", "rsemu-cpu-riscv?/jit-wasm"]
 # of `cpu-riscv`, `cpu-arm-a64` and `cpu-x86` this build has, any or all.
 # Nothing it contains is compiled into a shipped build.
 # `docs/system/usermode-abi.md`.
-usermode = []
+usermode = ["dep:rsemu-usermode", "rsemu-usermode/usermode"]
 
 # The KVM acceleration backend (src/accel): running guest code on the host's
 # own silicon when the guest ISA is the host ISA (ROADMAP.md §10, phase 7).
@@ -1696,7 +1700,7 @@ cpu-w65c816 = ["dep:rsemu-cpu-w65c816", "rsemu-cpu-w65c816/cpu-w65c816"]
 # is a separate core.
 #
 # Adds no dependencies and is `no_std + alloc`.
-cpu-arm-aprofile = ["rsemu-cpu-arm/cpu-arm-aprofile"]
+cpu-arm-aprofile = ["rsemu-cpu-arm/cpu-arm-aprofile", "rsemu-usermode?/cpu-arm-aprofile"]
 
 # VFPv2/VFPv3 floating point for `cpu-arm-aprofile` (src/cpu/arm/aprofile/
 # vfp.rs, vfpisa.rs and exec/vfp.rs): the D0-D31 register file with S0-S31
@@ -1768,7 +1772,7 @@ cpu-arm-aprofile-vfp = ["cpu-arm-aprofile", "float", "rsemu-cpu-arm/cpu-arm-apro
 # `FPSR.QC`), the reciprocal-estimate family, polynomial multiply, FEAT_FP16
 # arithmetic, EL2/EL3 (so no CNTVOFF_EL2 and no CNTHP_*), AArch32, and the
 # generic timer's event stream. Adds no dependencies and is `no_std + alloc`.
-cpu-arm-a64 = ["float", "rsemu-cpu-arm/cpu-arm-a64"]
+cpu-arm-a64 = ["float", "rsemu-cpu-arm/cpu-arm-a64", "rsemu-usermode?/cpu-arm-a64"]
 
 # The AArch64 IR frontend (src/cpu/arm/a64/lift.rs): lifting guest instructions
 # into `ir::Block`s — the **third** frontend for the translation IR, after
@@ -4523,7 +4527,7 @@ machine-sms = ["cpu-z80", "dev-sms"]
 # tables. Gated against SingleStepTests/8088 — a corpus captured from real
 # silicon — run both as an 8088 and as a 386. Adds no dependencies and is
 # `no_std + alloc`.
-cpu-x86 = ["float", "dep:rsemu-cpu-x86", "rsemu-cpu-x86/cpu-x86"]
+cpu-x86 = ["float", "dep:rsemu-cpu-x86", "rsemu-cpu-x86/cpu-x86", "rsemu-usermode?/cpu-x86"]
 
 # The chips an IBM PC/AT-class board is built from (src/dev/pc): two 8259A
 # interrupt controllers, an 8254 timer, an 8042 keyboard controller with the
