@@ -145,6 +145,12 @@ rsemu-usermode = { version = "0.2", default-features = false, optional = true }
 # github.com/rsemu/rsemu-fw-pcbios.
 rsemu-fw-pcbios = { version = "0.2", default-features = false, optional = true }
 
+# Storage devices for the rsemu emulator: ATA, AHCI, NVMe, SCSI, SD, NOR flash,
+# PSRAM, disk images, which was `crate::dev::storage` here; the old paths
+# re-export it. The code lives at github.com/rsemu/rsemu-dev-storage. Not
+# optional: the module was not feature-gated here.
+rsemu-dev-storage = { version = "0.2", default-features = false }
+
 # PNG and APNG encoding for `host::display::png`: headless frame capture for CI,
 # the docs' screenshots, and the frame-hash regression. First-party (Karpelès
 # Lab, MIT) and pure Rust; `default-features = false` drops `oxideav-core`, so
@@ -576,7 +582,7 @@ full = [
 
 # Pulls in `std`. Without it the crate is `no_std + alloc`, which CI builds on
 # every commit — the emulation core must never depend on `std` (ROADMAP.md §0).
-std = ["rsemu-core/std", "rsemu-float?/std", "rsemu-ir?/std", "rsemu-jit?/std", "rsemu-bus/std", "rsemu-cpu-mos6502?/std", "rsemu-cpu-w65c816?/std", "rsemu-cpu-z80?/std", "rsemu-cpu-sm83?/std", "rsemu-cpu-spc700?/std", "rsemu-cpu-mips?/std", "rsemu-cpu-sh4a?/std", "rsemu-cpu-xtensa?/std", "rsemu-cpu-m68k?/std", "rsemu-cpu-riscv?/std", "rsemu-cpu-x86?/std", "rsemu-cpu-arm/std", "rsemu-usermode?/std", "rsemu-fw-pcbios?/std"]
+std = ["rsemu-core/std", "rsemu-float?/std", "rsemu-ir?/std", "rsemu-jit?/std", "rsemu-bus/std", "rsemu-cpu-mos6502?/std", "rsemu-cpu-w65c816?/std", "rsemu-cpu-z80?/std", "rsemu-cpu-sm83?/std", "rsemu-cpu-spc700?/std", "rsemu-cpu-mips?/std", "rsemu-cpu-sh4a?/std", "rsemu-cpu-xtensa?/std", "rsemu-cpu-m68k?/std", "rsemu-cpu-riscv?/std", "rsemu-cpu-x86?/std", "rsemu-cpu-arm/std", "rsemu-usermode?/std", "rsemu-fw-pcbios?/std", "rsemu-dev-storage/std"]
 
 # Guest RAM read, written and cleared a machine word at a time
 # (src/core/space/store.rs): an aligned 2-, 4- or 8-byte access is one host
@@ -2253,7 +2259,7 @@ dev-navi = ["bus-uart", "bus-spi"]
 # transport and the two devices, and this feature only teaches them how a
 # RISC-V device tree names one. A board that wants a virtio disk asks for
 # `dev-virtio`; `machines/riscv-virt.machine` does.
-dev-riscv = ["dev-fdt", "dev-uart-ns16550"]
+dev-riscv = ["dev-fdt", "dev-uart-ns16550", "rsemu-dev-storage/dev-riscv"]
 
 # virtio (src/dev/virtio): the transport-agnostic core -- split virtqueues,
 # feature negotiation, the status handshake -- the **MMIO transport** (§4.2,
@@ -2320,7 +2326,7 @@ dev-fdt = ["rsemu-core/dev-fdt"]
 # can be backed by a host file through the same seam `ata.disk` uses, and
 # `Device::flush` writes them back at the end of a run. That feature is empty --
 # it adds no dependency and pulls in one `no_std` module.
-dev-flash-cfi = ["dev-medium"]
+dev-flash-cfi = ["dev-medium", "rsemu-dev-storage/dev-flash-cfi"]
 
 # An SD memory card (src/dev/sd): the protocol, not a controller. The command
 # set (CMD0/CMD8/ACMD41 initialisation, CMD2/CMD3 identification, CMD7 select,
@@ -2339,7 +2345,7 @@ dev-flash-cfi = ["dev-medium"]
 # `dev-medium` because a card is removable: the socket publishes
 # `ExportId::REMOVABLE_MEDIA` so a host can change the card in it while the
 # machine runs, through the same seam every other drive uses.
-dev-sd-card = ["dev-medium"]
+dev-sd-card = ["dev-medium", "rsemu-dev-storage/dev-sd-card"]
 
 # An eMMC (src/dev/sd/emmc.rs), `mmc.emmc`: the SD card model's protocol with
 # the MMC differences JEDEC JESD84-B51 draws -- CMD1 SEND_OP_COND with the
@@ -2351,7 +2357,7 @@ dev-sd-card = ["dev-medium"]
 # from a media slot (`--media emmc=`) or a run's drive; the partitions and
 # the EXT_CSD modes are in the snapshot. Soldered: it sits in its named slot
 # with no card detect. `no_std + alloc`, no `unsafe`, no dependencies.
-dev-emmc = ["dev-sd-card"]
+dev-emmc = ["dev-sd-card", "rsemu-dev-storage/dev-emmc"]
 
 # A GPIO matrix keypad (src/dev/keypad.rs): R row conductors, C column
 # conductors, and a switch contact at each crossing that -- while it is held --
@@ -2459,7 +2465,7 @@ dev-stm32-dcmi = ["dev-stm32", "dev-camera"]
 # into the part can be backed by a host file (`--drive firmware=flash.bin`)
 # and `Device::flush` writes it back at the end of a run. That feature is
 # empty -- no dependency, one `no_std` module.
-dev-flash-spinor = ["bus-spi", "dev-medium"]
+dev-flash-spinor = ["bus-spi", "dev-medium", "rsemu-dev-storage/dev-flash-spinor"]
 # QSPI pseudo-static RAM (src/dev/psram.rs): an AP Memory **APS6404L**-class
 # part -- the two to eight megabytes of RAM a microcontroller board hangs off
 # its OCTOSPI when the die's own SRAM runs out. Read (03h), fast read (0Bh),
@@ -2473,7 +2479,7 @@ dev-flash-spinor = ["bus-spi", "dev-medium"]
 # time the chip select may stay low before the array goes unrefreshed -- as a
 # cycle budget the part checks and reports. Written from the APS6404L
 # datasheet. Needs `bus-spi`.
-dev-psram-qspi = ["bus-spi"]
+dev-psram-qspi = ["bus-spi", "rsemu-dev-storage/dev-psram-qspi"]
 # The I2C bus (src/bus/i2c): the fabric, in both modelling styles that
 # docs/buses/low-speed.md asks to be deliberate rather than accidental.
 # `transactional` hands a bus event to the slave in one call; `wired` makes SCL
@@ -4687,7 +4693,7 @@ dev-q35 = ["dev-pc", "bus-pci"]
 # do. Written from T13's ATA/ATAPI-6; no emulator source and no operating
 # system's ATA driver was opened (ROADMAP.md §1). `no_std + alloc`, no
 # `unsafe`, no dependencies.
-dev-ata-disk = ["dev-medium"]
+dev-ata-disk = ["dev-medium", "rsemu-dev-storage/dev-ata-disk"]
 
 # An ATAPI CD-ROM (src/dev/ata/atapi.rs): the packet device that shares
 # `dev-ata-disk`'s cable and none of its command set. `PACKET` and its byte
@@ -4714,7 +4720,7 @@ dev-ata-disk = ["dev-medium"]
 # SFF-8020i, cited by clause; no emulator source and no operating system's
 # ATAPI or SCSI driver was opened (ROADMAP.md §1). `no_std + alloc`, no
 # `unsafe`, no dependencies.
-dev-ata-atapi = ["dev-ata-disk", "dev-disc"]
+dev-ata-atapi = ["dev-ata-disk", "dev-disc", "rsemu-dev-storage/dev-ata-atapi"]
 
 # A SCSI bus, and a direct-access target on it (src/dev/scsi). The same split
 # `dev-ata-disk` draws, drawn again for a bus that genuinely has two parts: an
@@ -4739,7 +4745,7 @@ dev-ata-atapi = ["dev-ata-disk", "dev-disc"]
 # work. Written from X3.131-1994 (SCSI-2), cited by clause; no emulator source
 # and no operating system's SCSI driver was opened (ROADMAP.md §1).
 # `no_std + alloc`, no `unsafe`, no dependencies.
-dev-scsi = ["dev-medium"]
+dev-scsi = ["dev-medium", "rsemu-dev-storage/dev-scsi"]
 
 # A Western Digital WD33C93A SCSI Bus Interface Controller (src/dev/wd33c93.rs):
 # the initiator half. Two host addresses and twenty-six registers behind an
@@ -4756,7 +4762,7 @@ dev-scsi = ["dev-medium"]
 # the invalid-command interrupt -- this chip is an initiator. Written from
 # Western Digital's WD33C93A data sheet and application notes (November 1990),
 # cited by section. `no_std + alloc`, no `unsafe`, no dependencies.
-dev-wd33c93 = ["dev-scsi"]
+dev-wd33c93 = ["dev-scsi", "rsemu-dev-storage/dev-wd33c93"]
 
 # An NCR 53C710 SCSI I/O Processor (src/dev/ncr53c710.rs): the other initiator,
 # and a processor rather than a peripheral. The sixty-four-register file in the
@@ -4776,7 +4782,7 @@ dev-wd33c93 = ["dev-scsi"]
 # Data Manual and X3.131-1994; no emulator source, no FPGA reimplementation and
 # no Kickstart disassembly (ROADMAP.md §1). `no_std + alloc`, no `unsafe`, no
 # dependencies.
-dev-ncr53c710 = ["dev-scsi"]
+dev-ncr53c710 = ["dev-scsi", "rsemu-dev-storage/dev-ncr53c710"]
 
 # An NCR 5380 SCSI Interface Device (src/dev/ncr5380.rs): the third initiator,
 # and the simplest part of the three -- a bus transceiver with a register file
@@ -4798,7 +4804,7 @@ dev-ncr53c710 = ["dev-scsi"]
 # X3.131 for the phases; no emulator source and no operating system's SCSI
 # driver was opened -- the Linux NCR5380.c is GPL-2.0 and off limits
 # (ROADMAP.md 1). `no_std + alloc`, no `unsafe`, no dependencies.
-dev-ncr5380 = ["dev-scsi"]
+dev-ncr5380 = ["dev-scsi", "rsemu-dev-storage/dev-ncr5380"]
 
 # Entering a Linux/x86 kernel with no firmware in between (src/dev/linuxboot.rs):
 # the Linux/x86 boot protocol as a device. It parses a `bzImage`'s setup header,
@@ -4832,7 +4838,7 @@ dev-linuxboot = []
 # target that keeps it that way. Written from ST UM0391 and the USB-IF DFU 1.1
 # class specification; `dfu-util` is GPL-2.0 and no emulator or flasher source
 # was opened (ROADMAP.md §1). `no_std + alloc`, no `unsafe`, no dependencies.
-dev-dfuse = []
+dev-dfuse = ["rsemu-dev-storage/dev-dfuse"]
 
 # What a drive's platter *is* (src/dev/medium.rs): the `Medium` trait -- capacity,
 # bytes by offset, flush, read-only, and a snapshot policy -- plus the media slot
@@ -4865,7 +4871,7 @@ dev-medium = ["rsemu-core/dev-medium"]
 # other. Written from ECMA-130 and ECMA-119, cited by clause; no emulator source
 # consulted. Implies `dev-medium`. `no_std + alloc`, no `unsafe`, no
 # dependencies.
-dev-disc = ["dev-medium"]
+dev-disc = ["dev-medium", "rsemu-dev-storage/dev-disc"]
 
 # Real disk-image backing (src/dev/blk): a guest drive whose bytes are a host
 # *file* rather than a buffer, so a sparse 16 GiB disk costs no RAM and a
@@ -4924,7 +4930,7 @@ dev-disc = ["dev-medium"]
 # 0.4.26 is also a floor rather than a preference: `tinyvec` 1.13.0 does not
 # compile on rustc 1.98.0, and before 0.4.25 it was reachable from any
 # `--all-features` build through `caseless -> unicode-normalization`.
-dev-blk = ["std", "dev-medium", "dep:fstool"]
+dev-blk = ["std", "dev-medium", "dep:fstool", "rsemu-dev-storage/dev-blk"]
 
 # Amiga Kickstart ROMs as a **media source** (src/host/media/kickstart.rs):
 # `--media firmware=kickstart:<file>` decodes what the user already owns and
@@ -5035,7 +5041,7 @@ dev-pc-ide-pci = ["dev-pc-ide", "bus-pci", "dev-pc-pci"]
 # no emulator source and no operating system's AHCI driver was opened
 # (ROADMAP.md 1). `no_std + alloc`, no `unsafe`, no dependencies. Needs
 # `bus-pci` for the function and `dev-ata-disk` for the drive.
-dev-ahci = ["bus-pci", "dev-ata-disk"]
+dev-ahci = ["bus-pci", "dev-ata-disk", "rsemu-dev-storage/dev-ahci"]
 
 # The `ahci-mini` board (machines/ahci-mini.machine plus the classes it names):
 # RAM, an 82441FX host bridge for the 0xcf8/0xcfc configuration ports, a master
@@ -5076,7 +5082,7 @@ machine-ahci-mini = ["dev-ahci", "dev-pc-pci"]
 # emulator source was consulted (ROADMAP.md 1). `no_std + alloc`, no `unsafe`,
 # no dependencies. Needs `bus-pci` for the function and `dev-medium` for the
 # medium seam.
-dev-nvme = ["bus-pci", "dev-medium"]
+dev-nvme = ["bus-pci", "dev-medium", "rsemu-dev-storage/dev-nvme"]
 
 # The `nvme-mini` board (machines/nvme-mini.machine plus the classes it names):
 # RAM, an 82441FX host bridge for the 0xcf8/0xcfc configuration ports, a master

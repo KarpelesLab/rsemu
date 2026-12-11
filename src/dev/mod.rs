@@ -77,7 +77,7 @@ pub mod display;
 pub mod periph;
 pub mod platform;
 pub mod secure;
-pub mod storage;
+pub use rsemu_dev_storage as storage;
 
 #[cfg(any(feature = "dev-at24c", feature = "dev-atecc"))]
 #[cfg_attr(docsrs, doc(cfg(any(feature = "dev-at24c", feature = "dev-atecc"))))]
@@ -113,11 +113,11 @@ pub mod apu;
 
 #[cfg(feature = "dev-ahci")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-ahci")))]
-pub mod ahci;
+pub use rsemu_dev_storage::ahci;
 
 #[cfg(feature = "dev-ata-disk")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-ata-disk")))]
-pub mod ata;
+pub use rsemu_dev_storage::ata;
 
 #[cfg(feature = "dev-fdt")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-fdt")))]
@@ -129,11 +129,11 @@ pub use rsemu_core::dev::medium;
 
 #[cfg(feature = "dev-disc")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-disc")))]
-pub mod disc;
+pub use rsemu_dev_storage::disc;
 
 #[cfg(feature = "dev-blk")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-blk")))]
-pub mod blk;
+pub use rsemu_dev_storage::blk;
 
 #[cfg(feature = "dev-nes")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-nes")))]
@@ -152,7 +152,7 @@ pub mod snes;
     docsrs,
     doc(cfg(any(feature = "dev-flash-cfi", feature = "dev-flash-spinor")))
 )]
-pub mod flash;
+pub use rsemu_dev_storage::flash;
 
 #[cfg(feature = "dev-keypad-matrix")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-keypad-matrix")))]
@@ -172,7 +172,7 @@ pub mod net;
 
 #[cfg(feature = "dev-nvme")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-nvme")))]
-pub mod nvme;
+pub use rsemu_dev_storage::nvme;
 
 #[cfg(feature = "dev-pc")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-pc")))]
@@ -180,7 +180,7 @@ pub mod pc;
 
 #[cfg(feature = "dev-psram-qspi")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-psram-qspi")))]
-pub mod psram;
+pub use rsemu_dev_storage::psram;
 
 #[cfg(feature = "dev-nes")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-nes")))]
@@ -225,7 +225,7 @@ pub mod linuxboot;
 
 #[cfg(feature = "dev-dfuse")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-dfuse")))]
-pub mod dfuse;
+pub use rsemu_dev_storage::dfuse;
 
 #[cfg(any(feature = "dev-st7272a", feature = "dev-st77xx"))]
 #[cfg_attr(docsrs, doc(cfg(any(feature = "dev-st7272a", feature = "dev-st77xx"))))]
@@ -471,23 +471,23 @@ pub mod sgx;
 
 #[cfg(feature = "dev-scsi")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-scsi")))]
-pub mod scsi;
+pub use rsemu_dev_storage::scsi;
 
 #[cfg(feature = "dev-ncr5380")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-ncr5380")))]
-pub mod ncr5380;
+pub use rsemu_dev_storage::ncr5380;
 
 #[cfg(feature = "dev-wd33c93")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-wd33c93")))]
-pub mod wd33c93;
+pub use rsemu_dev_storage::wd33c93;
 
 #[cfg(feature = "dev-ncr53c710")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-ncr53c710")))]
-pub mod ncr53c710;
+pub use rsemu_dev_storage::ncr53c710;
 
 #[cfg(feature = "dev-sd-card")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-sd-card")))]
-pub mod sd;
+pub use rsemu_dev_storage::sd;
 
 #[cfg(feature = "dev-uart-ns16550")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-uart-ns16550")))]
