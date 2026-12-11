@@ -15,8 +15,10 @@ readme        = "README.md"
 keywords      = ["emulator", "emulation", "virtualization", "no_std"]
 categories    = ["emulators", "no-std", "virtualization"]
 # crates.io refuses a .crate over 10 MiB, and the whole tree packs to more
-# than that. What ships is what a dependent compiles: `src/`, plus the
-# `machines/` and `include/rsemu.h` that `src/` pulls in with `include_str!`.
+# than that. What ships is what a dependent compiles: `src/`. The machine
+# descriptions and the C header ship with the family crates and `rsemu-ffi`
+# now; the copies of `machines/` and `include/rsemu.h` here are what the tests
+# and the docs read.
 # The test suites, benchmarks, fuzzers, docs, web front end and project notes
 # stay in the repository; so do the in-tree unit-test files, which are only
 # ever declared under `cfg(test)` and so are never compiled by a dependent.
@@ -25,6 +27,8 @@ exclude = [
     "/benches",
     "/docs",
     "/fuzz",
+    "/include",
+    "/machines",
     "/scripts",
     "/tests",
     "/web",
@@ -36,13 +40,10 @@ exclude = [
     "/src/**/tests/",
     "/src/**/tests_*.rs",
     "/src/**/*tests.rs",
-    # Machine descriptions only the test suites build, and the changelog,
-    # which the repository and the release notes carry.
-    "/machines/tests",
+    # The changelog, which the repository and the release notes carry.
     "/CHANGELOG.md",
-    # Test-only modules that are not named `tests`: each is declared under
-    # `cfg(test)` (or `cfg(all(test, ...))`), so a dependent never compiles it.
-    "/src/**/conformance.rs",
+    # The assembly source `tests/stm32_fp_context.rs` includes.
+    "/src/cpu/arm/v7m/fpcontext.S",
 ]
 
 [dependencies]
@@ -580,7 +581,52 @@ full = [
 
 # Pulls in `std`. Without it the crate is `no_std + alloc`, which CI builds on
 # every commit — the emulation core must never depend on `std` (ROADMAP.md §0).
-std = ["rsemu-core/std", "rsemu-float?/std", "rsemu-ir?/std", "rsemu-jit?/std", "rsemu-bus/std", "rsemu-cpu-mos6502?/std", "rsemu-cpu-w65c816?/std", "rsemu-cpu-z80?/std", "rsemu-cpu-sm83?/std", "rsemu-cpu-spc700?/std", "rsemu-cpu-mips?/std", "rsemu-cpu-sh4a?/std", "rsemu-cpu-xtensa?/std", "rsemu-cpu-m68k?/std", "rsemu-cpu-riscv?/std", "rsemu-cpu-x86?/std", "rsemu-cpu-arm/std", "rsemu-usermode?/std", "rsemu-fw-pcbios?/std", "rsemu-dev-storage/std", "rsemu-dev-platform/std", "rsemu-accel?/std", "rsemu-dev-display/std", "rsemu-dev-periph/std", "rsemu-dev-usb?/std", "rsemu-dev-secure/std", "rsemu-dev-stm32?/std", "rsemu-dev-rp2?/std", "rsemu-dev-esp32?/std", "rsemu-dev-k210?/std", "rsemu-dev-samd51?/std", "rsemu-dev-nrf52?/std", "rsemu-dev-bcm2835?/std", "rsemu-dev-rcar?/std", "rsemu-dev-pc?/std", "rsemu-dev-amiga?/std", "rsemu-dev-mac?/std", "rsemu-dev-gb?/std", "rsemu-dev-sms?/std", "rsemu-dev-snes?/std", "rsemu-dev-apple/std", "rsemu-host/std", "rsemu-dev-nes?/std", "rsemu-ffi?/std"]
+std = [
+    "rsemu-core/std",
+    "rsemu-float?/std",
+    "rsemu-ir?/std",
+    "rsemu-jit?/std",
+    "rsemu-bus/std",
+    "rsemu-cpu-mos6502?/std",
+    "rsemu-cpu-w65c816?/std",
+    "rsemu-cpu-z80?/std",
+    "rsemu-cpu-sm83?/std",
+    "rsemu-cpu-spc700?/std",
+    "rsemu-cpu-mips?/std",
+    "rsemu-cpu-sh4a?/std",
+    "rsemu-cpu-xtensa?/std",
+    "rsemu-cpu-m68k?/std",
+    "rsemu-cpu-riscv?/std",
+    "rsemu-cpu-x86?/std",
+    "rsemu-cpu-arm/std",
+    "rsemu-usermode?/std",
+    "rsemu-fw-pcbios?/std",
+    "rsemu-dev-storage/std",
+    "rsemu-dev-platform/std",
+    "rsemu-accel?/std",
+    "rsemu-dev-display/std",
+    "rsemu-dev-periph/std",
+    "rsemu-dev-usb?/std",
+    "rsemu-dev-secure/std",
+    "rsemu-dev-stm32?/std",
+    "rsemu-dev-rp2?/std",
+    "rsemu-dev-esp32?/std",
+    "rsemu-dev-k210?/std",
+    "rsemu-dev-samd51?/std",
+    "rsemu-dev-nrf52?/std",
+    "rsemu-dev-bcm2835?/std",
+    "rsemu-dev-rcar?/std",
+    "rsemu-dev-pc?/std",
+    "rsemu-dev-amiga?/std",
+    "rsemu-dev-mac?/std",
+    "rsemu-dev-gb?/std",
+    "rsemu-dev-sms?/std",
+    "rsemu-dev-snes?/std",
+    "rsemu-dev-apple/std",
+    "rsemu-host/std",
+    "rsemu-dev-nes?/std",
+    "rsemu-ffi?/std",
+]
 
 # Guest RAM read, written and cleared a machine word at a time
 # (src/core/space/store.rs): an aligned 2-, 4- or 8-byte access is one host
@@ -681,7 +727,22 @@ monitor = ["std", "gdb", "rsemu-host/monitor"]
 # writes a *file* needs `std`, and that is `host::trace`, already inside
 # `host/`. Adds no dependency — the format is written by hand, in two columns,
 # for the same reason the CLI parses its own arguments.
-trace = ["rsemu-core/trace", "rsemu-cpu-mos6502?/trace", "rsemu-cpu-w65c816?/trace", "rsemu-cpu-z80?/trace", "rsemu-cpu-sm83?/trace", "rsemu-cpu-spc700?/trace", "rsemu-cpu-mips?/trace", "rsemu-cpu-sh4a?/trace", "rsemu-cpu-m68k?/trace", "rsemu-cpu-riscv?/trace", "rsemu-cpu-x86?/trace", "rsemu-cpu-arm/trace", "rsemu-dev-snes?/trace", "rsemu-host/trace"]
+trace = [
+    "rsemu-core/trace",
+    "rsemu-cpu-mos6502?/trace",
+    "rsemu-cpu-w65c816?/trace",
+    "rsemu-cpu-z80?/trace",
+    "rsemu-cpu-sm83?/trace",
+    "rsemu-cpu-spc700?/trace",
+    "rsemu-cpu-mips?/trace",
+    "rsemu-cpu-sh4a?/trace",
+    "rsemu-cpu-m68k?/trace",
+    "rsemu-cpu-riscv?/trace",
+    "rsemu-cpu-x86?/trace",
+    "rsemu-cpu-arm/trace",
+    "rsemu-dev-snes?/trace",
+    "rsemu-host/trace",
+]
 
 # The test fixtures one family's tests borrow from another's
 # (`docs/split/design.md` §4): `core::trace::counting_exceptions`, which every
@@ -693,12 +754,21 @@ trace = ["rsemu-core/trace", "rsemu-cpu-mos6502?/trace", "rsemu-cpu-w65c816?/tra
 # tests reach them under `cfg(test)` anyway; once the families are crates,
 # a family enables this on its dependency's `[dev-dependencies]` entry. No
 # dependency, no `std`, nothing in a shipped build.
-test-support = ["rsemu-core/test-support", "rsemu-cpu-x86?/test-support", "rsemu-cpu-arm/test-support"]
+test-support = [
+    "rsemu-core/test-support",
+    "rsemu-cpu-x86?/test-support",
+    "rsemu-cpu-arm/test-support",
+]
 
 # Headless capture in `host::display::png`: a scanout surface as a PNG, and a
 # sequence of them as an APNG. Adds `oxideav-png` (and, through it, `compcol`)
 # — the only dependency any feature of this crate pulls. Needs `std`.
-display-png = ["std", "rsemu-core/display-png", "rsemu-host/display-png", "rsemu-dev-nes?/display-png"]
+display-png = [
+    "std",
+    "rsemu-core/display-png",
+    "rsemu-host/display-png",
+    "rsemu-dev-nes?/display-png",
+]
 
 # The browser demo (web/): the wasm exports the page calls, plus the machines it
 # offers. This is the feature set `web/README.md` builds; plain `wasm` stays
@@ -914,7 +984,13 @@ dev-apple1 = ["rsemu-dev-apple/dev-apple1"]
 # The smallest complete machine rsemu ships and the first one a person can type
 # at: `rsemu run apple1` boots a monitor over the terminal. Adds no
 # dependencies.
-machine-apple1 = ["cpu-mos6502", "dev-apple1", "rsemu-dev-apple/machine-apple1", "rsemu-host/machine-apple1", "rsemu-ffi?/machine-apple1"]
+machine-apple1 = [
+    "cpu-mos6502",
+    "dev-apple1",
+    "rsemu-dev-apple/machine-apple1",
+    "rsemu-host/machine-apple1",
+    "rsemu-ffi?/machine-apple1",
+]
 
 # Software IEEE-754 arithmetic (src/float): binary32, binary64 and the x87
 # 80-bit double extended format, computed on integers and rounded once, with
@@ -934,7 +1010,14 @@ float = ["dep:rsemu-float", "rsemu-float/float"]
 # §9.1), so guest floating point is bit-reproducible across hosts. RV32 is a
 # construction property rather than a build flag, so one build runs both. Adds
 # no dependencies and is `no_std + alloc`.
-cpu-riscv = ["float", "dep:rsemu-cpu-riscv", "rsemu-cpu-riscv/cpu-riscv", "rsemu-usermode?/cpu-riscv", "rsemu-dev-display/cpu-riscv", "rsemu-dev-k210?/cpu-riscv"]
+cpu-riscv = [
+    "float",
+    "dep:rsemu-cpu-riscv",
+    "rsemu-cpu-riscv/cpu-riscv",
+    "rsemu-usermode?/cpu-riscv",
+    "rsemu-dev-display/cpu-riscv",
+    "rsemu-dev-k210?/cpu-riscv",
+]
 
 # The RISC-V IR frontend (src/cpu/riscv/lift.rs): lifting guest instructions
 # into `ir::Block`s — the first frontend for the translation IR, and the half
@@ -952,7 +1035,12 @@ cpu-riscv = ["float", "dep:rsemu-cpu-riscv", "rsemu-cpu-riscv/cpu-riscv", "rsemu
 # either; a backend that lowers these blocks lives in `jit/`, above the `std`
 # line. Needs `cpu-riscv` for the core and `ir` for the block types. Adds no
 # dependencies and is `no_std + alloc`.
-cpu-riscv-lift = ["cpu-riscv", "ir", "rsemu-cpu-riscv/cpu-riscv-lift", "rsemu-dev-platform/cpu-riscv-lift"]
+cpu-riscv-lift = [
+    "cpu-riscv",
+    "ir",
+    "rsemu-cpu-riscv/cpu-riscv-lift",
+    "rsemu-dev-platform/cpu-riscv-lift",
+]
 
 # The x86 IR frontend (src/cpu/x86/lift.rs): lifting 32-bit protected-mode
 # guest instructions into `ir::Block`s — the *second* frontend for the
@@ -1450,7 +1538,13 @@ dev-lcdc = ["rsemu-dev-display/dev-lcdc"]
 # devices have somewhere real to run, and so `rsemu run spi-panel` draws
 # something. The machine file writes down which SPI modelling style it uses, and
 # `-p link=transactional` switches it. Adds no dependencies.
-machine-spi-panel = ["cpu-riscv", "bus-spi", "dev-st7272a", "dev-lcdc", "rsemu-dev-display/machine-spi-panel"]
+machine-spi-panel = [
+    "cpu-riscv",
+    "bus-spi",
+    "dev-st7272a",
+    "dev-lcdc",
+    "rsemu-dev-display/machine-spi-panel",
+]
 
 # The `oled-spi` board (machines/oled-spi.machine plus the classes it names): an
 # SPI controller and an SSD1306 on the far end of it, and nothing else -- **no
@@ -1505,7 +1599,18 @@ ir = ["dep:rsemu-ir", "rsemu-ir/ir"]
 # and therefore no `unsafe` and no `std`: it is `no_std + alloc` like the IR it
 # serves, so §11's bare-metal row gets the cache too. The `std` line moves in
 # the file that needs it, when one does. Needs `ir`; adds no dependencies.
-jit = ["ir", "dep:rsemu-jit", "rsemu-jit/jit", "rsemu-cpu-m68k?/jit", "rsemu-cpu-riscv?/jit", "rsemu-cpu-x86?/jit", "rsemu-cpu-arm/jit", "rsemu-dev-platform/jit", "rsemu-dev-stm32?/jit", "rsemu-dev-pc?/jit"]
+jit = [
+    "ir",
+    "dep:rsemu-jit",
+    "rsemu-jit/jit",
+    "rsemu-cpu-m68k?/jit",
+    "rsemu-cpu-riscv?/jit",
+    "rsemu-cpu-x86?/jit",
+    "rsemu-cpu-arm/jit",
+    "rsemu-dev-platform/jit",
+    "rsemu-dev-stm32?/jit",
+    "rsemu-dev-pc?/jit",
+]
 
 # The x86-64 host code generator (src/jit/x86): ROADMAP.md §9's first backend,
 # and §9.1's fourth mechanism after the TLB, the block cache and SMC detection.
@@ -1530,7 +1635,16 @@ jit = ["ir", "dep:rsemu-jit", "rsemu-jit/jit", "rsemu-cpu-m68k?/jit", "rsemu-cpu
 # wasm has no writable-then-executable memory at all (§11.4), so the module is
 # absent there rather than present and refusing. Turning the feature on for a
 # wasm or macOS build is harmless.
-jit-x86 = ["jit", "std", "rsemu-jit/jit-x86", "rsemu-cpu-m68k?/jit-x86", "rsemu-cpu-riscv?/jit-x86", "rsemu-cpu-x86?/jit-x86", "rsemu-cpu-arm/jit-x86", "rsemu-dev-stm32?/jit-x86"]
+jit-x86 = [
+    "jit",
+    "std",
+    "rsemu-jit/jit-x86",
+    "rsemu-cpu-m68k?/jit-x86",
+    "rsemu-cpu-riscv?/jit-x86",
+    "rsemu-cpu-x86?/jit-x86",
+    "rsemu-cpu-arm/jit-x86",
+    "rsemu-dev-stm32?/jit-x86",
+]
 
 # The aarch64 host code generator (src/jit/arm64): ROADMAP.md §9's second
 # backend, and the reason `engine = "jit-host"` stops being a synonym for the
@@ -1566,7 +1680,15 @@ jit-x86 = ["jit", "std", "rsemu-jit/jit-x86", "rsemu-cpu-m68k?/jit-x86", "rsemu-
 # (Apple silicon), where the code buffer is a `MAP_JIT` mapping toggled by
 # `pthread_jit_write_protect_np` through libSystem — no crate, see CLAUDE.md's
 # `unsafe` section.
-jit-arm64 = ["jit", "std", "rsemu-jit/jit-arm64", "rsemu-cpu-m68k?/jit-arm64", "rsemu-cpu-riscv?/jit-arm64", "rsemu-cpu-x86?/jit-arm64", "rsemu-cpu-arm/jit-arm64"]
+jit-arm64 = [
+    "jit",
+    "std",
+    "rsemu-jit/jit-arm64",
+    "rsemu-cpu-m68k?/jit-arm64",
+    "rsemu-cpu-riscv?/jit-arm64",
+    "rsemu-cpu-x86?/jit-arm64",
+    "rsemu-cpu-arm/jit-arm64",
+]
 
 # The WebAssembly code generator (src/jit/wasm): ROADMAP.md §11.4, "The JIT
 # without `mmap`". wasm has no writable-then-executable memory, so an IR block
@@ -1656,7 +1778,12 @@ accel-kvm = ["std", "dep:rsemu-accel", "rsemu-accel/accel-kvm"]
 # documented and undocumented opcode, a disassembler generated from the same
 # table, and the RP2A03 (NES) variant selected by a construction property. Adds
 # no dependencies and is `no_std + alloc`.
-cpu-mos6502 = ["dep:rsemu-cpu-mos6502", "rsemu-cpu-mos6502/cpu-mos6502", "rsemu-dev-apple/cpu-mos6502", "rsemu-dev-nes?/cpu-mos6502"]
+cpu-mos6502 = [
+    "dep:rsemu-cpu-mos6502",
+    "rsemu-cpu-mos6502/cpu-mos6502",
+    "rsemu-dev-apple/cpu-mos6502",
+    "rsemu-dev-nes?/cpu-mos6502",
+]
 
 # The WDC W65C816S core (src/cpu/w65c816), the CPU of the SNES and the Apple
 # IIGS: a cycle-accurate interpreter of the full instruction set in emulation
@@ -1874,7 +2001,12 @@ dev-arm-l2c310 = ["dev-arm", "rsemu-dev-platform/dev-arm-l2c310"]
 # feature, because the second board adds no class -- what it adds is a
 # requester-to-CPU-interface map in the GIC and a reset vector that parks
 # everything but the boot processor.
-machine-arm64-virt = ["cpu-arm-a64", "dev-arm", "dev-virtio", "rsemu-dev-platform/machine-arm64-virt"]
+machine-arm64-virt = [
+    "cpu-arm-a64",
+    "dev-arm",
+    "dev-virtio",
+    "rsemu-dev-platform/machine-arm64-virt",
+]
 
 # The `arm926` board (machines/arm926.machine plus the classes it names): a bare
 # ARM926EJ-S SoC skeleton -- an ARMv5TE core, a boot ROM at the reset vector,
@@ -1951,7 +2083,14 @@ dev-uart-ns16550 = ["rsemu-dev-platform/dev-uart-ns16550", "rsemu-accel?/dev-uar
 # Renesas SH7780 Hardware Manual (SCIF §25, TMU §22), the R-Car SCIF/HSCIF and
 # DU chapters, and a black-box trace of a real DU driver's register writes.
 # `no_std + alloc`, no `unsafe`, no dependencies.
-dev-rcar = ["dev-sd-card", "bus-uart", "bus-spi", "bus-i2c", "dep:rsemu-dev-rcar", "rsemu-dev-rcar/dev-rcar"]
+dev-rcar = [
+    "dev-sd-card",
+    "bus-uart",
+    "bus-spi",
+    "bus-i2c",
+    "dep:rsemu-dev-rcar",
+    "rsemu-dev-rcar/dev-rcar",
+]
 
 # Broadcom BCM2835 on-chip peripherals (src/dev/bcm2835), the SoC of the
 # Raspberry Pi Zero and Model A/B/B+: the ARM interrupt controller, the system
@@ -1970,7 +2109,16 @@ dev-rcar = ["dev-sd-card", "bus-uart", "bus-spi", "bus-i2c", "dep:rsemu-dev-rcar
 # *BCM2835 ARM Peripherals* and its public errata, the Raspberry Pi
 # Foundation's public boot and mailbox documentation, and for MMAL the BSD
 # `userland` headers. `no_std + alloc`, no dependencies.
-dev-bcm2835 = ["dev-sd-card", "dev-fdt", "bus-uart", "bus-spi", "bus-i2c", "dev-camera", "dep:rsemu-dev-bcm2835", "rsemu-dev-bcm2835/dev-bcm2835"]
+dev-bcm2835 = [
+    "dev-sd-card",
+    "dev-fdt",
+    "bus-uart",
+    "bus-spi",
+    "bus-i2c",
+    "dev-camera",
+    "dep:rsemu-dev-bcm2835",
+    "rsemu-dev-bcm2835/dev-bcm2835",
+]
 
 # The `raspi0` board (machines/raspi0.machine): a Raspberry Pi Zero -- a
 # BCM2835 with its ARM1176JZF-S (ARMv6KZ, VFPv2, the VMSAv6 MMU), 512 MiB of
@@ -1978,14 +2126,26 @@ dev-bcm2835 = ["dev-sd-card", "dev-fdt", "bus-uart", "bus-spi", "bus-i2c", "dev-
 # whose FAT partition the modelled firmware hand-off boots a Linux kernel
 # from, as the SeedSigner OS `pi0` image does; its USB OTG port is the dwc2
 # core with buffer DMA, a mouse optionally plugged in. Adds no dependencies.
-machine-raspi0 = ["cpu-arm-aprofile-vfp", "dev-arm", "dev-bcm2835", "dev-usb-dwc2", "dev-usb-hid", "rsemu-dev-bcm2835/machine-raspi0"]
+machine-raspi0 = [
+    "cpu-arm-aprofile-vfp",
+    "dev-arm",
+    "dev-bcm2835",
+    "dev-usb-dwc2",
+    "dev-usb-hid",
+    "rsemu-dev-bcm2835/machine-raspi0",
+]
 
 # The `seedsigner` board (machines/seedsigner.machine): `raspi0` with the
 # Waveshare 1.3" LCD HAT SeedSigner is built from -- its ST7789 240x240 panel
 # on SPI0 as the host display, and its joystick and three keys on GPIO, which
 # the host's arrow keys, Return and 1-3 press. Extends raspi0.machine rather
 # than copying it. Adds no dependencies.
-machine-seedsigner = ["machine-raspi0", "dev-st77xx", "dev-keypad-matrix", "rsemu-dev-bcm2835/machine-seedsigner"]
+machine-seedsigner = [
+    "machine-raspi0",
+    "dev-st77xx",
+    "dev-keypad-matrix",
+    "rsemu-dev-bcm2835/machine-seedsigner",
+]
 
 # An external watchdog kicked by a pin (src/dev/watchdog.rs, `watchdog.pin`):
 # the supervisor chip or companion MCU that pulls a SoC's reset when the GPIO
@@ -2258,7 +2418,12 @@ dev-navi = ["bus-uart", "bus-spi", "dep:rsemu-dev-rcar", "rsemu-dev-rcar/dev-nav
 # transport and the two devices, and this feature only teaches them how a
 # RISC-V device tree names one. A board that wants a virtio disk asks for
 # `dev-virtio`; `machines/riscv-virt.machine` does.
-dev-riscv = ["dev-fdt", "dev-uart-ns16550", "rsemu-dev-storage/dev-riscv", "rsemu-dev-platform/dev-riscv"]
+dev-riscv = [
+    "dev-fdt",
+    "dev-uart-ns16550",
+    "rsemu-dev-storage/dev-riscv",
+    "rsemu-dev-platform/dev-riscv",
+]
 
 # virtio (src/dev/virtio): the transport-agnostic core -- split virtqueues,
 # feature negotiation, the status handshake -- the **MMIO transport** (§4.2,
@@ -2464,7 +2629,14 @@ dev-stm32-dcmi = ["dev-stm32", "dev-camera", "rsemu-dev-stm32/dev-stm32-dcmi"]
 # into the part can be backed by a host file (`--drive firmware=flash.bin`)
 # and `Device::flush` writes it back at the end of a run. That feature is
 # empty -- no dependency, one `no_std` module.
-dev-flash-spinor = ["bus-spi", "dev-medium", "rsemu-dev-storage/dev-flash-spinor", "rsemu-dev-stm32?/dev-flash-spinor", "rsemu-dev-rp2?/dev-flash-spinor", "rsemu-dev-k210?/dev-flash-spinor"]
+dev-flash-spinor = [
+    "bus-spi",
+    "dev-medium",
+    "rsemu-dev-storage/dev-flash-spinor",
+    "rsemu-dev-stm32?/dev-flash-spinor",
+    "rsemu-dev-rp2?/dev-flash-spinor",
+    "rsemu-dev-k210?/dev-flash-spinor",
+]
 # QSPI pseudo-static RAM (src/dev/psram.rs): an AP Memory **APS6404L**-class
 # part -- the two to eight megabytes of RAM a microcontroller board hangs off
 # its OCTOSPI when the die's own SRAM runs out. Read (03h), fast read (0Bh),
@@ -2478,7 +2650,12 @@ dev-flash-spinor = ["bus-spi", "dev-medium", "rsemu-dev-storage/dev-flash-spinor
 # time the chip select may stay low before the array goes unrefreshed -- as a
 # cycle budget the part checks and reports. Written from the APS6404L
 # datasheet. Needs `bus-spi`.
-dev-psram-qspi = ["bus-spi", "rsemu-dev-storage/dev-psram-qspi", "rsemu-dev-stm32?/dev-psram-qspi", "rsemu-dev-rp2?/dev-psram-qspi"]
+dev-psram-qspi = [
+    "bus-spi",
+    "rsemu-dev-storage/dev-psram-qspi",
+    "rsemu-dev-stm32?/dev-psram-qspi",
+    "rsemu-dev-rp2?/dev-psram-qspi",
+]
 # The I2C bus (src/bus/i2c): the fabric, in both modelling styles that
 # docs/buses/low-speed.md asks to be deliberate rather than accidental.
 # `transactional` hands a bus event to the slave in one call; `wired` makes SCL
@@ -2575,7 +2752,13 @@ dev-st25r3916 = ["bus-i2c", "rsemu-dev-secure/dev-st25r3916"]
 # the same keys and hash the same. `dev-medium` because the part is EEPROM a
 # guest writes: `drive` names a host medium holding the zones and the
 # counters, read at construction and written back when a run ends.
-dev-atecc = ["bus-i2c", "bus-swi", "dev-medium", "rsemu-dev-secure/dev-atecc", "rsemu-dev-stm32?/dev-atecc"]
+dev-atecc = [
+    "bus-i2c",
+    "bus-swi",
+    "dev-medium",
+    "rsemu-dev-secure/dev-atecc",
+    "rsemu-dev-stm32?/dev-atecc",
+]
 
 # The Infineon OPTIGA Trust M (SLS32AIA) secure element
 # (src/dev/infineon/optiga/): the part Trezor's Safe 3, 5 and 7 pair their MCU
@@ -2666,7 +2849,12 @@ dev-stm32-i2c = ["dev-stm32", "bus-i2c", "dep:rsemu-dev-stm32", "rsemu-dev-stm32
 # -- on the transactional link; the wired link needs a combined bit engine that
 # `bus::i2c` does not have yet, and the module says so. Written from ST RM0351
 # Rev. 9 chapter 39, cited by section. Needs `bus-i2c` and `dev-stm32`.
-dev-stm32-i2c-v2 = ["dev-stm32", "bus-i2c", "dep:rsemu-dev-stm32", "rsemu-dev-stm32/dev-stm32-i2c-v2"]
+dev-stm32-i2c-v2 = [
+    "dev-stm32",
+    "bus-i2c",
+    "dep:rsemu-dev-stm32",
+    "rsemu-dev-stm32/dev-stm32-i2c-v2",
+]
 
 
 # The STM32 SPI master (src/dev/stm32/spi.rs): CR1/CR2, SR, DR, CRCPR and the
@@ -2745,14 +2933,27 @@ dev-stm32-tim = ["dep:rsemu-dev-stm32", "rsemu-dev-stm32/dev-stm32-tim"]
 # SPI-NOR part on the bus -- the smallest machine that exercises a serial flash
 # both ways, indirectly through a controller and by executing out of a
 # memory-mapped window. Adds no dependencies.
-machine-spi-flash = ["cpu-riscv", "dev-stm32-spi", "dev-stm32-octospi", "dev-flash-spinor", "dep:rsemu-dev-stm32", "rsemu-dev-stm32/machine-spi-flash"]
+machine-spi-flash = [
+    "cpu-riscv",
+    "dev-stm32-spi",
+    "dev-stm32-octospi",
+    "dev-flash-spinor",
+    "dep:rsemu-dev-stm32",
+    "rsemu-dev-stm32/machine-spi-flash",
+]
 
 # The RISC-V `virt` board as a machine (machines/riscv-virt.machine plus the
 # classes it names): the first machine rsemu can boot real system software on.
 # `rsemu run riscv-virt --firmware fw.bin` loads an image at 0x80000000, hands
 # it a generated device tree in a1 and the hart id in a0, and puts its console
 # on the terminal. Adds no dependencies.
-machine-riscv-virt = ["cpu-riscv", "dev-riscv", "dev-virtio", "dev-flash-cfi", "rsemu-dev-platform/machine-riscv-virt"]
+machine-riscv-virt = [
+    "cpu-riscv",
+    "dev-riscv",
+    "dev-virtio",
+    "dev-flash-cfi",
+    "rsemu-dev-platform/machine-riscv-virt",
+]
 
 # The ARMv7E-M core (src/cpu/arm/v7m): a Cortex-M4/M7-class interpreter —
 # the whole T32 instruction set in both encoding widths, `IT` blocks, the DSP
@@ -2860,7 +3061,12 @@ cpu-arm-v6m = ["cpu-arm-v7m", "rsemu-cpu-arm/cpu-arm-v6m"]
 # both want `jit` beside this feature, which builds the engine; the
 # interpreter is the default. Needs `cpu-arm-v7m` for the core and `ir` for
 # the block types. Adds no dependencies and is `no_std + alloc`.
-cpu-arm-v7m-lift = ["cpu-arm-v7m", "ir", "rsemu-cpu-arm/cpu-arm-v7m-lift", "rsemu-dev-stm32?/cpu-arm-v7m-lift"]
+cpu-arm-v7m-lift = [
+    "cpu-arm-v7m",
+    "ir",
+    "rsemu-cpu-arm/cpu-arm-v7m-lift",
+    "rsemu-dev-stm32?/cpu-arm-v7m-lift",
+]
 
 # STM32 peripherals (src/dev/stm32): a GPIO port and a USART, as separate
 # classes a `.machine` file places at the addresses its reference manual gives
@@ -2980,7 +3186,11 @@ dev-stm32-dma2d = ["dep:rsemu-dev-stm32", "rsemu-dev-stm32/dev-stm32-dma2d"]
 # `err`) and the RCC gate pins. Written from ST RM0433 Rev 9 and CMSIS
 # `stm32h743xx.h` (Apache-2.0); no emulator, driver or HAL source was consulted
 # (ROADMAP.md S1). `no_std + alloc`, no `unsafe`, no dependencies.
-dev-stm32-ltdc = ["rsemu-dev-display/dev-stm32-ltdc", "dep:rsemu-dev-stm32", "rsemu-dev-stm32/dev-stm32-ltdc"]
+dev-stm32-ltdc = [
+    "rsemu-dev-display/dev-stm32-ltdc",
+    "dep:rsemu-dev-stm32",
+    "rsemu-dev-stm32/dev-stm32-ltdc",
+]
 
 # The STM32 DSI Host (src/dev/stm32/dsi.rs), class `st.dsi`: the MIPI DSI
 # controller and wrapper of the STM32F469/F479 (RM0386, DSI Host chapter), at
@@ -3601,7 +3811,11 @@ dev-stm32-adc = ["dep:rsemu-dev-stm32", "rsemu-dev-stm32/dev-stm32-adc"]
 # from ST RM0351 Rev 11 S26; ST's STMTouch library was not read and no
 # emulator source was consulted (ROADMAP.md S1). `no_std + alloc`, no
 # `unsafe`, no dependencies.
-dev-stm32-tsc = ["rsemu-dev-periph/dev-stm32-tsc", "dep:rsemu-dev-stm32", "rsemu-dev-stm32/dev-stm32-tsc"]
+dev-stm32-tsc = [
+    "rsemu-dev-periph/dev-stm32-tsc",
+    "dep:rsemu-dev-stm32",
+    "rsemu-dev-stm32/dev-stm32-tsc",
+]
 
 # The STM32WB's second core, CPU2, as the firmware on it behaves
 # (src/dev/stm32/wb_cpu2.rs): one class, `st.wb-cpu2`. The real CPU2 runs ST's
@@ -3806,7 +4020,13 @@ machine-stm32u575 = [
 # TAMP) and the public key accelerator (PKA) are modelled; AES and OTFDEC are
 # not. Pulls `purecrypto` -- permitted -- through `dev-stm32-saes` and
 # `dev-stm32-pka`.
-machine-stm32u585 = ["machine-stm32u575", "dev-stm32-hash", "dev-stm32-saes", "dev-stm32-pka", "rsemu-dev-stm32/machine-stm32u585"]
+machine-stm32u585 = [
+    "machine-stm32u575",
+    "dev-stm32-hash",
+    "dev-stm32-saes",
+    "dev-stm32-pka",
+    "rsemu-dev-stm32/machine-stm32u585",
+]
 
 # The STM32U585 with TrustZone enabled (machines/stm32u585-tz.machine, from
 # the same generator): the TZEN option bit set, so the Cortex-M33 has the
@@ -3816,7 +4036,11 @@ machine-stm32u585 = ["machine-stm32u575", "dev-stm32-hash", "dev-stm32-saes", "d
 # peripheral and SRAM block by security state and privilege; the flash
 # interface has its Secure register set and watermarks. What Trezor's
 # Safe 5 and Safe 3 rev. B run on. Adds no dependencies.
-machine-stm32u585-tz = ["machine-stm32u585", "dev-stm32-gtzc", "rsemu-dev-stm32/machine-stm32u585-tz"]
+machine-stm32u585-tz = [
+    "machine-stm32u585",
+    "dev-stm32-gtzc",
+    "rsemu-dev-stm32/machine-stm32u585-tz",
+]
 
 # The STM32U5G9 with TrustZone enabled (machines/stm32u5g9-tz.machine, from
 # the same generator): the larger U5 die the Trezor Safe 7's images name --
@@ -3825,7 +4049,12 @@ machine-stm32u585-tz = ["machine-stm32u585", "dev-stm32-gtzc", "rsemu-dev-stm32/
 # "u5"`), the GFXMMU's virtual buffers, the GPU2D's register block, the DMA2D,
 # the JPEG codec and DCACHE2, each behind GTZC1, and everything
 # `machine-stm32u585-tz` has. Adds no dependencies.
-machine-stm32u5g9-tz = ["machine-stm32u585-tz", "dev-stm32-ltdc", "dev-stm32-dsi", "rsemu-dev-stm32/machine-stm32u5g9-tz"]
+machine-stm32u5g9-tz = [
+    "machine-stm32u585-tz",
+    "dev-stm32-ltdc",
+    "dev-stm32-dsi",
+    "rsemu-dev-stm32/machine-stm32u5g9-tz",
+]
 
 # The STM32WB55 board (machines/stm32wb55.machine, generated with its WB35
 # sibling by scripts/gen-stm32wb-machines.py): an STM32WB55RG as on ST's
@@ -3879,7 +4108,12 @@ machine-stm32wb35 = ["machine-stm32wb55", "rsemu-dev-stm32/machine-stm32wb35"]
 # embedder reaches. The analogue blocks are mapped as read-as-zero
 # placeholders, not modelled. docs/platforms/nrf52.md has the account. Adds no
 # dependencies beyond `dev-nrf52`'s.
-machine-nrf52832 = ["cpu-arm-v7m", "cpu-arm-v7m-fp", "dev-nrf52", "rsemu-dev-nrf52/machine-nrf52832"]
+machine-nrf52832 = [
+    "cpu-arm-v7m",
+    "cpu-arm-v7m-fp",
+    "dev-nrf52",
+    "rsemu-dev-nrf52/machine-nrf52832",
+]
 
 # The nRF52840 board (machines/nrf52840.machine): the nRF52832's core with
 # 1 MiB of flash, 256 KiB of RAM, GPIO port P1, UARTE1 and SPIM3, as on the
@@ -3897,7 +4131,12 @@ machine-nrf52840 = ["machine-nrf52832", "rsemu-dev-nrf52/machine-nrf52840"]
 # services behind a stub ROM of ours. HMATRIX is a read-as-zero placeholder.
 # docs/platforms/samd51.md has the account. Adds no dependencies beyond
 # `dev-samd51`'s.
-machine-samd51j20a = ["cpu-arm-v7m", "cpu-arm-v7m-fp", "dev-samd51", "rsemu-dev-samd51/machine-samd51j20a"]
+machine-samd51j20a = [
+    "cpu-arm-v7m",
+    "cpu-arm-v7m-fp",
+    "dev-samd51",
+    "rsemu-dev-samd51/machine-samd51j20a",
+]
 
 # The BitBox02 board (machines/bitbox02.machine): the ATSAMD51J20A board with
 # what a BitBox02's firmware needs around it to start -- an ATECC608A on
@@ -3906,7 +4145,12 @@ machine-samd51j20a = ["cpu-arm-v7m", "cpu-arm-v7m-fp", "dev-samd51", "rsemu-dev-
 # and the SH1107 OLED on SERCOM3's SPI, whose picture reaches the host display.
 # Runs a released firmware (the image layout is in the machine file). Adds
 # `dev-atecc`, and with it `purecrypto`, and `dev-ssd1306`.
-machine-bitbox02 = ["machine-samd51j20a", "dev-atecc", "dev-ssd1306", "rsemu-dev-samd51/machine-bitbox02"]
+machine-bitbox02 = [
+    "machine-samd51j20a",
+    "dev-atecc",
+    "dev-ssd1306",
+    "rsemu-dev-samd51/machine-bitbox02",
+]
 
 # The STM32L476 board (machines/stm32l476.machine, generated by
 # scripts/gen-stm32l4-machines.py): an STM32L476RG as on ST's NUCLEO-L476RG --
@@ -4070,7 +4314,12 @@ machine-stm32f205 = [
 # call gate and protected segments are enforced (a violation is a system reset
 # with `RCC_CSR.FWRSTF`). The L476's classes plus `dev-stm32-firewall` and
 # the CRS (`dev-stm32-crs`); adds no dependencies.
-machine-stm32l496 = ["machine-stm32l476", "dev-stm32-firewall", "dev-stm32-crs", "rsemu-dev-stm32/machine-stm32l496"]
+machine-stm32l496 = [
+    "machine-stm32l476",
+    "dev-stm32-firewall",
+    "dev-stm32-crs",
+    "rsemu-dev-stm32/machine-stm32l496",
+]
 
 # The STM32H743 board (machines/stm32h743.machine): an STM32H743ZI as on ST's
 # NUCLEO-H743ZI2 -- a Cortex-M7 with its 16 KiB instruction and data caches,
@@ -4143,7 +4392,12 @@ machine-stm32h743 = [
 # Written from ST RM0433 (S35, S36), DS12117 and the CMSIS stm32h753xx.h
 # (Apache-2.0). Adds no dependencies beyond the already-permitted
 # `purecrypto` that `dev-stm32-cryp` brings.
-machine-stm32h753 = ["machine-stm32h743", "dev-stm32-cryp", "dev-stm32-hash", "rsemu-dev-stm32/machine-stm32h753"]
+machine-stm32h753 = [
+    "machine-stm32h743",
+    "dev-stm32-cryp",
+    "dev-stm32-hash",
+    "rsemu-dev-stm32/machine-stm32h753",
+]
 
 # The STM32H747 board (machines/stm32h747.machine): an STM32H747XI as on ST's
 # STM32H747I-DISCO, modelled from its Cortex-M7's side (RM0399) -- the H743
@@ -4180,7 +4434,12 @@ machine-stm32h747 = [
 # from RM0399 Rev 5 and the CMSIS stm32h757xx.h (Apache-2.0). Adds no
 # dependencies beyond the already-permitted `purecrypto` that
 # `dev-stm32-cryp` brings.
-machine-stm32h757 = ["machine-stm32h747", "dev-stm32-cryp", "dev-stm32-hash", "rsemu-dev-stm32/machine-stm32h757"]
+machine-stm32h757 = [
+    "machine-stm32h747",
+    "dev-stm32-cryp",
+    "dev-stm32-hash",
+    "rsemu-dev-stm32/machine-stm32h757",
+]
 
 # The STM32L4S5 board (machines/stm32l4s5.machine, the third entry in
 # scripts/gen-stm32l4-machines.py): an STM32L4S5VI -- the STM32L4+ of RM0432,
@@ -4220,7 +4479,16 @@ machine-stm32l4s5 = [
 # `dev-medium` because the OTP (`rp.otp`) is storage a guest writes: its fuse
 # array can be a host file (`--drive otp=otp.bin`), through the seam every
 # drive uses. That feature is empty -- no dependency, one `no_std` module.
-dev-rp2350 = ["dev-arm", "bus-spi", "bus-i2c", "bus-usb", "dev-medium", "rsemu-dev-platform/dev-rp2350", "dep:rsemu-dev-rp2", "rsemu-dev-rp2/dev-rp2350"]
+dev-rp2350 = [
+    "dev-arm",
+    "bus-spi",
+    "bus-i2c",
+    "bus-usb",
+    "dev-medium",
+    "rsemu-dev-platform/dev-rp2350",
+    "dep:rsemu-dev-rp2",
+    "rsemu-dev-rp2/dev-rp2350",
+]
 
 # Nordic nRF52 peripherals (src/dev/nrf52/): the tasks/events/shortcuts shape
 # every nRF block shares, written once, and the PPI that routes any block's
@@ -4246,7 +4514,15 @@ dev-nrf52 = ["bus-spi", "bus-i2c", "dep:rsemu-dev-nrf52", "rsemu-dev-nrf52/dev-n
 # the board, `dev-sd-card` for the card the SDHC drives, and `purecrypto`
 # (permitted) for the AES and ICM hashes. `no_std +
 # alloc`, no `unsafe`.
-dev-samd51 = ["bus-spi", "bus-i2c", "bus-uart", "bus-usb", "dev-sd-card", "dep:rsemu-dev-samd51", "rsemu-dev-samd51/dev-samd51"]
+dev-samd51 = [
+    "bus-spi",
+    "bus-i2c",
+    "bus-uart",
+    "bus-usb",
+    "dev-sd-card",
+    "dep:rsemu-dev-samd51",
+    "rsemu-dev-samd51/dev-samd51",
+]
 
 # The RP2350A board (machines/rp2350a.machine plus the classes it names): a
 # Raspberry Pi RP2350A as a Pico 2 carries it -- two Cortex-M33 cores with
@@ -4304,7 +4580,14 @@ machine-rp2350a-riscv = [
 # controller is the DW_apb_i2c core the RP2350 shares (src/dev/dw_apb_i2c.rs,
 # compiled for either chip); `dev-uart-ns16550` is the 16550 core UART1-3
 # wrap rather than copy.
-dev-k210 = ["bus-spi", "bus-i2c", "dev-uart-ns16550", "rsemu-dev-platform/dev-k210", "dep:rsemu-dev-k210", "rsemu-dev-k210/dev-k210"]
+dev-k210 = [
+    "bus-spi",
+    "bus-i2c",
+    "dev-uart-ns16550",
+    "rsemu-dev-platform/dev-k210",
+    "dep:rsemu-dev-k210",
+    "rsemu-dev-k210/dev-k210",
+]
 
 # The Kendryte K210 (machines/k210-soc.machine, and machines/k210.machine on a
 # Maix Dock's board): two RV64GC harts with the
@@ -4334,7 +4617,12 @@ machine-k210 = [
 # 135x240 ST7789 IPS panel, its AXP192 power-management IC on I2C0 and its A
 # and B buttons on GPIO -- the board Krux's `maixpy_m5stickv` build runs on.
 # Adds no dependencies.
-machine-m5stickv = ["machine-k210", "dev-axp192", "dev-keypad-matrix", "rsemu-dev-k210/machine-m5stickv"]
+machine-m5stickv = [
+    "machine-k210",
+    "dev-axp192",
+    "dev-keypad-matrix",
+    "rsemu-dev-k210/machine-m5stickv",
+]
 
 # Sipeed's Maix Amigo (machines/maix-amigo.machine): the K210 of
 # `machine-k210` (its chip-only base, machines/k210-soc.machine) with its 3.5"
@@ -4386,7 +4674,13 @@ machine-z80-mini = ["cpu-z80", "rsemu-cpu-z80/machine-z80-mini"]
 # schedule runs on its own clock a microframe at a time and the claim worth
 # making needs a program executing. The `firmware` slot takes that program and
 # the `usb0` slot takes the disk.
-machine-usb-mini = ["cpu-riscv", "dev-riscv", "dev-usb-ehci", "dev-usb-msd", "rsemu-dev-usb/machine-usb-mini"]
+machine-usb-mini = [
+    "cpu-riscv",
+    "dev-riscv",
+    "dev-usb-ehci",
+    "dev-usb-msd",
+    "rsemu-dev-usb/machine-usb-mini",
+]
 
 # The `xhci-mini` board (machines/xhci-mini.machine plus the classes it names):
 # the same shape as `usb-mini` — a RISC-V hart, RAM, a PLIC and a `usb.storage`
@@ -4401,7 +4695,13 @@ machine-usb-mini = ["cpu-riscv", "dev-riscv", "dev-usb-ehci", "dev-usb-msd", "rs
 #
 # The `firmware` media slot takes the program the hart runs, and the `usb0` slot
 # takes the disk.
-machine-xhci-mini = ["cpu-riscv", "dev-riscv", "dev-usb-xhci", "dev-usb-msd", "rsemu-dev-usb/machine-xhci-mini"]
+machine-xhci-mini = [
+    "cpu-riscv",
+    "dev-riscv",
+    "dev-usb-xhci",
+    "dev-usb-msd",
+    "rsemu-dev-usb/machine-xhci-mini",
+]
 
 # The `xhci-pci-mini` board (machines/xhci-pci-mini.machine plus the classes it
 # names): **the first board in this tree with a screen and a mouse at once**.
@@ -4419,7 +4719,13 @@ machine-xhci-mini = ["cpu-riscv", "dev-riscv", "dev-usb-xhci", "dev-usb-msd", "r
 # **No processor**, for the reason `nvme-mini` has none: every register is
 # reached through an address space and a test drives those directly, so a core
 # would mean shipping firmware and would prove nothing more about the transport.
-machine-xhci-pci-mini = ["dev-usb-xhci-pci", "dev-usb-hid", "dev-pc-pci", "dev-pc", "rsemu-dev-pc/machine-xhci-pci-mini"]
+machine-xhci-pci-mini = [
+    "dev-usb-xhci-pci",
+    "dev-usb-hid",
+    "dev-pc-pci",
+    "dev-pc",
+    "rsemu-dev-pc/machine-xhci-pci-mini",
+]
 
 # The `hub-mini` board (machines/hub-mini.machine plus the classes it names):
 # `usb-mini` with a **hub** inserted between the EHCI and the disk, and nothing
@@ -4430,7 +4736,14 @@ machine-xhci-pci-mini = ["dev-usb-xhci-pci", "dev-usb-hid", "dev-pc-pci", "dev-p
 # not have routed. The disk sits where the hub's one-based port numbers and the
 # fabric's zero-based indices disagree, so a conversion bug fails the test rather
 # than cancelling out. `tests/usb_hub.rs` boots it.
-machine-hub-mini = ["cpu-riscv", "dev-riscv", "dev-usb-ehci", "dev-usb-hub", "dev-usb-msd", "rsemu-dev-usb/machine-hub-mini"]
+machine-hub-mini = [
+    "cpu-riscv",
+    "dev-riscv",
+    "dev-usb-ehci",
+    "dev-usb-hub",
+    "dev-usb-msd",
+    "rsemu-dev-usb/machine-hub-mini",
+]
 
 # The Sharp SM83 core (src/cpu/sm83): the Game Boy's processor, an M-cycle
 # accurate interpreter with all 256 base and 256 $CB encodings, the eleven
@@ -4553,7 +4866,14 @@ machine-sms = ["cpu-z80", "dev-sms", "rsemu-dev-sms/machine-sms"]
 # tables. Gated against SingleStepTests/8088 — a corpus captured from real
 # silicon — run both as an 8088 and as a 386. Adds no dependencies and is
 # `no_std + alloc`.
-cpu-x86 = ["float", "dep:rsemu-cpu-x86", "rsemu-cpu-x86/cpu-x86", "rsemu-usermode?/cpu-x86", "rsemu-accel?/cpu-x86", "rsemu-dev-pc?/cpu-x86"]
+cpu-x86 = [
+    "float",
+    "dep:rsemu-cpu-x86",
+    "rsemu-cpu-x86/cpu-x86",
+    "rsemu-usermode?/cpu-x86",
+    "rsemu-accel?/cpu-x86",
+    "rsemu-dev-pc?/cpu-x86",
+]
 
 # The chips an IBM PC/AT-class board is built from (src/dev/pc): two 8259A
 # interrupt controllers, an 8254 timer, an 8042 keyboard controller with the
@@ -5140,7 +5460,11 @@ machine-pc-at = [
 # the window existed. The second processor comes up parked in wait-for-SIPI and
 # runs only when firmware sends it the MP specification's INIT/Start-Up pair.
 # Same parts as `machine-pc-at`, so it adds no dependencies.
-machine-pc-at-smp = ["machine-pc-at", "rsemu-dev-pc/machine-pc-at-smp", "rsemu-ffi?/machine-pc-at-smp"]
+machine-pc-at-smp = [
+    "machine-pc-at",
+    "rsemu-dev-pc/machine-pc-at-smp",
+    "rsemu-ffi?/machine-pc-at-smp",
+]
 
 # The same lineage stripped to its interrupt path (machines/pc-apic.machine):
 # **two** x86s with a local APIC each, the two cascaded 8259As, an I/O APIC and
@@ -5256,7 +5580,13 @@ machine-q35-uefi = [
 # one had put it -- so this board linked a PLIC, a CLINT and virtio to get a
 # serial port. The chip has moved to `dev/uart/`; the class name never changed,
 # so `machines/pc64.machine` did not either.
-machine-pc64 = ["cpu-x86", "dev-pc", "dev-uart-ns16550", "dev-linuxboot", "rsemu-dev-pc/machine-pc64"]
+machine-pc64 = [
+    "cpu-x86",
+    "dev-pc",
+    "dev-uart-ns16550",
+    "dev-linuxboot",
+    "rsemu-dev-pc/machine-pc64",
+]
 
 # The in-house legacy PC BIOS (src/fw/pcbios): a 64 KiB real-mode ROM image
 # this crate assembles itself, so `pc-at` boots with nothing supplied from
@@ -5275,7 +5605,12 @@ machine-pc64 = ["cpu-x86", "dev-pc", "dev-uart-ns16550", "dev-linuxboot", "rsemu
 # ACPI RSDP/RSDT/XSDT/FADT/MADT/DSDT set, and SMBIOS — generated from the
 # machine description rather than written down, so a board with two processors
 # publishes two. Adds no dependencies and is `no_std + alloc`.
-fw-pcbios = ["dep:rsemu-fw-pcbios", "rsemu-fw-pcbios/fw-pcbios", "rsemu-dev-pc?/fw-pcbios", "rsemu-ffi?/fw-pcbios"]
+fw-pcbios = [
+    "dep:rsemu-fw-pcbios",
+    "rsemu-fw-pcbios/fw-pcbios",
+    "rsemu-dev-pc?/fw-pcbios",
+    "rsemu-ffi?/fw-pcbios",
+]
 
 # The Motorola 680x0 core (src/cpu/m68k): an interpreter that models the
 # 68000's two-word prefetch queue explicitly, charges four cycles per bus access
@@ -5372,7 +5707,12 @@ machine-mips-mini = ["cpu-mips", "rsemu-cpu-mips/machine-mips-mini"]
 # not a build flag. Ships a disassembler generated from the same instruction
 # table and the syscall/breakpoint/fault exit seam. Adds no dependencies and
 # is `no_std + alloc`.
-cpu-xtensa = ["float", "dep:rsemu-cpu-xtensa", "rsemu-cpu-xtensa/cpu-xtensa", "rsemu-dev-esp32?/cpu-xtensa"]
+cpu-xtensa = [
+    "float",
+    "dep:rsemu-cpu-xtensa",
+    "rsemu-cpu-xtensa/cpu-xtensa",
+    "rsemu-dev-esp32?/cpu-xtensa",
+]
 
 # Espressif ESP32 and ESP32-S3 on-chip peripherals (src/dev/esp32), the SoCs
 # of the Blockstream Jade and Jade Plus: the interrupt matrix, the ESP32's
@@ -5392,7 +5732,16 @@ cpu-xtensa = ["float", "dep:rsemu-cpu-xtensa", "rsemu-cpu-xtensa/cpu-xtensa", "r
 # from Espressif's ESP32 and ESP32-S3 Technical Reference Manuals and
 # ESP-IDF's Apache-2.0 register headers. `no_std + alloc`; pulls `purecrypto`
 # -- permitted -- for the AES cipher (and, in tests, the reference hashes).
-dev-esp32 = ["bus-spi", "bus-uart", "bus-i2c", "dev-flash-spinor", "dev-psram-qspi", "dev-camera", "dep:rsemu-dev-esp32", "rsemu-dev-esp32/dev-esp32"]
+dev-esp32 = [
+    "bus-spi",
+    "bus-uart",
+    "bus-i2c",
+    "dev-flash-spinor",
+    "dev-psram-qspi",
+    "dev-camera",
+    "dep:rsemu-dev-esp32",
+    "rsemu-dev-esp32/dev-esp32",
+]
 
 # The `esp32` board (machines/esp32.machine): an ESP32-D0WDQ6-V3, two Xtensa
 # LX6 cores at 240 MHz, 520 KiB of SRAM, 4 MiB of flash and 4 MiB of PSRAM
@@ -5401,7 +5750,14 @@ dev-esp32 = ["bus-spi", "bus-uart", "bus-i2c", "dev-flash-spinor", "dev-psram-qs
 # keypad.matrix the host presses). Boots an ESP-IDF flash through
 # its second-stage bootloader, or an app image directly, on a behavioural
 # model of the mask ROM. Adds no dependencies.
-machine-esp32 = ["cpu-xtensa", "dev-esp32", "dev-st77xx", "dev-axp192", "dev-keypad-matrix", "rsemu-dev-esp32/machine-esp32"]
+machine-esp32 = [
+    "cpu-xtensa",
+    "dev-esp32",
+    "dev-st77xx",
+    "dev-axp192",
+    "dev-keypad-matrix",
+    "rsemu-dev-esp32/machine-esp32",
+]
 
 # The `esp32s3` board (machines/esp32s3.machine): an ESP32-S3-PICO-1-N8R8, two
 # Xtensa LX7 cores at 240 MHz, 512 KiB of SRAM, 8 MiB of flash and 8 MiB of
@@ -5410,7 +5766,16 @@ machine-esp32 = ["cpu-xtensa", "dev-esp32", "dev-st77xx", "dev-axp192", "dev-key
 # (dwc2) and its three buttons (a keypad.matrix the host presses). Boots an ESP-IDF flash through its second-stage bootloader, or an
 # app image directly, on a behavioural model of the mask ROM. Adds no
 # dependencies.
-machine-esp32s3 = ["cpu-xtensa", "dev-esp32", "dev-st77xx", "dev-usb-dwc2", "dev-sgm7220", "dev-i2c-regfile", "dev-keypad-matrix", "rsemu-dev-esp32/machine-esp32s3"]
+machine-esp32s3 = [
+    "cpu-xtensa",
+    "dev-esp32",
+    "dev-st77xx",
+    "dev-usb-dwc2",
+    "dev-sgm7220",
+    "dev-i2c-regfile",
+    "dev-keypad-matrix",
+    "rsemu-dev-esp32/machine-esp32s3",
+]
 
 # The Renesas SH-4A core (src/cpu/sh4a): a 32-bit SuperH interpreter of the
 # PVR.VER = H'20 SH-4A in the SH-4A Software Manual -- every user and
@@ -5695,7 +6060,13 @@ dev-amiga-ide = ["dev-amiga", "dev-ata-disk", "rsemu-dev-amiga/dev-amiga-ide"]
 # is on CIA-A's serial port and the mouse in game port 0, both typed and moved
 # through the record/replay seam. It boots a synthetic ROM. Adds no
 # dependencies.
-machine-amiga-a500 = ["cpu-m68k", "dev-amiga-floppy", "dev-amiga", "dev-mos8520", "rsemu-dev-amiga/machine-amiga-a500"]
+machine-amiga-a500 = [
+    "cpu-m68k",
+    "dev-amiga-floppy",
+    "dev-amiga",
+    "dev-mos8520",
+    "rsemu-dev-amiga/machine-amiga-a500",
+]
 
 # The `amiga-a600` board (machines/amiga-a600.machine): the A500's 68000 and
 # chipset -- Agnus, Denise, Paula, both CIAs, DF0, the keyboard and the mouse
@@ -5704,7 +6075,15 @@ machine-amiga-a500 = ["cpu-m68k", "dev-amiga-floppy", "dev-amiga", "dev-mos8520"
 # Gayle keeps for itself, no trapdoor RAM, no clock and no extended-ROM socket.
 # Kickstart 3.1 boots Workbench 3.1 off an HDF with no floppy. Adds no
 # dependencies.
-machine-amiga-a600 = ["cpu-m68k", "dev-amiga-floppy", "dev-amiga", "dev-mos8520", "dev-amiga-gayle", "dev-ata-disk", "rsemu-dev-amiga/machine-amiga-a600"]
+machine-amiga-a600 = [
+    "cpu-m68k",
+    "dev-amiga-floppy",
+    "dev-amiga",
+    "dev-mos8520",
+    "dev-amiga-gayle",
+    "dev-ata-disk",
+    "rsemu-dev-amiga/machine-amiga-a600",
+]
 
 # The `amiga-a1200` board (machines/amiga-a1200.machine): the AA chip set --
 # Alice (`revision = "aga"` on amiga.agnus) and Lisa (the same on
@@ -5712,7 +6091,15 @@ machine-amiga-a600 = ["cpu-m68k", "dev-amiga-floppy", "dev-amiga", "dev-mos8520"
 # port on the `hd0` media slot, DF0, both CIAs, the keyboard and the mouse.
 # Eight bitplanes, 256 colours of 24 bits and HAM8; Kickstart 3.1 boots
 # Workbench 3.1 off an HDF with no floppy. Adds no dependencies.
-machine-amiga-a1200 = ["cpu-m68k", "dev-amiga-floppy", "dev-amiga", "dev-mos8520", "dev-amiga-gayle", "dev-ata-disk", "rsemu-dev-amiga/machine-amiga-a1200"]
+machine-amiga-a1200 = [
+    "cpu-m68k",
+    "dev-amiga-floppy",
+    "dev-amiga",
+    "dev-mos8520",
+    "dev-amiga-gayle",
+    "dev-ata-disk",
+    "rsemu-dev-amiga/machine-amiga-a1200",
+]
 
 # The `amiga-a3000` board (machines/amiga-a3000.machine): a Commodore Amiga
 # 3000 -- a 68030 at 25 MHz with a 68882 in its coprocessor socket, the
@@ -5724,7 +6111,14 @@ machine-amiga-a1200 = ["cpu-m68k", "dev-amiga-floppy", "dev-amiga", "dev-mos8520
 # disk the A600 boots off its IDE port, with no floppy. No motherboard fast
 # RAM and no Zorro cards: both windows float, which is a machine Commodore
 # sold. Adds no dependencies.
-machine-amiga-a3000 = ["cpu-m68k", "dev-amiga-floppy", "dev-amiga", "dev-mos8520", "dev-scsi", "rsemu-dev-amiga/machine-amiga-a3000"]
+machine-amiga-a3000 = [
+    "cpu-m68k",
+    "dev-amiga-floppy",
+    "dev-amiga",
+    "dev-mos8520",
+    "dev-scsi",
+    "rsemu-dev-amiga/machine-amiga-a3000",
+]
 
 # The `amiga-a4000` board (machines/amiga-a4000.machine): a Commodore Amiga
 # 4000 -- a 68040 with its on-chip FPU, the AA chip set (Alice and Lisa), 2 MiB
@@ -5733,7 +6127,15 @@ machine-amiga-a3000 = ["cpu-m68k", "dev-amiga-floppy", "dev-amiga", "dev-mos8520
 # the A4000's own IDE port at $00DD2020, with an `ata.disk` on the `hd0` media
 # slot. Kickstart 3.1 boots Workbench 3.1 off the same RDB whole disk the A600
 # boots off Gayle's port, with no floppy. Adds no dependencies.
-machine-amiga-a4000 = ["cpu-m68k", "dev-amiga-floppy", "dev-amiga", "dev-amiga-ide", "dev-mos8520", "dev-ata-disk", "rsemu-dev-amiga/machine-amiga-a4000"]
+machine-amiga-a4000 = [
+    "cpu-m68k",
+    "dev-amiga-floppy",
+    "dev-amiga",
+    "dev-amiga-ide",
+    "dev-mos8520",
+    "dev-ata-disk",
+    "rsemu-dev-amiga/machine-amiga-a4000",
+]
 
 # The `amiga-a4000t` board (machines/amiga-a4000t.machine): a Commodore Amiga
 # 4000T -- the A4000's board in a tower, with an NCR 53C710 SCSI I/O processor
@@ -5746,7 +6148,17 @@ machine-amiga-a4000 = ["cpu-m68k", "dev-amiga-floppy", "dev-amiga", "dev-amiga-i
 # board has not got one. Where the chip is and which way round its byte lanes
 # are was settled by recording what the ROM touches; the machine file has the
 # trace and docs/platforms/amiga.md has the long form. Adds no dependencies.
-machine-amiga-a4000t = ["cpu-m68k", "dev-amiga-floppy", "dev-amiga", "dev-amiga-ide", "dev-mos8520", "dev-ata-disk", "dev-ncr53c710", "dev-scsi", "rsemu-dev-amiga/machine-amiga-a4000t"]
+machine-amiga-a4000t = [
+    "cpu-m68k",
+    "dev-amiga-floppy",
+    "dev-amiga",
+    "dev-amiga-ide",
+    "dev-mos8520",
+    "dev-ata-disk",
+    "dev-ncr53c710",
+    "dev-scsi",
+    "rsemu-dev-amiga/machine-amiga-a4000t",
+]
 
 # The `amiga-cd32` board (machines/amiga-cd32.machine): a Commodore Amiga
 # CD32 -- the A1200's AA chip set and 68EC020 with 2 MiB of chip RAM, a
@@ -5763,7 +6175,13 @@ machine-amiga-cd32 = ["cpu-m68k", "dev-amiga", "dev-mos8520", "rsemu-dev-amiga/m
 # parts: BEAMCON0 and the programmable beam, SuperHires, DIWHIGH, DENISEID,
 # and a picture laid out by whatever raster the beam is programmed to. Adds no
 # dependencies.
-machine-amiga-a500plus = ["cpu-m68k", "dev-amiga-floppy", "dev-amiga", "dev-mos8520", "rsemu-dev-amiga/machine-amiga-a500plus"]
+machine-amiga-a500plus = [
+    "cpu-m68k",
+    "dev-amiga-floppy",
+    "dev-amiga",
+    "dev-mos8520",
+    "rsemu-dev-amiga/machine-amiga-a500plus",
+]
 
 # The network seam (src/dev/net/link.rs): what a NIC model is attached to --
 # frames out, frames in **against a virtual tick**, carrier, and a station
@@ -5818,7 +6236,13 @@ net-pktkit = ["dev-net", "std", "rsemu-dev-platform/net-pktkit"]
 # RAM, talks to the keyboard and draws the grey desktop; it does **not** reach
 # the insert-disk screen, and `docs/platforms/mac-plus.md` carries the ledger
 # of what has been ruled out and what is left. Adds no dependencies.
-machine-mac-plus = ["cpu-m68k", "dev-mac", "dev-ncr5380", "dev-scsi", "rsemu-dev-mac/machine-mac-plus"]
+machine-mac-plus = [
+    "cpu-m68k",
+    "dev-mac",
+    "dev-ncr5380",
+    "dev-scsi",
+    "rsemu-dev-mac/machine-mac-plus",
+]
 
 # The `mac-classic` board (machines/mac-classic.machine plus the classes it
 # names): a Macintosh Classic (1990). The same compact-Macintosh shape as
