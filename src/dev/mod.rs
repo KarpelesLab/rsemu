@@ -344,7 +344,7 @@ pub mod nrf52;
 
 #[cfg(feature = "dev-samd51")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-samd51")))]
-pub mod samd51;
+pub use rsemu_dev_samd51 as samd51;
 
 #[cfg(feature = "dev-q35")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-q35")))]
