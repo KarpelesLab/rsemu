@@ -7,6 +7,68 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.34](https://github.com/rsemu/rsemu/compare/v0.0.33...v0.0.34) - 2026-12-11
+
+### Fixed
+
+- *(fuzz)* visit the quantum statement in machine_parser
+
+### Other
+
+- wrap the feature lists the forwarding grew, and ship only src
+- say every family has left this repository
+- drop the external dependencies only the moved code used
+- drop the dev-dependencies only the moved unit tests used
+- tztests.s and its generator follow rsemu-cpu-arm
+- rsemu-ffi is its own crate
+- rsemu-dev-nes is its own crate
+- rsemu-host is its own crate
+- rsemu-dev-apple is its own crate
+- rsemu-dev-snes is its own crate
+- rsemu-dev-sms is its own crate
+- rsemu-dev-gb is its own crate
+- rsemu-dev-mac is its own crate
+- rsemu-dev-amiga is its own crate
+- rsemu-dev-pc is its own crate
+- rsemu-dev-rcar is its own crate
+- rsemu-dev-bcm2835 is its own crate
+- rsemu-dev-nrf52 is its own crate
+- rsemu-dev-samd51 is its own crate
+- rsemu-dev-k210 is its own crate
+- rsemu-dev-esp32 is its own crate
+- rsemu-dev-rp2 is its own crate
+- rsemu-dev-stm32 is its own crate
+- rsemu-dev-secure is its own crate
+- rsemu-dev-usb is its own crate
+- rsemu-dev-periph is its own crate
+- rsemu-dev-display is its own crate
+- rsemu-accel is its own crate
+- rsemu-dev-platform is its own crate
+- rsemu-dev-storage is its own crate
+- rsemu-fw-pcbios is its own crate
+- rsemu-usermode is its own crate
+- rsemu-cpu-arm is its own crate
+- rsemu-cpu-x86 is its own crate
+- rsemu-cpu-riscv is its own crate
+- rsemu-cpu-m68k is its own crate
+- rsemu-cpu-xtensa is its own crate
+- rsemu-cpu-sh4a is its own crate
+- rsemu-cpu-mips is its own crate
+- rsemu-cpu-spc700 is its own crate
+- rsemu-cpu-sm83 is its own crate
+- rsemu-cpu-z80 is its own crate
+- rsemu-cpu-w65c816 is its own crate
+- rsemu-cpu-mos6502 is its own crate
+- rsemu-bus is its own crate
+- rsemu-jit is its own crate
+- rsemu-ir is its own crate
+- rsemu-float is its own crate
+- *(record)* re-record the frozen Apple 1 session for rsemu-core 0.2's input stamping
+- say rsemu-core has left this repository
+- let the dependency policy admit the split crates
+- rsemu-core is its own crate
+- freeze family code in the monolith now that the split crates are the library
+
 ## [0.0.33](https://github.com/rsemu/rsemu/compare/v0.0.32...v0.0.33) - 2026-12-10
 
 ### Added
