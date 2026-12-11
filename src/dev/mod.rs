@@ -323,7 +323,7 @@ pub use rsemu_dev_stm32 as stm32;
 
 #[cfg(feature = "dev-rp2350")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-rp2350")))]
-pub mod rp2;
+pub use rsemu_dev_rp2 as rp2;
 
 #[cfg(feature = "dev-k210")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-k210")))]

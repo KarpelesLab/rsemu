@@ -43,7 +43,6 @@ exclude = [
     # Test-only modules that are not named `tests`: each is declared under
     # `cfg(test)` (or `cfg(all(test, ...))`), so a dependent never compiles it.
     "/src/**/conformance.rs",
-    "/src/dev/rp2/regsweep.rs",
 ]
 
 [dependencies]
@@ -185,6 +184,11 @@ rsemu-dev-secure = { version = "0.2", default-features = false }
 # was `crate::dev::stm32` here; the old paths re-export it. The code lives at
 # github.com/rsemu/rsemu-dev-stm32.
 rsemu-dev-stm32 = { version = "0.2", default-features = false, optional = true }
+
+# Raspberry Pi RP2350 peripherals and boards for the rsemu emulator, which was
+# `crate::dev::rp2` here; the old paths re-export it. The code lives at
+# github.com/rsemu/rsemu-dev-rp2.
+rsemu-dev-rp2 = { version = "0.2", default-features = false, optional = true }
 
 # PNG and APNG encoding for `host::display::png`: headless frame capture for CI,
 # the docs' screenshots, and the frame-hash regression. First-party (Karpelès
@@ -610,7 +614,7 @@ full = [
 
 # Pulls in `std`. Without it the crate is `no_std + alloc`, which CI builds on
 # every commit — the emulation core must never depend on `std` (ROADMAP.md §0).
-std = ["rsemu-core/std", "rsemu-float?/std", "rsemu-ir?/std", "rsemu-jit?/std", "rsemu-bus/std", "rsemu-cpu-mos6502?/std", "rsemu-cpu-w65c816?/std", "rsemu-cpu-z80?/std", "rsemu-cpu-sm83?/std", "rsemu-cpu-spc700?/std", "rsemu-cpu-mips?/std", "rsemu-cpu-sh4a?/std", "rsemu-cpu-xtensa?/std", "rsemu-cpu-m68k?/std", "rsemu-cpu-riscv?/std", "rsemu-cpu-x86?/std", "rsemu-cpu-arm/std", "rsemu-usermode?/std", "rsemu-fw-pcbios?/std", "rsemu-dev-storage/std", "rsemu-dev-platform/std", "rsemu-accel?/std", "rsemu-dev-display/std", "rsemu-dev-periph/std", "rsemu-dev-usb?/std", "rsemu-dev-secure/std", "rsemu-dev-stm32?/std"]
+std = ["rsemu-core/std", "rsemu-float?/std", "rsemu-ir?/std", "rsemu-jit?/std", "rsemu-bus/std", "rsemu-cpu-mos6502?/std", "rsemu-cpu-w65c816?/std", "rsemu-cpu-z80?/std", "rsemu-cpu-sm83?/std", "rsemu-cpu-spc700?/std", "rsemu-cpu-mips?/std", "rsemu-cpu-sh4a?/std", "rsemu-cpu-xtensa?/std", "rsemu-cpu-m68k?/std", "rsemu-cpu-riscv?/std", "rsemu-cpu-x86?/std", "rsemu-cpu-arm/std", "rsemu-usermode?/std", "rsemu-fw-pcbios?/std", "rsemu-dev-storage/std", "rsemu-dev-platform/std", "rsemu-accel?/std", "rsemu-dev-display/std", "rsemu-dev-periph/std", "rsemu-dev-usb?/std", "rsemu-dev-secure/std", "rsemu-dev-stm32?/std", "rsemu-dev-rp2?/std"]
 
 # Guest RAM read, written and cleared a machine word at a time
 # (src/core/space/store.rs): an aligned 2-, 4- or 8-byte access is one host
@@ -1351,7 +1355,7 @@ dev-st7272a = ["bus-spi", "rsemu-dev-display/dev-st7272a"]
 # D/C as an ordinary wire, 3-wire SPI where D/C is the first of nine bits, and
 # I2C where a control byte selects command-versus-data. Needs `bus-spi` and
 # `bus-i2c`. `no_std + alloc`, no dependencies.
-dev-ssd1306 = ["bus-spi", "bus-i2c", "rsemu-dev-display/dev-ssd1306"]
+dev-ssd1306 = ["bus-spi", "bus-i2c", "rsemu-dev-display/dev-ssd1306", "rsemu-dev-rp2?/dev-ssd1306"]
 
 # A Solomon Systech SSD16xx-class black-and-white e-paper controller
 # (src/dev/solomon/ssd16xx.rs): the panel on an e-reader, a shelf label or a
@@ -1373,7 +1377,7 @@ dev-ssd1306 = ["bus-spi", "bus-i2c", "rsemu-dev-display/dev-ssd1306"]
 # data sheets; the module docs say for each command whether it is modelled or
 # only stored, and list where the model and the data sheets differ. 4-wire SPI
 # with a D/C pin. Needs `bus-spi`. `no_std + alloc`, no dependencies.
-dev-ssd16xx = ["bus-spi", "rsemu-dev-display/dev-ssd16xx"]
+dev-ssd16xx = ["bus-spi", "rsemu-dev-display/dev-ssd16xx", "rsemu-dev-rp2?/dev-ssd16xx"]
 
 # The Solomon Systech SSD1322 (src/dev/solomon/ssd1322.rs): the 480x128
 # sixteen-level greyscale OLED controller, here on the 256x64 module a KeepKey
@@ -1417,7 +1421,7 @@ dev-ssd1322 = ["bus-spi", "bus-i8080", "rsemu-dev-display/dev-ssd1322"]
 # oscillator (ST7789VW 9.2.18), edge-exact in virtual time; without either it
 # has no scan at all. Needs `bus-spi` and `bus-i8080`. `no_std + alloc`, no
 # dependencies.
-dev-st77xx = ["bus-spi", "bus-i8080", "rsemu-dev-display/dev-st77xx"]
+dev-st77xx = ["bus-spi", "bus-i8080", "rsemu-dev-display/dev-st77xx", "rsemu-dev-rp2?/dev-st77xx"]
 
 # An UltraChip UC81xx-class e-paper timing controller on SPI
 # (src/dev/ultrachip/uc81xx.rs): the third kind of display. Like `dev-ssd1306`
@@ -1436,7 +1440,7 @@ dev-st77xx = ["bus-spi", "bus-i8080", "rsemu-dev-display/dev-st77xx"]
 # which behaviours are the model's own choices and where the protocol differs
 # from the UC8151D/UC8176c/UC8179c/UC8253c data sheets. Needs `bus-spi`.
 # `no_std + alloc`, no dependencies.
-dev-uc81xx = ["bus-spi", "rsemu-dev-display/dev-uc81xx"]
+dev-uc81xx = ["bus-spi", "rsemu-dev-display/dev-uc81xx", "rsemu-dev-rp2?/dev-uc81xx"]
 # The ILITEK ILI9488 (src/dev/ilitek/ili9488.rs): the 320x480 colour TFT
 # controller of the common 3.5" module, on its 3-line serial interface -- nine
 # bit words whose first bit is D/CX. Like `dev-st77xx` it holds the picture, so
@@ -2493,7 +2497,7 @@ dev-stm32-dcmi = ["dev-stm32", "dev-camera", "rsemu-dev-stm32/dev-stm32-dcmi"]
 # into the part can be backed by a host file (`--drive firmware=flash.bin`)
 # and `Device::flush` writes it back at the end of a run. That feature is
 # empty -- no dependency, one `no_std` module.
-dev-flash-spinor = ["bus-spi", "dev-medium", "rsemu-dev-storage/dev-flash-spinor", "rsemu-dev-stm32?/dev-flash-spinor"]
+dev-flash-spinor = ["bus-spi", "dev-medium", "rsemu-dev-storage/dev-flash-spinor", "rsemu-dev-stm32?/dev-flash-spinor", "rsemu-dev-rp2?/dev-flash-spinor"]
 # QSPI pseudo-static RAM (src/dev/psram.rs): an AP Memory **APS6404L**-class
 # part -- the two to eight megabytes of RAM a microcontroller board hangs off
 # its OCTOSPI when the die's own SRAM runs out. Read (03h), fast read (0Bh),
@@ -2507,7 +2511,7 @@ dev-flash-spinor = ["bus-spi", "dev-medium", "rsemu-dev-storage/dev-flash-spinor
 # time the chip select may stay low before the array goes unrefreshed -- as a
 # cycle budget the part checks and reports. Written from the APS6404L
 # datasheet. Needs `bus-spi`.
-dev-psram-qspi = ["bus-spi", "rsemu-dev-storage/dev-psram-qspi", "rsemu-dev-stm32?/dev-psram-qspi"]
+dev-psram-qspi = ["bus-spi", "rsemu-dev-storage/dev-psram-qspi", "rsemu-dev-stm32?/dev-psram-qspi", "rsemu-dev-rp2?/dev-psram-qspi"]
 # The I2C bus (src/bus/i2c): the fabric, in both modelling styles that
 # docs/buses/low-speed.md asks to be deliberate rather than accidental.
 # `transactional` hands a bus event to the slave in one call; `wired` makes SCL
@@ -2796,7 +2800,7 @@ machine-riscv-virt = ["cpu-riscv", "dev-riscv", "dev-virtio", "dev-flash-cfi", "
 # NOCP UsageFault, as it would on a part without the option. Independent of
 # `cpu-arm-aprofile` — the two share the `arm` family module and nothing else.
 # Adds no dependencies and is `no_std + alloc`.
-cpu-arm-v7m = ["rsemu-cpu-arm/cpu-arm-v7m"]
+cpu-arm-v7m = ["rsemu-cpu-arm/cpu-arm-v7m", "rsemu-dev-rp2?/cpu-arm-v7m"]
 
 # The FPv4-SP / FPv5-SP floating-point extension for `cpu-arm-v7m`
 # (src/cpu/arm/v7m/fp.rs and fpisa.rs): `S0`-`S31`, `FPSCR`, the whole
@@ -2838,7 +2842,7 @@ cpu-arm-v7m-fp = ["cpu-arm-v7m", "float", "rsemu-cpu-arm/cpu-arm-v7m-fp"]
 # no dependencies. The Cortex-M35P (`part = "cortex-m35p"` / `"cortex-m35pf"`)
 # is the same architecture and options with its own CPUID; its instruction
 # cache and anti-tampering are not modelled.
-cpu-arm-v8m = ["cpu-arm-v7m", "rsemu-cpu-arm/cpu-arm-v8m"]
+cpu-arm-v8m = ["cpu-arm-v7m", "rsemu-cpu-arm/cpu-arm-v8m", "rsemu-dev-rp2?/cpu-arm-v8m"]
 
 # ARMv6-M for `cpu-arm-v7m` -- the Cortex-M0, Cortex-M0+ and SecurCore SC000
 # (src/cpu/arm/v7m/v6m.rs plus feature-gated arms in the shared decoder and
@@ -4249,7 +4253,7 @@ machine-stm32l4s5 = [
 # `dev-medium` because the OTP (`rp.otp`) is storage a guest writes: its fuse
 # array can be a host file (`--drive otp=otp.bin`), through the seam every
 # drive uses. That feature is empty -- no dependency, one `no_std` module.
-dev-rp2350 = ["dev-arm", "bus-spi", "bus-i2c", "bus-usb", "dev-medium", "rsemu-dev-platform/dev-rp2350"]
+dev-rp2350 = ["dev-arm", "bus-spi", "bus-i2c", "bus-usb", "dev-medium", "rsemu-dev-platform/dev-rp2350", "dep:rsemu-dev-rp2", "rsemu-dev-rp2/dev-rp2350"]
 
 # Nordic nRF52 peripherals (src/dev/nrf52/): the tasks/events/shortcuts shape
 # every nRF block shares, written once, and the PPI that routes any block's
@@ -4295,6 +4299,7 @@ machine-rp2350a = [
     "dev-flash-spinor",
     # The far end of the board's USB cable, for `-p usb-console=true`.
     "dev-usb-cdc-host",
+    "rsemu-dev-rp2/machine-rp2350a",
 ]
 
 # The same RP2350A on its other pair of processors
@@ -4315,6 +4320,7 @@ machine-rp2350a-riscv = [
     "dev-flash-spinor",
     # The far end of the board's USB cable, for `-p usb-console=true`.
     "dev-usb-cdc-host",
+    "rsemu-dev-rp2/machine-rp2350a-riscv",
 ]
 
 # The Kendryte K210's on-chip peripherals (src/dev/k210): SYSCTL with its
