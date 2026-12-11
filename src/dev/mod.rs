@@ -176,7 +176,7 @@ pub use rsemu_dev_storage::nvme;
 
 #[cfg(feature = "dev-pc")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-pc")))]
-pub mod pc;
+pub use rsemu_dev_pc as pc;
 
 #[cfg(feature = "dev-psram-qspi")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-psram-qspi")))]
@@ -348,7 +348,7 @@ pub use rsemu_dev_samd51 as samd51;
 
 #[cfg(feature = "dev-q35")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-q35")))]
-pub mod q35;
+pub use rsemu_dev_pc::q35;
 
 #[cfg(feature = "dev-navi")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-navi")))]

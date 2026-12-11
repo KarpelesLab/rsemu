@@ -220,6 +220,11 @@ rsemu-dev-bcm2835 = { version = "0.2", default-features = false, optional = true
 # code lives at github.com/rsemu/rsemu-dev-rcar.
 rsemu-dev-rcar = { version = "0.2", default-features = false, optional = true }
 
+# IBM PC, PC/AT and Q35 chipsets and boards for the rsemu emulator, which was
+# `crate::dev::pc` here; the old paths re-export it. The code lives at
+# github.com/rsemu/rsemu-dev-pc.
+rsemu-dev-pc = { version = "0.2", default-features = false, optional = true }
+
 # PNG and APNG encoding for `host::display::png`: headless frame capture for CI,
 # the docs' screenshots, and the frame-hash regression. First-party (Karpelès
 # Lab, MIT) and pure Rust; `default-features = false` drops `oxideav-core`, so
@@ -644,7 +649,7 @@ full = [
 
 # Pulls in `std`. Without it the crate is `no_std + alloc`, which CI builds on
 # every commit — the emulation core must never depend on `std` (ROADMAP.md §0).
-std = ["rsemu-core/std", "rsemu-float?/std", "rsemu-ir?/std", "rsemu-jit?/std", "rsemu-bus/std", "rsemu-cpu-mos6502?/std", "rsemu-cpu-w65c816?/std", "rsemu-cpu-z80?/std", "rsemu-cpu-sm83?/std", "rsemu-cpu-spc700?/std", "rsemu-cpu-mips?/std", "rsemu-cpu-sh4a?/std", "rsemu-cpu-xtensa?/std", "rsemu-cpu-m68k?/std", "rsemu-cpu-riscv?/std", "rsemu-cpu-x86?/std", "rsemu-cpu-arm/std", "rsemu-usermode?/std", "rsemu-fw-pcbios?/std", "rsemu-dev-storage/std", "rsemu-dev-platform/std", "rsemu-accel?/std", "rsemu-dev-display/std", "rsemu-dev-periph/std", "rsemu-dev-usb?/std", "rsemu-dev-secure/std", "rsemu-dev-stm32?/std", "rsemu-dev-rp2?/std", "rsemu-dev-esp32?/std", "rsemu-dev-k210?/std", "rsemu-dev-samd51?/std", "rsemu-dev-nrf52?/std", "rsemu-dev-bcm2835?/std", "rsemu-dev-rcar?/std"]
+std = ["rsemu-core/std", "rsemu-float?/std", "rsemu-ir?/std", "rsemu-jit?/std", "rsemu-bus/std", "rsemu-cpu-mos6502?/std", "rsemu-cpu-w65c816?/std", "rsemu-cpu-z80?/std", "rsemu-cpu-sm83?/std", "rsemu-cpu-spc700?/std", "rsemu-cpu-mips?/std", "rsemu-cpu-sh4a?/std", "rsemu-cpu-xtensa?/std", "rsemu-cpu-m68k?/std", "rsemu-cpu-riscv?/std", "rsemu-cpu-x86?/std", "rsemu-cpu-arm/std", "rsemu-usermode?/std", "rsemu-fw-pcbios?/std", "rsemu-dev-storage/std", "rsemu-dev-platform/std", "rsemu-accel?/std", "rsemu-dev-display/std", "rsemu-dev-periph/std", "rsemu-dev-usb?/std", "rsemu-dev-secure/std", "rsemu-dev-stm32?/std", "rsemu-dev-rp2?/std", "rsemu-dev-esp32?/std", "rsemu-dev-k210?/std", "rsemu-dev-samd51?/std", "rsemu-dev-nrf52?/std", "rsemu-dev-bcm2835?/std", "rsemu-dev-rcar?/std", "rsemu-dev-pc?/std"]
 
 # Guest RAM read, written and cleared a machine word at a time
 # (src/core/space/store.rs): an aligned 2-, 4- or 8-byte access is one host
@@ -1053,7 +1058,7 @@ cpu-riscv-lift = ["cpu-riscv", "ir", "rsemu-cpu-riscv/cpu-riscv-lift", "rsemu-de
 # for the core and `ir` for the block types; `jit` adds the cached and chained
 # half of the differential harness. Adds no dependencies and is
 # `no_std + alloc`.
-cpu-x86-lift = ["cpu-x86", "ir", "rsemu-cpu-x86/cpu-x86-lift"]
+cpu-x86-lift = ["cpu-x86", "ir", "rsemu-cpu-x86/cpu-x86-lift", "rsemu-dev-pc?/cpu-x86-lift"]
 
 # The MOS 8520 CIA (src/dev/mos/cia.rs): the peripheral chip an Amiga has two
 # of, and the first Amiga part that needs none of the custom chipset to exist.
@@ -1569,7 +1574,7 @@ ir = ["dep:rsemu-ir", "rsemu-ir/ir"]
 # and therefore no `unsafe` and no `std`: it is `no_std + alloc` like the IR it
 # serves, so §11's bare-metal row gets the cache too. The `std` line moves in
 # the file that needs it, when one does. Needs `ir`; adds no dependencies.
-jit = ["ir", "dep:rsemu-jit", "rsemu-jit/jit", "rsemu-cpu-m68k?/jit", "rsemu-cpu-riscv?/jit", "rsemu-cpu-x86?/jit", "rsemu-cpu-arm/jit", "rsemu-dev-platform/jit", "rsemu-dev-stm32?/jit"]
+jit = ["ir", "dep:rsemu-jit", "rsemu-jit/jit", "rsemu-cpu-m68k?/jit", "rsemu-cpu-riscv?/jit", "rsemu-cpu-x86?/jit", "rsemu-cpu-arm/jit", "rsemu-dev-platform/jit", "rsemu-dev-stm32?/jit", "rsemu-dev-pc?/jit"]
 
 # The x86-64 host code generator (src/jit/x86): ROADMAP.md §9's first backend,
 # and §9.1's fourth mechanism after the TLB, the block cache and SMC detection.
@@ -4483,7 +4488,7 @@ machine-xhci-mini = ["cpu-riscv", "dev-riscv", "dev-usb-xhci", "dev-usb-msd", "r
 # **No processor**, for the reason `nvme-mini` has none: every register is
 # reached through an address space and a test drives those directly, so a core
 # would mean shipping firmware and would prove nothing more about the transport.
-machine-xhci-pci-mini = ["dev-usb-xhci-pci", "dev-usb-hid", "dev-pc-pci", "dev-pc"]
+machine-xhci-pci-mini = ["dev-usb-xhci-pci", "dev-usb-hid", "dev-pc-pci", "dev-pc", "rsemu-dev-pc/machine-xhci-pci-mini"]
 
 # The `hub-mini` board (machines/hub-mini.machine plus the classes it names):
 # `usb-mini` with a **hub** inserted between the EHCI and the disk, and nothing
@@ -4617,7 +4622,7 @@ machine-sms = ["cpu-z80", "dev-sms"]
 # tables. Gated against SingleStepTests/8088 — a corpus captured from real
 # silicon — run both as an 8088 and as a 386. Adds no dependencies and is
 # `no_std + alloc`.
-cpu-x86 = ["float", "dep:rsemu-cpu-x86", "rsemu-cpu-x86/cpu-x86", "rsemu-usermode?/cpu-x86", "rsemu-accel?/cpu-x86"]
+cpu-x86 = ["float", "dep:rsemu-cpu-x86", "rsemu-cpu-x86/cpu-x86", "rsemu-usermode?/cpu-x86", "rsemu-accel?/cpu-x86", "rsemu-dev-pc?/cpu-x86"]
 
 # The chips an IBM PC/AT-class board is built from (src/dev/pc): two 8259A
 # interrupt controllers, an 8254 timer, an 8042 keyboard controller with the
@@ -4687,7 +4692,7 @@ cpu-x86 = ["float", "dep:rsemu-cpu-x86", "rsemu-cpu-x86/cpu-x86", "rsemu-usermod
 # `dev-medium` because a diskette is removable: the drive publishes
 # `ExportId::REMOVABLE_MEDIA` so the monitor's `media`, `insert` and `eject`
 # reach it the same way they reach every other drive in the tree.
-dev-pc = ["dev-medium", "rsemu-core/dev-pc"]
+dev-pc = ["dev-medium", "rsemu-core/dev-pc", "dep:rsemu-dev-pc", "rsemu-dev-pc/dev-pc"]
 
 # The PC's PCI host bridge (src/dev/pc/pmc): an Intel 82441FX, the north bridge
 # of the 440FX PCIset, and with it the thing every current PC firmware asks a
@@ -4713,7 +4718,7 @@ dev-pc = ["dev-medium", "rsemu-core/dev-pc"]
 # own video memory, which is how a guest finds a framebuffer without knowing
 # anything about the board. Written from the PCI Local Bus Specification Rev
 # 2.1 §6.2.5.1, §6.2.5.2 and Appendix D. Needs `bus-pci` and `dev-pc`.
-dev-pc-pci = ["dev-pc", "bus-pci"]
+dev-pc-pci = ["dev-pc", "bus-pci", "rsemu-dev-pc/dev-pc-pci"]
 
 # The q35 chipset (src/dev/q35): an Intel 82Q35 (G)MCH and an ICH9 LPC bridge,
 # which is what a machine needs before a firmware or an operating system written
@@ -4744,7 +4749,7 @@ dev-pc-pci = ["dev-pc", "bus-pci"]
 # firmware source was consulted (ROADMAP.md §1). `no_std + alloc`, no
 # dependencies. Needs `bus-pci` for the fabric and `dev-pc` for the parts the
 # board reuses.
-dev-q35 = ["dev-pc", "bus-pci"]
+dev-q35 = ["dev-pc", "bus-pci", "dep:rsemu-dev-pc", "rsemu-dev-pc/dev-q35"]
 
 # An ATA hard disk (src/dev/ata): the drive, and deliberately not a controller
 # -- "IDE" means the controller is *on the drive*, so the seam is the cable and
@@ -5065,7 +5070,7 @@ media-adf = ["std", "dep:fstool"]
 # absent device 1" rule a driver probes with; and one INTRQ output for IRQ
 # 14/15. Needs `dev-ata-disk` to have anything to talk to, and `dev-pc` because
 # it is that board's decode.
-dev-pc-ide = ["dev-pc", "dev-ata-disk"]
+dev-pc-ide = ["dev-pc", "dev-ata-disk", "rsemu-dev-pc/dev-pc-ide"]
 
 # The same IDE channel behind a **PCI function in native mode**
 # (src/dev/pc/idepci.rs): base address registers 0-3 name each channel's
@@ -5085,7 +5090,7 @@ dev-pc-ide = ["dev-pc", "dev-ata-disk"]
 # window is the host bridge's scheduler drain (src/dev/pc/pmc.rs), and
 # src/bus/pci/bar.rs carries the argument. Needs `dev-pc-ide` for the channel
 # and `bus-pci` for the function. Adds no dependencies.
-dev-pc-ide-pci = ["dev-pc-ide", "bus-pci", "dev-pc-pci"]
+dev-pc-ide-pci = ["dev-pc-ide", "bus-pci", "dev-pc-pci", "rsemu-dev-pc/dev-pc-ide-pci"]
 
 # A Serial ATA host bus adapter as a PCI function (src/dev/ahci): the AHCI
 # 1.3.1 register block behind ABAR (base address register five), and -- the
@@ -5131,7 +5136,7 @@ dev-ahci = ["bus-pci", "dev-ata-disk", "rsemu-dev-storage/dev-ahci"]
 # Deliberately has **no processor**, for the same reason `nvme-mini` has none:
 # every register is reached through an address space and a test drives those
 # directly. Adds no dependencies.
-machine-ahci-mini = ["dev-ahci", "dev-pc-pci"]
+machine-ahci-mini = ["dev-ahci", "dev-pc-pci", "rsemu-dev-pc/machine-ahci-mini"]
 
 # An NVM Express controller as a PCI function (src/dev/nvme): the NVMe 1.4
 # register block behind a 64-bit BAR, and -- the part that matters -- a **bus
@@ -5173,7 +5178,7 @@ dev-nvme = ["bus-pci", "dev-medium", "rsemu-dev-storage/dev-nvme"]
 # processor**: every register is reached through an address space and a test
 # drives those directly, exactly as `tests/pc_at_ide.rs` drives a disk on the
 # AT. Adds no dependencies.
-machine-nvme-mini = ["dev-nvme", "dev-pc-pci"]
+machine-nvme-mini = ["dev-nvme", "dev-pc-pci", "rsemu-dev-pc/machine-nvme-mini"]
 
 # An IBM PC/AT-class machine (machines/pc-at.machine plus the classes it
 # names). The firmware is **not** shipped: the `bios` media slot takes the
@@ -5190,6 +5195,7 @@ machine-pc-at = [
   "dev-pc-ide",
   "dev-ata-disk",
   "dev-ata-atapi",
+  "rsemu-dev-pc/machine-pc-at",
 ]
 
 # The same board with **two processors** (machines/pc-at-smp.machine): every
@@ -5202,7 +5208,7 @@ machine-pc-at = [
 # the window existed. The second processor comes up parked in wait-for-SIPI and
 # runs only when firmware sends it the MP specification's INIT/Start-Up pair.
 # Same parts as `machine-pc-at`, so it adds no dependencies.
-machine-pc-at-smp = ["machine-pc-at"]
+machine-pc-at-smp = ["machine-pc-at", "rsemu-dev-pc/machine-pc-at-smp"]
 
 # The same lineage stripped to its interrupt path (machines/pc-apic.machine):
 # **two** x86s with a local APIC each, the two cascaded 8259As, an I/O APIC and
@@ -5220,7 +5226,7 @@ machine-pc-at-smp = ["machine-pc-at"]
 # the master 8259A reaches `LINT0` directly rather than through an IMCR, so this
 # board is in virtual-wire mode from the first instruction. Adds no
 # dependencies.
-machine-pc-apic = ["cpu-x86", "dev-pc"]
+machine-pc-apic = ["cpu-x86", "dev-pc", "rsemu-dev-pc/machine-pc-apic"]
 
 # The q35 board (machines/q35.machine): the same legacy device set `pc-at` has,
 # behind an ICH9 south bridge and an 82Q35 north bridge instead of a 440FX, with
@@ -5239,6 +5245,7 @@ machine-q35 = [
   "dev-pc-ide",
   "dev-ata-disk",
   "dev-ata-atapi",
+  "rsemu-dev-pc/machine-q35",
 ]
 
 # The q35-linux board (machines/q35-linux.machine): the q35 chipset with a
@@ -5262,6 +5269,7 @@ machine-q35-linux = [
   "dev-pc",
   "dev-linuxboot",
   "dev-nvme",
+  "rsemu-dev-pc/machine-q35-linux",
 ]
 
 # The same board with **two processors** (machines/q35-linux-smp.machine): the
@@ -5273,7 +5281,7 @@ machine-q35-linux = [
 # survey cannot count them. A stock Linux kernel prints
 # `smp: Brought up 1 node, 2 CPUs` on it. Same parts as `machine-q35-linux`, so
 # it adds no dependencies.
-machine-q35-linux-smp = ["machine-q35-linux"]
+machine-q35-linux-smp = ["machine-q35-linux", "rsemu-dev-pc/machine-q35-linux-smp"]
 
 # The q35-uefi board (machines/q35-uefi.machine): the q35 chipset with the ROM
 # socket replaced by **two banks of parallel NOR flash**, so the machine boots
@@ -5300,6 +5308,7 @@ machine-q35-uefi = [
   "dev-pc",
   "dev-flash-cfi",
   "dev-nvme",
+  "rsemu-dev-pc/machine-q35-uefi",
 ]
 
 # The pc64 board (machines/pc64.machine): a PC with a long-mode processor and no
@@ -5315,7 +5324,7 @@ machine-q35-uefi = [
 # one had put it -- so this board linked a PLIC, a CLINT and virtio to get a
 # serial port. The chip has moved to `dev/uart/`; the class name never changed,
 # so `machines/pc64.machine` did not either.
-machine-pc64 = ["cpu-x86", "dev-pc", "dev-uart-ns16550", "dev-linuxboot"]
+machine-pc64 = ["cpu-x86", "dev-pc", "dev-uart-ns16550", "dev-linuxboot", "rsemu-dev-pc/machine-pc64"]
 
 # The in-house legacy PC BIOS (src/fw/pcbios): a 64 KiB real-mode ROM image
 # this crate assembles itself, so `pc-at` boots with nothing supplied from
@@ -5334,7 +5343,7 @@ machine-pc64 = ["cpu-x86", "dev-pc", "dev-uart-ns16550", "dev-linuxboot"]
 # ACPI RSDP/RSDT/XSDT/FADT/MADT/DSDT set, and SMBIOS — generated from the
 # machine description rather than written down, so a board with two processors
 # publishes two. Adds no dependencies and is `no_std + alloc`.
-fw-pcbios = ["dep:rsemu-fw-pcbios", "rsemu-fw-pcbios/fw-pcbios"]
+fw-pcbios = ["dep:rsemu-fw-pcbios", "rsemu-fw-pcbios/fw-pcbios", "rsemu-dev-pc?/fw-pcbios"]
 
 # The Motorola 680x0 core (src/cpu/m68k): an interpreter that models the
 # 68000's two-word prefetch queue explicitly, charges four cycles per bus access
