@@ -356,7 +356,7 @@ pub mod navi;
 
 #[cfg(feature = "dev-bcm2835")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-bcm2835")))]
-pub mod bcm2835;
+pub use rsemu_dev_bcm2835 as bcm2835;
 #[cfg(feature = "dev-esp32")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-esp32")))]
 pub use rsemu_dev_esp32 as esp32;

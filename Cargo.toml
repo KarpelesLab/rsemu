@@ -210,6 +210,11 @@ rsemu-dev-samd51 = { version = "0.2", default-features = false, optional = true 
 # github.com/rsemu/rsemu-dev-nrf52.
 rsemu-dev-nrf52 = { version = "0.2", default-features = false, optional = true }
 
+# Broadcom BCM2835 (Raspberry Pi Zero) peripherals and boards for the rsemu
+# emulator, which was `crate::dev::bcm2835` here; the old paths re-export it.
+# The code lives at github.com/rsemu/rsemu-dev-bcm2835.
+rsemu-dev-bcm2835 = { version = "0.2", default-features = false, optional = true }
+
 # PNG and APNG encoding for `host::display::png`: headless frame capture for CI,
 # the docs' screenshots, and the frame-hash regression. First-party (Karpelès
 # Lab, MIT) and pure Rust; `default-features = false` drops `oxideav-core`, so
@@ -634,7 +639,7 @@ full = [
 
 # Pulls in `std`. Without it the crate is `no_std + alloc`, which CI builds on
 # every commit — the emulation core must never depend on `std` (ROADMAP.md §0).
-std = ["rsemu-core/std", "rsemu-float?/std", "rsemu-ir?/std", "rsemu-jit?/std", "rsemu-bus/std", "rsemu-cpu-mos6502?/std", "rsemu-cpu-w65c816?/std", "rsemu-cpu-z80?/std", "rsemu-cpu-sm83?/std", "rsemu-cpu-spc700?/std", "rsemu-cpu-mips?/std", "rsemu-cpu-sh4a?/std", "rsemu-cpu-xtensa?/std", "rsemu-cpu-m68k?/std", "rsemu-cpu-riscv?/std", "rsemu-cpu-x86?/std", "rsemu-cpu-arm/std", "rsemu-usermode?/std", "rsemu-fw-pcbios?/std", "rsemu-dev-storage/std", "rsemu-dev-platform/std", "rsemu-accel?/std", "rsemu-dev-display/std", "rsemu-dev-periph/std", "rsemu-dev-usb?/std", "rsemu-dev-secure/std", "rsemu-dev-stm32?/std", "rsemu-dev-rp2?/std", "rsemu-dev-esp32?/std", "rsemu-dev-k210?/std", "rsemu-dev-samd51?/std", "rsemu-dev-nrf52?/std"]
+std = ["rsemu-core/std", "rsemu-float?/std", "rsemu-ir?/std", "rsemu-jit?/std", "rsemu-bus/std", "rsemu-cpu-mos6502?/std", "rsemu-cpu-w65c816?/std", "rsemu-cpu-z80?/std", "rsemu-cpu-sm83?/std", "rsemu-cpu-spc700?/std", "rsemu-cpu-mips?/std", "rsemu-cpu-sh4a?/std", "rsemu-cpu-xtensa?/std", "rsemu-cpu-m68k?/std", "rsemu-cpu-riscv?/std", "rsemu-cpu-x86?/std", "rsemu-cpu-arm/std", "rsemu-usermode?/std", "rsemu-fw-pcbios?/std", "rsemu-dev-storage/std", "rsemu-dev-platform/std", "rsemu-accel?/std", "rsemu-dev-display/std", "rsemu-dev-periph/std", "rsemu-dev-usb?/std", "rsemu-dev-secure/std", "rsemu-dev-stm32?/std", "rsemu-dev-rp2?/std", "rsemu-dev-esp32?/std", "rsemu-dev-k210?/std", "rsemu-dev-samd51?/std", "rsemu-dev-nrf52?/std", "rsemu-dev-bcm2835?/std"]
 
 # Guest RAM read, written and cleared a machine word at a time
 # (src/core/space/store.rs): an aligned 2-, 4- or 8-byte access is one host
@@ -2023,7 +2028,7 @@ dev-rcar = ["dev-sd-card", "bus-uart", "bus-spi", "bus-i2c"]
 # *BCM2835 ARM Peripherals* and its public errata, the Raspberry Pi
 # Foundation's public boot and mailbox documentation, and for MMAL the BSD
 # `userland` headers. `no_std + alloc`, no dependencies.
-dev-bcm2835 = ["dev-sd-card", "dev-fdt", "bus-uart", "bus-spi", "bus-i2c", "dev-camera"]
+dev-bcm2835 = ["dev-sd-card", "dev-fdt", "bus-uart", "bus-spi", "bus-i2c", "dev-camera", "dep:rsemu-dev-bcm2835", "rsemu-dev-bcm2835/dev-bcm2835"]
 
 # The `raspi0` board (machines/raspi0.machine): a Raspberry Pi Zero -- a
 # BCM2835 with its ARM1176JZF-S (ARMv6KZ, VFPv2, the VMSAv6 MMU), 512 MiB of
@@ -2031,14 +2036,14 @@ dev-bcm2835 = ["dev-sd-card", "dev-fdt", "bus-uart", "bus-spi", "bus-i2c", "dev-
 # whose FAT partition the modelled firmware hand-off boots a Linux kernel
 # from, as the SeedSigner OS `pi0` image does; its USB OTG port is the dwc2
 # core with buffer DMA, a mouse optionally plugged in. Adds no dependencies.
-machine-raspi0 = ["cpu-arm-aprofile-vfp", "dev-arm", "dev-bcm2835", "dev-usb-dwc2", "dev-usb-hid"]
+machine-raspi0 = ["cpu-arm-aprofile-vfp", "dev-arm", "dev-bcm2835", "dev-usb-dwc2", "dev-usb-hid", "rsemu-dev-bcm2835/machine-raspi0"]
 
 # The `seedsigner` board (machines/seedsigner.machine): `raspi0` with the
 # Waveshare 1.3" LCD HAT SeedSigner is built from -- its ST7789 240x240 panel
 # on SPI0 as the host display, and its joystick and three keys on GPIO, which
 # the host's arrow keys, Return and 1-3 press. Extends raspi0.machine rather
 # than copying it. Adds no dependencies.
-machine-seedsigner = ["machine-raspi0", "dev-st77xx", "dev-keypad-matrix"]
+machine-seedsigner = ["machine-raspi0", "dev-st77xx", "dev-keypad-matrix", "rsemu-dev-bcm2835/machine-seedsigner"]
 
 # An external watchdog kicked by a pin (src/dev/watchdog.rs, `watchdog.pin`):
 # the supervisor chip or companion MCU that pulls a SoC's reset when the GPIO
