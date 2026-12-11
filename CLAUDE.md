@@ -55,21 +55,26 @@ Roadmap §1 has the long form. When in doubt, ask **before** reading.
 in 44 crates, one per family, each in its own repository under
 [github.com/rsemu](https://github.com/rsemu) (`rsemu-core`, `rsemu-cpu-arm`,
 `rsemu-dev-stm32`, …; `docs/split/design.md`, and `rsemu-dev` for the
-tooling). 0.0.33 was the last monolith release. Until each family's files are
-deleted from here (§16.5 of the design, under way). **Already gone:**
-`rsemu-core` (the framework: `src/core`, `src/machine` but for the catalog,
-the host seams), which this crate depends on and re-exports at the old paths.
-For the families still here:
+tooling). 0.0.33 was the last monolith release. **Every family's files have
+been deleted from here** (§16.5 step 1 of the design): this crate depends on
+the 44 crates and re-exports them at the old paths (`rsemu::core`,
+`rsemu::cpu::arm`, `rsemu::dev::stm32`, `rsemu::host::gdb`, …), so the CLI,
+the wasm exports, the C library and the tests still name the same items.
 
-- **Do not commit family code here.** Make the change in the family's crate
-  repository (checkouts side by side under one directory, patched together by
-  `rsemu-dev/clone-all.sh`'s `.cargo/config.toml`), release it there, and
-  bump the version here.
-- A copy still under `src/` is frozen: a change made only to it never reaches
-  a library user, and is lost when the copy is deleted. That is how 105
-  commits once went missing from the published crates.
+- **Family code is not committed here, because it is not here.** Make the
+  change in the family's crate repository (checkouts side by side under one
+  directory, patched together by `rsemu-dev/clone-all.sh`'s
+  `.cargo/config.toml`), release it there, and bump the version here.
+- A feature here keeps its name and forwards to the crate that owns it
+  (`dev-stm32-i2c = ["rsemu-dev-stm32/dev-stm32-i2c"]`); a family whose module
+  was not feature-gated here (`cpu::arm`, `bus`, `dev::platform`, …) is a
+  plain dependency, the rest are optional ones their gate features turn on.
 - What stays here for good: `src/bin`, `src/wasm.rs` and `web/`, the catalog's
-  composition, and the cross-family tests, benches and fuzz targets (§8.2).
+  composition (`machine/catalog.rs`, `machine/migrate.rs`), the C library's
+  provider (`ffi/compose.rs`), the adapters (`host/*/compat.rs`,
+  `host/gdb/arch.rs`), `core/build.rs`, and the cross-family tests, benches
+  and fuzz targets (§8.2). `tests/`, `benches/` and `fuzz/` still hold the
+  per-family ones too, until §16.5 step 3 moves them.
 
 The rest of this file describes the shape every crate keeps: features, not
 sub-crates, inside each family.
@@ -78,8 +83,8 @@ sub-crates, inside each family.
   crate: one per CPU core (`cpu-mos6502`), one per device (`dev-nvme`), one per
   bus (`bus-pci`), one per board (`machine-nes`). A NES build links a 6502 and
   nothing else.
-- The framework (`rsemu-core`; `src/core` here is only a re-export now) is
-  never feature-gated — it always compiles. A feature may still choose an *implementation* inside it:
+- The framework (`rsemu-core`; `src/core` here is only a re-export, beside
+  `build.rs`) is never feature-gated — it always compiles. A feature may still choose an *implementation* inside it:
   `ram-wide` picks the word-at-a-time RAM store over the byte loop, and the
   module, its API and its tests are there either way. Everything else lives under `cpu/`, `dev/`, `boards/`, `ir/`,
   `jit/`, `accel/`, `machine/`, `host/`.
@@ -90,8 +95,7 @@ sub-crates, inside each family.
 ## Dependency policy
 
 - The library's baseline build — `--no-default-features --features std` —
-  shows only `rsemu` and the `rsemu-*` crates it is made of (today
-  `rsemu-core`) in `cargo tree`. This is checked in CI (design §3.3). The *default*
+  shows only `rsemu` and the `rsemu-*` crates it is made of in `cargo tree`. This is checked in CI (design §3.3). The *default*
   features are the binary's (`full`: every component and frontend), so they
   reach the permitted crates below; an embedder turns the defaults off and
   names what it wants.

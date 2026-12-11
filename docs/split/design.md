@@ -1561,6 +1561,15 @@ Once the leaf crates are published (in `crates.toml` order):
    resolve. `rsemu-core` goes first: every family's types are rsemu-core's,
    so the CLI cannot use a family crate while it still has its own core.
    Then the rest in `crates.toml` order.
+   **Done** against the 0.2 series, one commit per crate. As executed: a
+   crate whose module was not feature-gated here (`bus`, `cpu-arm`, the
+   `dev-{platform,storage,display,periph,secure,apple}` families, `host`) is
+   a plain dependency rather than an optional one, because the catalog
+   registers it unconditionally; the composition files that sat inside a
+   moved module stay as modules beside a glob re-export (`host::gdb::arch`,
+   `host::trace`'s hook table, `ffi/compose.rs`); and the external crates
+   only the moved code named (`oxideav-png`, `minifb`, `fstool`, `pktkit`,
+   `purecrypto`, `oscall`) are no longer dependencies here.
 2. `catalog::compose()` calls each family crate's `register`; `ffi/compose.rs`
    stays the C library's provider over it.
 3. Move `tests/`, `benches/` and `fuzz/` to the crates that own the boards
