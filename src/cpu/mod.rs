@@ -58,7 +58,7 @@ pub mod arm;
 
 #[cfg(feature = "cpu-z80")]
 #[cfg_attr(docsrs, doc(cfg(feature = "cpu-z80")))]
-pub mod z80;
+pub use rsemu_cpu_z80 as z80;
 
 #[cfg(feature = "cpu-x86")]
 #[cfg_attr(docsrs, doc(cfg(feature = "cpu-x86")))]
