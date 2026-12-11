@@ -250,6 +250,12 @@ rsemu-dev-sms = { version = "0.2", default-features = false, optional = true }
 # github.com/rsemu/rsemu-dev-snes.
 rsemu-dev-snes = { version = "0.2", default-features = false, optional = true }
 
+# Apple 1 and Ben Eater 6502 boards for the rsemu emulator, which was
+# `crate::dev::apple` here; the old paths re-export it. The code lives at
+# github.com/rsemu/rsemu-dev-apple. Not optional: the module was not
+# feature-gated here.
+rsemu-dev-apple = { version = "0.2", default-features = false }
+
 # PNG and APNG encoding for `host::display::png`: headless frame capture for CI,
 # the docs' screenshots, and the frame-hash regression. First-party (Karpelès
 # Lab, MIT) and pure Rust; `default-features = false` drops `oxideav-core`, so
@@ -674,7 +680,7 @@ full = [
 
 # Pulls in `std`. Without it the crate is `no_std + alloc`, which CI builds on
 # every commit — the emulation core must never depend on `std` (ROADMAP.md §0).
-std = ["rsemu-core/std", "rsemu-float?/std", "rsemu-ir?/std", "rsemu-jit?/std", "rsemu-bus/std", "rsemu-cpu-mos6502?/std", "rsemu-cpu-w65c816?/std", "rsemu-cpu-z80?/std", "rsemu-cpu-sm83?/std", "rsemu-cpu-spc700?/std", "rsemu-cpu-mips?/std", "rsemu-cpu-sh4a?/std", "rsemu-cpu-xtensa?/std", "rsemu-cpu-m68k?/std", "rsemu-cpu-riscv?/std", "rsemu-cpu-x86?/std", "rsemu-cpu-arm/std", "rsemu-usermode?/std", "rsemu-fw-pcbios?/std", "rsemu-dev-storage/std", "rsemu-dev-platform/std", "rsemu-accel?/std", "rsemu-dev-display/std", "rsemu-dev-periph/std", "rsemu-dev-usb?/std", "rsemu-dev-secure/std", "rsemu-dev-stm32?/std", "rsemu-dev-rp2?/std", "rsemu-dev-esp32?/std", "rsemu-dev-k210?/std", "rsemu-dev-samd51?/std", "rsemu-dev-nrf52?/std", "rsemu-dev-bcm2835?/std", "rsemu-dev-rcar?/std", "rsemu-dev-pc?/std", "rsemu-dev-amiga?/std", "rsemu-dev-mac?/std", "rsemu-dev-gb?/std", "rsemu-dev-sms?/std", "rsemu-dev-snes?/std"]
+std = ["rsemu-core/std", "rsemu-float?/std", "rsemu-ir?/std", "rsemu-jit?/std", "rsemu-bus/std", "rsemu-cpu-mos6502?/std", "rsemu-cpu-w65c816?/std", "rsemu-cpu-z80?/std", "rsemu-cpu-sm83?/std", "rsemu-cpu-spc700?/std", "rsemu-cpu-mips?/std", "rsemu-cpu-sh4a?/std", "rsemu-cpu-xtensa?/std", "rsemu-cpu-m68k?/std", "rsemu-cpu-riscv?/std", "rsemu-cpu-x86?/std", "rsemu-cpu-arm/std", "rsemu-usermode?/std", "rsemu-fw-pcbios?/std", "rsemu-dev-storage/std", "rsemu-dev-platform/std", "rsemu-accel?/std", "rsemu-dev-display/std", "rsemu-dev-periph/std", "rsemu-dev-usb?/std", "rsemu-dev-secure/std", "rsemu-dev-stm32?/std", "rsemu-dev-rp2?/std", "rsemu-dev-esp32?/std", "rsemu-dev-k210?/std", "rsemu-dev-samd51?/std", "rsemu-dev-nrf52?/std", "rsemu-dev-bcm2835?/std", "rsemu-dev-rcar?/std", "rsemu-dev-pc?/std", "rsemu-dev-amiga?/std", "rsemu-dev-mac?/std", "rsemu-dev-gb?/std", "rsemu-dev-sms?/std", "rsemu-dev-snes?/std", "rsemu-dev-apple/std"]
 
 # Guest RAM read, written and cleared a machine word at a time
 # (src/core/space/store.rs): an aligned 2-, 4- or 8-byte access is one host
@@ -1002,13 +1008,13 @@ machine-snes = ["dev-snes", "rsemu-dev-snes/machine-snes"]
 # monitor ROM socket at $FF00, and RSMON, rsemu's own monitor for it. `no_std +
 # alloc` and dependency-free. Uses the character-device seam in `host::chardev`,
 # which is `no_std` too; only its terminal backend needs `std`.
-dev-apple1 = []
+dev-apple1 = ["rsemu-dev-apple/dev-apple1"]
 
 # The Apple 1 as a machine (machines/apple1.machine plus the classes it names).
 # The smallest complete machine rsemu ships and the first one a person can type
 # at: `rsemu run apple1` boots a monitor over the terminal. Adds no
 # dependencies.
-machine-apple1 = ["cpu-mos6502", "dev-apple1"]
+machine-apple1 = ["cpu-mos6502", "dev-apple1", "rsemu-dev-apple/machine-apple1"]
 
 # Software IEEE-754 arithmetic (src/float): binary32, binary64 and the x87
 # 80-bit double extended format, computed on integers and rounded once, with
@@ -1105,14 +1111,14 @@ dev-mos8520 = ["dep:rsemu-dev-amiga", "rsemu-dev-amiga/dev-mos8520"]
 # RSMON/serial, rsemu's own monitor for it. `no_std + alloc` and
 # dependency-free. Uses the character-device seam in `host::chardev`, which is
 # `no_std` too; only its terminal backend needs `std`.
-dev-wdc = []
+dev-wdc = ["rsemu-dev-apple/dev-wdc"]
 
 # Ben Eater's 6502 breadboard computer as a machine
 # (machines/beneater-6502.machine plus the classes it names): a 6502 at 1 MHz,
 # 16 KiB of RAM, a serial console on the ACIA, a VIA, and 32 KiB of ROM.
 # `rsemu run beneater-6502` boots a monitor over the terminal. Adds no
 # dependencies.
-machine-beneater = ["cpu-mos6502", "dev-wdc"]
+machine-beneater = ["cpu-mos6502", "dev-wdc", "rsemu-dev-apple/machine-beneater"]
 
 # The PCI bus (src/bus/pci): configuration space and the fabric that routes to
 # it. Bus/device/function addressing, the 256-byte Type 00h header with a
@@ -1750,7 +1756,7 @@ accel-kvm = ["std", "dep:rsemu-accel", "rsemu-accel/accel-kvm"]
 # documented and undocumented opcode, a disassembler generated from the same
 # table, and the RP2A03 (NES) variant selected by a construction property. Adds
 # no dependencies and is `no_std + alloc`.
-cpu-mos6502 = ["dep:rsemu-cpu-mos6502", "rsemu-cpu-mos6502/cpu-mos6502"]
+cpu-mos6502 = ["dep:rsemu-cpu-mos6502", "rsemu-cpu-mos6502/cpu-mos6502", "rsemu-dev-apple/cpu-mos6502"]
 
 # The WDC W65C816S core (src/cpu/w65c816), the CPU of the SNES and the Apple
 # IIGS: a cycle-accurate interpreter of the full instruction set in emulation

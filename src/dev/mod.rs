@@ -72,7 +72,7 @@
 // The registration of the families that span several modules here, none of
 // them compiled for every member (`docs/split/design.md` §1.2). Always
 // compiled; each component is an arm under its own feature.
-pub mod apple;
+pub use rsemu_dev_apple as apple;
 pub use rsemu_dev_display as display;
 pub use rsemu_dev_periph as periph;
 pub use rsemu_dev_platform as platform;
@@ -101,7 +101,7 @@ pub use rsemu_dev_mac as mac;
 
 #[cfg(feature = "dev-apple1")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-apple1")))]
-pub mod apple1;
+pub use rsemu_dev_apple::apple1;
 
 #[cfg(feature = "dev-arm")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-arm")))]
@@ -524,4 +524,4 @@ pub use rsemu_dev_usb as usb;
 
 #[cfg(feature = "dev-wdc")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-wdc")))]
-pub mod wdc;
+pub use rsemu_dev_apple::wdc;
