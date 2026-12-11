@@ -117,6 +117,11 @@ rsemu-cpu-sh4a = { version = "0.2", default-features = false, optional = true }
 # github.com/rsemu/rsemu-cpu-xtensa.
 rsemu-cpu-xtensa = { version = "0.2", default-features = false, optional = true }
 
+# Motorola 68000 family CPU core for the rsemu emulator, which was
+# `crate::cpu::m68k` here; the old paths re-export it. The code lives at
+# github.com/rsemu/rsemu-cpu-m68k.
+rsemu-cpu-m68k = { version = "0.2", default-features = false, optional = true }
+
 # PNG and APNG encoding for `host::display::png`: headless frame capture for CI,
 # the docs' screenshots, and the frame-hash regression. First-party (Karpelès
 # Lab, MIT) and pure Rust; `default-features = false` drops `oxideav-core`, so
@@ -545,7 +550,7 @@ full = [
 
 # Pulls in `std`. Without it the crate is `no_std + alloc`, which CI builds on
 # every commit — the emulation core must never depend on `std` (ROADMAP.md §0).
-std = ["rsemu-core/std", "rsemu-float?/std", "rsemu-ir?/std", "rsemu-jit?/std", "rsemu-bus/std", "rsemu-cpu-mos6502?/std", "rsemu-cpu-w65c816?/std", "rsemu-cpu-z80?/std", "rsemu-cpu-sm83?/std", "rsemu-cpu-spc700?/std", "rsemu-cpu-mips?/std", "rsemu-cpu-sh4a?/std", "rsemu-cpu-xtensa?/std"]
+std = ["rsemu-core/std", "rsemu-float?/std", "rsemu-ir?/std", "rsemu-jit?/std", "rsemu-bus/std", "rsemu-cpu-mos6502?/std", "rsemu-cpu-w65c816?/std", "rsemu-cpu-z80?/std", "rsemu-cpu-sm83?/std", "rsemu-cpu-spc700?/std", "rsemu-cpu-mips?/std", "rsemu-cpu-sh4a?/std", "rsemu-cpu-xtensa?/std", "rsemu-cpu-m68k?/std"]
 
 # Guest RAM read, written and cleared a machine word at a time
 # (src/core/space/store.rs): an aligned 2-, 4- or 8-byte access is one host
@@ -646,7 +651,7 @@ monitor = ["std", "gdb"]
 # writes a *file* needs `std`, and that is `host::trace`, already inside
 # `host/`. Adds no dependency — the format is written by hand, in two columns,
 # for the same reason the CLI parses its own arguments.
-trace = ["rsemu-core/trace", "rsemu-cpu-mos6502?/trace", "rsemu-cpu-w65c816?/trace", "rsemu-cpu-z80?/trace", "rsemu-cpu-sm83?/trace", "rsemu-cpu-spc700?/trace", "rsemu-cpu-mips?/trace", "rsemu-cpu-sh4a?/trace"]
+trace = ["rsemu-core/trace", "rsemu-cpu-mos6502?/trace", "rsemu-cpu-w65c816?/trace", "rsemu-cpu-z80?/trace", "rsemu-cpu-sm83?/trace", "rsemu-cpu-spc700?/trace", "rsemu-cpu-mips?/trace", "rsemu-cpu-sh4a?/trace", "rsemu-cpu-m68k?/trace"]
 
 # The test fixtures one family's tests borrow from another's
 # (`docs/split/design.md` §4): `core::trace::counting_exceptions`, which every
@@ -1470,7 +1475,7 @@ ir = ["dep:rsemu-ir", "rsemu-ir/ir"]
 # and therefore no `unsafe` and no `std`: it is `no_std + alloc` like the IR it
 # serves, so §11's bare-metal row gets the cache too. The `std` line moves in
 # the file that needs it, when one does. Needs `ir`; adds no dependencies.
-jit = ["ir", "dep:rsemu-jit", "rsemu-jit/jit"]
+jit = ["ir", "dep:rsemu-jit", "rsemu-jit/jit", "rsemu-cpu-m68k?/jit"]
 
 # The x86-64 host code generator (src/jit/x86): ROADMAP.md §9's first backend,
 # and §9.1's fourth mechanism after the TLB, the block cache and SMC detection.
@@ -1495,7 +1500,7 @@ jit = ["ir", "dep:rsemu-jit", "rsemu-jit/jit"]
 # wasm has no writable-then-executable memory at all (§11.4), so the module is
 # absent there rather than present and refusing. Turning the feature on for a
 # wasm or macOS build is harmless.
-jit-x86 = ["jit", "std", "rsemu-jit/jit-x86"]
+jit-x86 = ["jit", "std", "rsemu-jit/jit-x86", "rsemu-cpu-m68k?/jit-x86"]
 
 # The aarch64 host code generator (src/jit/arm64): ROADMAP.md §9's second
 # backend, and the reason `engine = "jit-host"` stops being a synonym for the
@@ -1531,7 +1536,7 @@ jit-x86 = ["jit", "std", "rsemu-jit/jit-x86"]
 # (Apple silicon), where the code buffer is a `MAP_JIT` mapping toggled by
 # `pthread_jit_write_protect_np` through libSystem — no crate, see CLAUDE.md's
 # `unsafe` section.
-jit-arm64 = ["jit", "std", "rsemu-jit/jit-arm64"]
+jit-arm64 = ["jit", "std", "rsemu-jit/jit-arm64", "rsemu-cpu-m68k?/jit-arm64"]
 
 # The WebAssembly code generator (src/jit/wasm): ROADMAP.md §11.4, "The JIT
 # without `mmap`". wasm has no writable-then-executable memory, so an IR block
@@ -5242,7 +5247,7 @@ fw-pcbios = []
 # and `float` itself has no dependencies. Ships a disassembler generated from
 # the same instruction description. Adds no dependencies and is
 # `no_std + alloc`.
-cpu-m68k = ["float"]
+cpu-m68k = ["float", "dep:rsemu-cpu-m68k", "rsemu-cpu-m68k/cpu-m68k"]
 
 # The m68k IR frontend (src/cpu/m68k/lift.rs, engine.rs): lifting MC68000 guest
 # instructions into `ir::Block`s -- the **fourth** frontend for the translation
@@ -5277,7 +5282,7 @@ cpu-m68k = ["float"]
 # runs what it lifts. A build with this and no `jit` has the lifter and no
 # engine, and `from_props` says so rather than interpreting silently. Needs
 # `cpu-m68k` for the core and `ir` for the block types. Adds no dependencies.
-cpu-m68k-lift = ["cpu-m68k", "ir"]
+cpu-m68k-lift = ["cpu-m68k", "ir", "rsemu-cpu-m68k/cpu-m68k-lift"]
 
 # The MIPS core (src/cpu/mips): an LSI/MIPS R3000A-compatible MIPS I
 # interpreter -- the integer instruction set, R3000-style coprocessor 0 with
@@ -5379,7 +5384,7 @@ cpu-sh4a = ["float", "dep:rsemu-cpu-sh4a", "rsemu-cpu-sh4a/cpu-sh4a"]
 # Nothing raises an interrupt on it: the core's three `IPL` pins carry an
 # encoded priority level rather than a request, and there is no priority encoder
 # to wire. Adds no dependencies.
-machine-m68k-mini = ["cpu-m68k"]
+machine-m68k-mini = ["cpu-m68k", "rsemu-cpu-m68k/machine-m68k-mini"]
 
 # The Macintosh board classes (src/dev/mac): the four parts a compact
 # Macintosh needs before it can draw anything. `mac.glue` is the address

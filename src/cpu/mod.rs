@@ -30,7 +30,7 @@
 
 #[cfg(feature = "cpu-m68k")]
 #[cfg_attr(docsrs, doc(cfg(feature = "cpu-m68k")))]
-pub mod m68k;
+pub use rsemu_cpu_m68k as m68k;
 
 #[cfg(feature = "cpu-mips")]
 #[cfg_attr(docsrs, doc(cfg(feature = "cpu-mips")))]
