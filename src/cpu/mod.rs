@@ -70,7 +70,7 @@ pub use rsemu_cpu_sm83 as sm83;
 
 #[cfg(feature = "cpu-spc700")]
 #[cfg_attr(docsrs, doc(cfg(feature = "cpu-spc700")))]
-pub mod spc700;
+pub use rsemu_cpu_spc700 as spc700;
 
 #[cfg(feature = "cpu-riscv")]
 #[cfg_attr(docsrs, doc(cfg(feature = "cpu-riscv")))]
