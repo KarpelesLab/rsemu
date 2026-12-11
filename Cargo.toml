@@ -140,6 +140,11 @@ rsemu-cpu-arm = { version = "0.2", default-features = false }
 # github.com/rsemu/rsemu-usermode.
 rsemu-usermode = { version = "0.2", default-features = false, optional = true }
 
+# A PC BIOS generated in Rust for the rsemu emulator's PC machines, which was
+# `crate::fw` here; the old paths re-export it. The code lives at
+# github.com/rsemu/rsemu-fw-pcbios.
+rsemu-fw-pcbios = { version = "0.2", default-features = false, optional = true }
+
 # PNG and APNG encoding for `host::display::png`: headless frame capture for CI,
 # the docs' screenshots, and the frame-hash regression. First-party (Karpelès
 # Lab, MIT) and pure Rust; `default-features = false` drops `oxideav-core`, so
@@ -571,7 +576,7 @@ full = [
 
 # Pulls in `std`. Without it the crate is `no_std + alloc`, which CI builds on
 # every commit — the emulation core must never depend on `std` (ROADMAP.md §0).
-std = ["rsemu-core/std", "rsemu-float?/std", "rsemu-ir?/std", "rsemu-jit?/std", "rsemu-bus/std", "rsemu-cpu-mos6502?/std", "rsemu-cpu-w65c816?/std", "rsemu-cpu-z80?/std", "rsemu-cpu-sm83?/std", "rsemu-cpu-spc700?/std", "rsemu-cpu-mips?/std", "rsemu-cpu-sh4a?/std", "rsemu-cpu-xtensa?/std", "rsemu-cpu-m68k?/std", "rsemu-cpu-riscv?/std", "rsemu-cpu-x86?/std", "rsemu-cpu-arm/std", "rsemu-usermode?/std"]
+std = ["rsemu-core/std", "rsemu-float?/std", "rsemu-ir?/std", "rsemu-jit?/std", "rsemu-bus/std", "rsemu-cpu-mos6502?/std", "rsemu-cpu-w65c816?/std", "rsemu-cpu-z80?/std", "rsemu-cpu-sm83?/std", "rsemu-cpu-spc700?/std", "rsemu-cpu-mips?/std", "rsemu-cpu-sh4a?/std", "rsemu-cpu-xtensa?/std", "rsemu-cpu-m68k?/std", "rsemu-cpu-riscv?/std", "rsemu-cpu-x86?/std", "rsemu-cpu-arm/std", "rsemu-usermode?/std", "rsemu-fw-pcbios?/std"]
 
 # Guest RAM read, written and cleared a machine word at a time
 # (src/core/space/store.rs): an aligned 2-, 4- or 8-byte access is one host
@@ -5244,7 +5249,7 @@ machine-pc64 = ["cpu-x86", "dev-pc", "dev-uart-ns16550", "dev-linuxboot"]
 # ACPI RSDP/RSDT/XSDT/FADT/MADT/DSDT set, and SMBIOS — generated from the
 # machine description rather than written down, so a board with two processors
 # publishes two. Adds no dependencies and is `no_std + alloc`.
-fw-pcbios = []
+fw-pcbios = ["dep:rsemu-fw-pcbios", "rsemu-fw-pcbios/fw-pcbios"]
 
 # The Motorola 680x0 core (src/cpu/m68k): an interpreter that models the
 # 68000's two-word prefetch queue explicitly, charges four cycles per bus access

@@ -118,7 +118,7 @@ pub mod dev;
 
 #[cfg(feature = "fw-pcbios")]
 #[cfg_attr(docsrs, doc(cfg(feature = "fw-pcbios")))]
-pub mod fw;
+pub use rsemu_fw_pcbios as fw;
 
 #[cfg(feature = "ffi")]
 #[cfg_attr(docsrs, doc(cfg(feature = "ffi")))]
