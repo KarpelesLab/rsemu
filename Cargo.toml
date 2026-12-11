@@ -93,6 +93,11 @@ rsemu-cpu-w65c816 = { version = "0.2", default-features = false, optional = true
 # the old paths re-export it. The code lives at github.com/rsemu/rsemu-cpu-z80.
 rsemu-cpu-z80 = { version = "0.2", default-features = false, optional = true }
 
+# Sharp SM83 (Game Boy) CPU core for the rsemu emulator, which was
+# `crate::cpu::sm83` here; the old paths re-export it. The code lives at
+# github.com/rsemu/rsemu-cpu-sm83.
+rsemu-cpu-sm83 = { version = "0.2", default-features = false, optional = true }
+
 # PNG and APNG encoding for `host::display::png`: headless frame capture for CI,
 # the docs' screenshots, and the frame-hash regression. First-party (Karpelès
 # Lab, MIT) and pure Rust; `default-features = false` drops `oxideav-core`, so
@@ -521,7 +526,7 @@ full = [
 
 # Pulls in `std`. Without it the crate is `no_std + alloc`, which CI builds on
 # every commit — the emulation core must never depend on `std` (ROADMAP.md §0).
-std = ["rsemu-core/std", "rsemu-float?/std", "rsemu-ir?/std", "rsemu-jit?/std", "rsemu-bus/std", "rsemu-cpu-mos6502?/std", "rsemu-cpu-w65c816?/std", "rsemu-cpu-z80?/std"]
+std = ["rsemu-core/std", "rsemu-float?/std", "rsemu-ir?/std", "rsemu-jit?/std", "rsemu-bus/std", "rsemu-cpu-mos6502?/std", "rsemu-cpu-w65c816?/std", "rsemu-cpu-z80?/std", "rsemu-cpu-sm83?/std"]
 
 # Guest RAM read, written and cleared a machine word at a time
 # (src/core/space/store.rs): an aligned 2-, 4- or 8-byte access is one host
@@ -622,7 +627,7 @@ monitor = ["std", "gdb"]
 # writes a *file* needs `std`, and that is `host::trace`, already inside
 # `host/`. Adds no dependency — the format is written by hand, in two columns,
 # for the same reason the CLI parses its own arguments.
-trace = ["rsemu-core/trace", "rsemu-cpu-mos6502?/trace", "rsemu-cpu-w65c816?/trace", "rsemu-cpu-z80?/trace"]
+trace = ["rsemu-core/trace", "rsemu-cpu-mos6502?/trace", "rsemu-cpu-w65c816?/trace", "rsemu-cpu-z80?/trace", "rsemu-cpu-sm83?/trace"]
 
 # The test fixtures one family's tests borrow from another's
 # (`docs/split/design.md` §4): `core::trace::counting_exceptions`, which every
@@ -4364,7 +4369,7 @@ machine-hub-mini = ["cpu-riscv", "dev-riscv", "dev-usb-ehci", "dev-usb-hub", "de
 # five interrupt inputs are edge-triggered wire pins, which is what gives STAT
 # blocking for free. A disassembler is generated from the same table. Adds no
 # dependencies and is `no_std + alloc`.
-cpu-sm83 = []
+cpu-sm83 = ["dep:rsemu-cpu-sm83", "rsemu-cpu-sm83/cpu-sm83"]
 
 # The Sony SPC700 core (src/cpu/spc700): the SNES audio processor's CPU, a
 # cycle-accurate interpreter over all 256 opcodes -- MUL/DIV with the documented

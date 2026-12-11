@@ -66,7 +66,7 @@ pub mod x86;
 
 #[cfg(feature = "cpu-sm83")]
 #[cfg_attr(docsrs, doc(cfg(feature = "cpu-sm83")))]
-pub mod sm83;
+pub use rsemu_cpu_sm83 as sm83;
 
 #[cfg(feature = "cpu-spc700")]
 #[cfg_attr(docsrs, doc(cfg(feature = "cpu-spc700")))]
