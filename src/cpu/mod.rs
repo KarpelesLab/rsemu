@@ -50,7 +50,7 @@ pub mod xtensa;
 
 #[cfg(feature = "cpu-w65c816")]
 #[cfg_attr(docsrs, doc(cfg(feature = "cpu-w65c816")))]
-pub mod w65c816;
+pub use rsemu_cpu_w65c816 as w65c816;
 
 // The family module always compiles and links nothing; the cores underneath
 // it are individually gated.

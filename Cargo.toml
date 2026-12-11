@@ -84,6 +84,11 @@ rsemu-bus = { version = "0.2", default-features = false }
 # github.com/rsemu/rsemu-cpu-mos6502.
 rsemu-cpu-mos6502 = { version = "0.2", default-features = false, optional = true }
 
+# WDC 65C816 CPU core for the rsemu emulator, which was `crate::cpu::w65c816`
+# here; the old paths re-export it. The code lives at
+# github.com/rsemu/rsemu-cpu-w65c816.
+rsemu-cpu-w65c816 = { version = "0.2", default-features = false, optional = true }
+
 # PNG and APNG encoding for `host::display::png`: headless frame capture for CI,
 # the docs' screenshots, and the frame-hash regression. First-party (Karpelès
 # Lab, MIT) and pure Rust; `default-features = false` drops `oxideav-core`, so
@@ -512,7 +517,7 @@ full = [
 
 # Pulls in `std`. Without it the crate is `no_std + alloc`, which CI builds on
 # every commit — the emulation core must never depend on `std` (ROADMAP.md §0).
-std = ["rsemu-core/std", "rsemu-float?/std", "rsemu-ir?/std", "rsemu-jit?/std", "rsemu-bus/std", "rsemu-cpu-mos6502?/std"]
+std = ["rsemu-core/std", "rsemu-float?/std", "rsemu-ir?/std", "rsemu-jit?/std", "rsemu-bus/std", "rsemu-cpu-mos6502?/std", "rsemu-cpu-w65c816?/std"]
 
 # Guest RAM read, written and cleared a machine word at a time
 # (src/core/space/store.rs): an aligned 2-, 4- or 8-byte access is one host
@@ -613,7 +618,7 @@ monitor = ["std", "gdb"]
 # writes a *file* needs `std`, and that is `host::trace`, already inside
 # `host/`. Adds no dependency — the format is written by hand, in two columns,
 # for the same reason the CLI parses its own arguments.
-trace = ["rsemu-core/trace", "rsemu-cpu-mos6502?/trace"]
+trace = ["rsemu-core/trace", "rsemu-cpu-mos6502?/trace", "rsemu-cpu-w65c816?/trace"]
 
 # The test fixtures one family's tests borrow from another's
 # (`docs/split/design.md` §4): `core::trace::counting_exceptions`, which every
@@ -1596,7 +1601,7 @@ cpu-mos6502 = ["dep:rsemu-cpu-mos6502", "rsemu-cpu-mos6502/cpu-mos6502"]
 # charged through a board-supplied timing hook (the SNES's 6/8/12 master-clock
 # access speeds), plus a disassembler generated from the same table. Adds no
 # dependencies and is `no_std + alloc`.
-cpu-w65c816 = []
+cpu-w65c816 = ["dep:rsemu-cpu-w65c816", "rsemu-cpu-w65c816/cpu-w65c816"]
 
 # The A-profile ARM core (src/cpu/arm/aprofile): today an ARM926EJ-S-class
 # ARMv5TE interpreter with the full ARM and Thumb instruction sets,
