@@ -262,6 +262,11 @@ rsemu-dev-apple = { version = "0.2", default-features = false }
 # optional: the module was not feature-gated here.
 rsemu-host = { version = "0.2", default-features = false }
 
+# NES/Famicom hardware (PPU, APU, cartridges) and boards for the rsemu
+# emulator, which was `crate::dev::nes` here; the old paths re-export it. The
+# code lives at github.com/rsemu/rsemu-dev-nes.
+rsemu-dev-nes = { version = "0.2", default-features = false, optional = true }
+
 # PNG and APNG encoding for `host::display::png`: headless frame capture for CI,
 # the docs' screenshots, and the frame-hash regression. First-party (Karpelès
 # Lab, MIT) and pure Rust; `default-features = false` drops `oxideav-core`, so
@@ -686,7 +691,7 @@ full = [
 
 # Pulls in `std`. Without it the crate is `no_std + alloc`, which CI builds on
 # every commit — the emulation core must never depend on `std` (ROADMAP.md §0).
-std = ["rsemu-core/std", "rsemu-float?/std", "rsemu-ir?/std", "rsemu-jit?/std", "rsemu-bus/std", "rsemu-cpu-mos6502?/std", "rsemu-cpu-w65c816?/std", "rsemu-cpu-z80?/std", "rsemu-cpu-sm83?/std", "rsemu-cpu-spc700?/std", "rsemu-cpu-mips?/std", "rsemu-cpu-sh4a?/std", "rsemu-cpu-xtensa?/std", "rsemu-cpu-m68k?/std", "rsemu-cpu-riscv?/std", "rsemu-cpu-x86?/std", "rsemu-cpu-arm/std", "rsemu-usermode?/std", "rsemu-fw-pcbios?/std", "rsemu-dev-storage/std", "rsemu-dev-platform/std", "rsemu-accel?/std", "rsemu-dev-display/std", "rsemu-dev-periph/std", "rsemu-dev-usb?/std", "rsemu-dev-secure/std", "rsemu-dev-stm32?/std", "rsemu-dev-rp2?/std", "rsemu-dev-esp32?/std", "rsemu-dev-k210?/std", "rsemu-dev-samd51?/std", "rsemu-dev-nrf52?/std", "rsemu-dev-bcm2835?/std", "rsemu-dev-rcar?/std", "rsemu-dev-pc?/std", "rsemu-dev-amiga?/std", "rsemu-dev-mac?/std", "rsemu-dev-gb?/std", "rsemu-dev-sms?/std", "rsemu-dev-snes?/std", "rsemu-dev-apple/std", "rsemu-host/std"]
+std = ["rsemu-core/std", "rsemu-float?/std", "rsemu-ir?/std", "rsemu-jit?/std", "rsemu-bus/std", "rsemu-cpu-mos6502?/std", "rsemu-cpu-w65c816?/std", "rsemu-cpu-z80?/std", "rsemu-cpu-sm83?/std", "rsemu-cpu-spc700?/std", "rsemu-cpu-mips?/std", "rsemu-cpu-sh4a?/std", "rsemu-cpu-xtensa?/std", "rsemu-cpu-m68k?/std", "rsemu-cpu-riscv?/std", "rsemu-cpu-x86?/std", "rsemu-cpu-arm/std", "rsemu-usermode?/std", "rsemu-fw-pcbios?/std", "rsemu-dev-storage/std", "rsemu-dev-platform/std", "rsemu-accel?/std", "rsemu-dev-display/std", "rsemu-dev-periph/std", "rsemu-dev-usb?/std", "rsemu-dev-secure/std", "rsemu-dev-stm32?/std", "rsemu-dev-rp2?/std", "rsemu-dev-esp32?/std", "rsemu-dev-k210?/std", "rsemu-dev-samd51?/std", "rsemu-dev-nrf52?/std", "rsemu-dev-bcm2835?/std", "rsemu-dev-rcar?/std", "rsemu-dev-pc?/std", "rsemu-dev-amiga?/std", "rsemu-dev-mac?/std", "rsemu-dev-gb?/std", "rsemu-dev-sms?/std", "rsemu-dev-snes?/std", "rsemu-dev-apple/std", "rsemu-host/std", "rsemu-dev-nes?/std"]
 
 # Guest RAM read, written and cleared a machine word at a time
 # (src/core/space/store.rs): an aligned 2-, 4- or 8-byte access is one host
@@ -804,7 +809,7 @@ test-support = ["rsemu-core/test-support", "rsemu-cpu-x86?/test-support", "rsemu
 # Headless capture in `host::display::png`: a scanout surface as a PNG, and a
 # sequence of them as an APNG. Adds `oxideav-png` (and, through it, `compcol`)
 # — the only dependency any feature of this crate pulls. Needs `std`.
-display-png = ["std", "dep:oxideav-png", "rsemu-core/display-png", "rsemu-host/display-png"]
+display-png = ["std", "dep:oxideav-png", "rsemu-core/display-png", "rsemu-host/display-png", "rsemu-dev-nes?/display-png"]
 
 # The browser demo (web/): the wasm exports the page calls, plus the machines it
 # offers. This is the feature set `web/README.md` builds; plain `wasm` stays
@@ -943,7 +948,7 @@ demo = [
 # which is what turns those samples into something a `.wav` or a browser can
 # play. The seam itself is not gated: like `host::display` it always compiles,
 # and the WAV writer needs no dependency to gate.
-dev-nes = []
+dev-nes = ["dep:rsemu-dev-nes", "rsemu-dev-nes/dev-nes"]
 
 # WebAssembly bindings (src/wasm.rs): plain C-ABI exports plus embedder-supplied
 # imports, following purecrypto's browser convention. Deliberately no
@@ -1000,7 +1005,7 @@ wasm-threads = ["std", "rsemu-core/wasm-threads"]
 # machine does not realize at all — `unknown device class` at build time, not a
 # picture-less console. The feature sweep only `cargo check`s, so a build that
 # compiled and then failed the moment anyone ran it went unnoticed.
-machine-nes = ["cpu-mos6502", "dev-nes"]
+machine-nes = ["cpu-mos6502", "dev-nes", "rsemu-dev-nes/machine-nes"]
 
 # The Super Nintendo as a machine (machines/snes-ntsc.machine and
 # machines/snes-pal.machine plus the classes they name): the 5A22 -- a 65C816
@@ -1762,7 +1767,7 @@ accel-kvm = ["std", "dep:rsemu-accel", "rsemu-accel/accel-kvm"]
 # documented and undocumented opcode, a disassembler generated from the same
 # table, and the RP2A03 (NES) variant selected by a construction property. Adds
 # no dependencies and is `no_std + alloc`.
-cpu-mos6502 = ["dep:rsemu-cpu-mos6502", "rsemu-cpu-mos6502/cpu-mos6502", "rsemu-dev-apple/cpu-mos6502"]
+cpu-mos6502 = ["dep:rsemu-cpu-mos6502", "rsemu-cpu-mos6502/cpu-mos6502", "rsemu-dev-apple/cpu-mos6502", "rsemu-dev-nes?/cpu-mos6502"]
 
 # The WDC W65C816S core (src/cpu/w65c816), the CPU of the SNES and the Apple
 # IIGS: a cycle-accurate interpreter of the full instruction set in emulation

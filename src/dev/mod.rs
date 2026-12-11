@@ -109,7 +109,7 @@ pub use rsemu_dev_platform::arm;
 
 #[cfg(feature = "dev-nes")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-nes")))]
-pub mod apu;
+pub use rsemu_dev_nes::apu;
 
 #[cfg(feature = "dev-ahci")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-ahci")))]
@@ -137,7 +137,7 @@ pub use rsemu_dev_storage::blk;
 
 #[cfg(feature = "dev-nes")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-nes")))]
-pub mod cart;
+pub use rsemu_dev_nes::cart;
 
 #[cfg(feature = "dev-gb")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-gb")))]
@@ -164,7 +164,7 @@ pub use rsemu_dev_amiga::mos;
 
 #[cfg(feature = "dev-nes")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-nes")))]
-pub mod nes;
+pub use rsemu_dev_nes as nes;
 
 #[cfg(feature = "dev-net")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-net")))]
@@ -184,7 +184,7 @@ pub use rsemu_dev_storage::psram;
 
 #[cfg(feature = "dev-nes")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-nes")))]
-pub mod ppu;
+pub use rsemu_dev_nes::ppu;
 
 #[cfg(any(
     feature = "dev-lcdc",
