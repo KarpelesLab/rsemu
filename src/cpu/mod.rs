@@ -38,7 +38,7 @@ pub mod mips;
 
 #[cfg(feature = "cpu-mos6502")]
 #[cfg_attr(docsrs, doc(cfg(feature = "cpu-mos6502")))]
-pub mod mos6502;
+pub use rsemu_cpu_mos6502 as mos6502;
 
 #[cfg(feature = "cpu-sh4a")]
 #[cfg_attr(docsrs, doc(cfg(feature = "cpu-sh4a")))]
