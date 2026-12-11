@@ -43,8 +43,6 @@ exclude = [
     # Test-only modules that are not named `tests`: each is declared under
     # `cfg(test)` (or `cfg(all(test, ...))`), so a dependent never compiles it.
     "/src/usermode/proof.rs",
-    "/src/cpu/arm/v7m/corpus.rs",
-    "/src/cpu/arm/v7m/differential.rs",
     "/src/**/conformance.rs",
     "/src/dev/rp2/regsweep.rs",
 ]
@@ -131,6 +129,12 @@ rsemu-cpu-riscv = { version = "0.2", default-features = false, optional = true }
 # `crate::cpu::x86` here; the old paths re-export it. The code lives at
 # github.com/rsemu/rsemu-cpu-x86.
 rsemu-cpu-x86 = { version = "0.2", default-features = false, optional = true }
+
+# ARM (A64, A-profile AArch32, v6-M/v7-M/v8-M) CPU core for the rsemu emulator,
+# which was `crate::cpu::arm` here; the old paths re-export it. The code lives
+# at github.com/rsemu/rsemu-cpu-arm. Not optional: the module was not
+# feature-gated here.
+rsemu-cpu-arm = { version = "0.2", default-features = false }
 
 # PNG and APNG encoding for `host::display::png`: headless frame capture for CI,
 # the docs' screenshots, and the frame-hash regression. First-party (Karpelès
@@ -563,7 +567,7 @@ full = [
 
 # Pulls in `std`. Without it the crate is `no_std + alloc`, which CI builds on
 # every commit — the emulation core must never depend on `std` (ROADMAP.md §0).
-std = ["rsemu-core/std", "rsemu-float?/std", "rsemu-ir?/std", "rsemu-jit?/std", "rsemu-bus/std", "rsemu-cpu-mos6502?/std", "rsemu-cpu-w65c816?/std", "rsemu-cpu-z80?/std", "rsemu-cpu-sm83?/std", "rsemu-cpu-spc700?/std", "rsemu-cpu-mips?/std", "rsemu-cpu-sh4a?/std", "rsemu-cpu-xtensa?/std", "rsemu-cpu-m68k?/std", "rsemu-cpu-riscv?/std", "rsemu-cpu-x86?/std"]
+std = ["rsemu-core/std", "rsemu-float?/std", "rsemu-ir?/std", "rsemu-jit?/std", "rsemu-bus/std", "rsemu-cpu-mos6502?/std", "rsemu-cpu-w65c816?/std", "rsemu-cpu-z80?/std", "rsemu-cpu-sm83?/std", "rsemu-cpu-spc700?/std", "rsemu-cpu-mips?/std", "rsemu-cpu-sh4a?/std", "rsemu-cpu-xtensa?/std", "rsemu-cpu-m68k?/std", "rsemu-cpu-riscv?/std", "rsemu-cpu-x86?/std", "rsemu-cpu-arm/std"]
 
 # Guest RAM read, written and cleared a machine word at a time
 # (src/core/space/store.rs): an aligned 2-, 4- or 8-byte access is one host
@@ -664,7 +668,7 @@ monitor = ["std", "gdb"]
 # writes a *file* needs `std`, and that is `host::trace`, already inside
 # `host/`. Adds no dependency — the format is written by hand, in two columns,
 # for the same reason the CLI parses its own arguments.
-trace = ["rsemu-core/trace", "rsemu-cpu-mos6502?/trace", "rsemu-cpu-w65c816?/trace", "rsemu-cpu-z80?/trace", "rsemu-cpu-sm83?/trace", "rsemu-cpu-spc700?/trace", "rsemu-cpu-mips?/trace", "rsemu-cpu-sh4a?/trace", "rsemu-cpu-m68k?/trace", "rsemu-cpu-riscv?/trace", "rsemu-cpu-x86?/trace"]
+trace = ["rsemu-core/trace", "rsemu-cpu-mos6502?/trace", "rsemu-cpu-w65c816?/trace", "rsemu-cpu-z80?/trace", "rsemu-cpu-sm83?/trace", "rsemu-cpu-spc700?/trace", "rsemu-cpu-mips?/trace", "rsemu-cpu-sh4a?/trace", "rsemu-cpu-m68k?/trace", "rsemu-cpu-riscv?/trace", "rsemu-cpu-x86?/trace", "rsemu-cpu-arm/trace"]
 
 # The test fixtures one family's tests borrow from another's
 # (`docs/split/design.md` §4): `core::trace::counting_exceptions`, which every
@@ -676,7 +680,7 @@ trace = ["rsemu-core/trace", "rsemu-cpu-mos6502?/trace", "rsemu-cpu-w65c816?/tra
 # tests reach them under `cfg(test)` anyway; once the families are crates,
 # a family enables this on its dependency's `[dev-dependencies]` entry. No
 # dependency, no `std`, nothing in a shipped build.
-test-support = ["rsemu-core/test-support", "rsemu-cpu-x86?/test-support"]
+test-support = ["rsemu-core/test-support", "rsemu-cpu-x86?/test-support", "rsemu-cpu-arm/test-support"]
 
 # Headless capture in `host::display::png`: a scanout surface as a PNG, and a
 # sequence of them as an APNG. Adds `oxideav-png` (and, through it, `compcol`)
@@ -1488,7 +1492,7 @@ ir = ["dep:rsemu-ir", "rsemu-ir/ir"]
 # and therefore no `unsafe` and no `std`: it is `no_std + alloc` like the IR it
 # serves, so §11's bare-metal row gets the cache too. The `std` line moves in
 # the file that needs it, when one does. Needs `ir`; adds no dependencies.
-jit = ["ir", "dep:rsemu-jit", "rsemu-jit/jit", "rsemu-cpu-m68k?/jit", "rsemu-cpu-riscv?/jit", "rsemu-cpu-x86?/jit"]
+jit = ["ir", "dep:rsemu-jit", "rsemu-jit/jit", "rsemu-cpu-m68k?/jit", "rsemu-cpu-riscv?/jit", "rsemu-cpu-x86?/jit", "rsemu-cpu-arm/jit"]
 
 # The x86-64 host code generator (src/jit/x86): ROADMAP.md §9's first backend,
 # and §9.1's fourth mechanism after the TLB, the block cache and SMC detection.
@@ -1513,7 +1517,7 @@ jit = ["ir", "dep:rsemu-jit", "rsemu-jit/jit", "rsemu-cpu-m68k?/jit", "rsemu-cpu
 # wasm has no writable-then-executable memory at all (§11.4), so the module is
 # absent there rather than present and refusing. Turning the feature on for a
 # wasm or macOS build is harmless.
-jit-x86 = ["jit", "std", "rsemu-jit/jit-x86", "rsemu-cpu-m68k?/jit-x86", "rsemu-cpu-riscv?/jit-x86", "rsemu-cpu-x86?/jit-x86"]
+jit-x86 = ["jit", "std", "rsemu-jit/jit-x86", "rsemu-cpu-m68k?/jit-x86", "rsemu-cpu-riscv?/jit-x86", "rsemu-cpu-x86?/jit-x86", "rsemu-cpu-arm/jit-x86"]
 
 # The aarch64 host code generator (src/jit/arm64): ROADMAP.md §9's second
 # backend, and the reason `engine = "jit-host"` stops being a synonym for the
@@ -1549,7 +1553,7 @@ jit-x86 = ["jit", "std", "rsemu-jit/jit-x86", "rsemu-cpu-m68k?/jit-x86", "rsemu-
 # (Apple silicon), where the code buffer is a `MAP_JIT` mapping toggled by
 # `pthread_jit_write_protect_np` through libSystem — no crate, see CLAUDE.md's
 # `unsafe` section.
-jit-arm64 = ["jit", "std", "rsemu-jit/jit-arm64", "rsemu-cpu-m68k?/jit-arm64", "rsemu-cpu-riscv?/jit-arm64", "rsemu-cpu-x86?/jit-arm64"]
+jit-arm64 = ["jit", "std", "rsemu-jit/jit-arm64", "rsemu-cpu-m68k?/jit-arm64", "rsemu-cpu-riscv?/jit-arm64", "rsemu-cpu-x86?/jit-arm64", "rsemu-cpu-arm/jit-arm64"]
 
 # The WebAssembly code generator (src/jit/wasm): ROADMAP.md §11.4, "The JIT
 # without `mmap`". wasm has no writable-then-executable memory, so an IR block
@@ -1692,7 +1696,7 @@ cpu-w65c816 = ["dep:rsemu-cpu-w65c816", "rsemu-cpu-w65c816/cpu-w65c816"]
 # is a separate core.
 #
 # Adds no dependencies and is `no_std + alloc`.
-cpu-arm-aprofile = []
+cpu-arm-aprofile = ["rsemu-cpu-arm/cpu-arm-aprofile"]
 
 # VFPv2/VFPv3 floating point for `cpu-arm-aprofile` (src/cpu/arm/aprofile/
 # vfp.rs, vfpisa.rs and exec/vfp.rs): the D0-D31 register file with S0-S31
@@ -1710,7 +1714,7 @@ cpu-arm-aprofile = []
 # (`float`), so a guest FPU is bit-reproducible across hosts (ROADMAP.md §9.1).
 # Advanced SIMD (NEON) is not implemented; MVFR1 says so and its encodings stay
 # UNDEFINED. `no_std + alloc`, no `unsafe`, no dependencies.
-cpu-arm-aprofile-vfp = ["cpu-arm-aprofile", "float"]
+cpu-arm-aprofile-vfp = ["cpu-arm-aprofile", "float", "rsemu-cpu-arm/cpu-arm-aprofile-vfp"]
 
 # The AArch64 core (src/cpu/arm/a64): an A64 **integer** interpreter -- the 31
 # general registers with the SP/XZR encoding distinction, PC-relative
@@ -1764,7 +1768,7 @@ cpu-arm-aprofile-vfp = ["cpu-arm-aprofile", "float"]
 # `FPSR.QC`), the reciprocal-estimate family, polynomial multiply, FEAT_FP16
 # arithmetic, EL2/EL3 (so no CNTVOFF_EL2 and no CNTHP_*), AArch32, and the
 # generic timer's event stream. Adds no dependencies and is `no_std + alloc`.
-cpu-arm-a64 = ["float"]
+cpu-arm-a64 = ["float", "rsemu-cpu-arm/cpu-arm-a64"]
 
 # The AArch64 IR frontend (src/cpu/arm/a64/lift.rs): lifting guest instructions
 # into `ir::Block`s — the **third** frontend for the translation IR, after
@@ -1793,7 +1797,7 @@ cpu-arm-a64 = ["float"]
 # cores"). Needs `cpu-arm-a64` for the core and `ir` for the block types; `jit`
 # on top of it builds the execution engine `engine = "jit"` reaches. Adds no
 # dependencies and is `no_std + alloc`.
-cpu-arm-a64-lift = ["cpu-arm-a64", "ir"]
+cpu-arm-a64-lift = ["cpu-arm-a64", "ir", "rsemu-cpu-arm/cpu-arm-a64-lift"]
 
 # The `a64-mini` board (machines/a64-mini.machine plus the classes it names): a
 # minimal AArch64 board -- a boot ROM at the reset vector, DRAM, and one
@@ -2749,7 +2753,7 @@ machine-riscv-virt = ["cpu-riscv", "dev-riscv", "dev-virtio", "dev-flash-cfi"]
 # NOCP UsageFault, as it would on a part without the option. Independent of
 # `cpu-arm-aprofile` — the two share the `arm` family module and nothing else.
 # Adds no dependencies and is `no_std + alloc`.
-cpu-arm-v7m = []
+cpu-arm-v7m = ["rsemu-cpu-arm/cpu-arm-v7m"]
 
 # The FPv4-SP / FPv5-SP floating-point extension for `cpu-arm-v7m`
 # (src/cpu/arm/v7m/fp.rs and fpisa.rs): `S0`-`S31`, `FPSCR`, the whole
@@ -2770,7 +2774,7 @@ cpu-arm-v7m = []
 # `"cortex-m7fd"` (FPv5-DP-D16, the STM32H7's unit). Selected per instance,
 # so one build still runs an M3.
 # `no_std + alloc`, no `unsafe`, no dependencies.
-cpu-arm-v7m-fp = ["cpu-arm-v7m", "float"]
+cpu-arm-v7m-fp = ["cpu-arm-v7m", "float", "rsemu-cpu-arm/cpu-arm-v7m-fp"]
 
 # Armv8-M Mainline for `cpu-arm-v7m` -- the Cortex-M33 (src/cpu/arm/v7m/v8m.rs
 # plus feature-gated arms in the shared decoder and interpreter), selected per
@@ -2791,7 +2795,7 @@ cpu-arm-v7m-fp = ["cpu-arm-v7m", "float"]
 # no dependencies. The Cortex-M35P (`part = "cortex-m35p"` / `"cortex-m35pf"`)
 # is the same architecture and options with its own CPUID; its instruction
 # cache and anti-tampering are not modelled.
-cpu-arm-v8m = ["cpu-arm-v7m"]
+cpu-arm-v8m = ["cpu-arm-v7m", "rsemu-cpu-arm/cpu-arm-v8m"]
 
 # ARMv6-M for `cpu-arm-v7m` -- the Cortex-M0, Cortex-M0+ and SecurCore SC000
 # (src/cpu/arm/v7m/v6m.rs plus feature-gated arms in the shared decoder and
@@ -2808,7 +2812,7 @@ cpu-arm-v8m = ["cpu-arm-v7m"]
 # part behaves identically with or without it. Written from the ARMv6-M ARM
 # (DDI 0419E) and the Cortex-M0/M0+ TRMs. `no_std + alloc`, no `unsafe`, no
 # dependencies.
-cpu-arm-v6m = ["cpu-arm-v7m"]
+cpu-arm-v6m = ["cpu-arm-v7m", "rsemu-cpu-arm/cpu-arm-v6m"]
 
 # The ARMv7-M IR frontend (src/cpu/arm/v7m/lift.rs, engine.rs): lifting Thumb
 # and Thumb-2 into `ir::Block`s -- the **fifth** frontend for the translation
@@ -2842,7 +2846,7 @@ cpu-arm-v6m = ["cpu-arm-v7m"]
 # both want `jit` beside this feature, which builds the engine; the
 # interpreter is the default. Needs `cpu-arm-v7m` for the core and `ir` for
 # the block types. Adds no dependencies and is `no_std + alloc`.
-cpu-arm-v7m-lift = ["cpu-arm-v7m", "ir"]
+cpu-arm-v7m-lift = ["cpu-arm-v7m", "ir", "rsemu-cpu-arm/cpu-arm-v7m-lift"]
 
 # STM32 peripherals (src/dev/stm32): a GPIO port and a USART, as separate
 # classes a `.machine` file places at the addresses its reference manual gives

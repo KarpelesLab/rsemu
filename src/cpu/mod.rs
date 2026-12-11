@@ -54,7 +54,7 @@ pub use rsemu_cpu_w65c816 as w65c816;
 
 // The family module always compiles and links nothing; the cores underneath
 // it are individually gated.
-pub mod arm;
+pub use rsemu_cpu_arm as arm;
 
 #[cfg(feature = "cpu-z80")]
 #[cfg_attr(docsrs, doc(cfg(feature = "cpu-z80")))]
