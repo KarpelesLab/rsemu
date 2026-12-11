@@ -56,7 +56,10 @@ in 44 crates, one per family, each in its own repository under
 [github.com/rsemu](https://github.com/rsemu) (`rsemu-core`, `rsemu-cpu-arm`,
 `rsemu-dev-stm32`, …; `docs/split/design.md`, and `rsemu-dev` for the
 tooling). 0.0.33 was the last monolith release. Until each family's files are
-deleted from here (§16.5 of the design, under way, `rsemu-core` first):
+deleted from here (§16.5 of the design, under way). **Already gone:**
+`rsemu-core` (the framework: `src/core`, `src/machine` but for the catalog,
+the host seams), which this crate depends on and re-exports at the old paths.
+For the families still here:
 
 - **Do not commit family code here.** Make the change in the family's crate
   repository (checkouts side by side under one directory, patched together by
@@ -75,8 +78,8 @@ sub-crates, inside each family.
   crate: one per CPU core (`cpu-mos6502`), one per device (`dev-nvme`), one per
   bus (`bus-pci`), one per board (`machine-nes`). A NES build links a 6502 and
   nothing else.
-- `src/core/` is never feature-gated — it is the framework and it always
-  compiles. A feature may still choose an *implementation* inside it:
+- The framework (`rsemu-core`; `src/core` here is only a re-export now) is
+  never feature-gated — it always compiles. A feature may still choose an *implementation* inside it:
   `ram-wide` picks the word-at-a-time RAM store over the byte loop, and the
   module, its API and its tests are there either way. Everything else lives under `cpu/`, `dev/`, `boards/`, `ir/`,
   `jit/`, `accel/`, `machine/`, `host/`.
@@ -87,7 +90,8 @@ sub-crates, inside each family.
 ## Dependency policy
 
 - The library's baseline build — `--no-default-features --features std` —
-  shows only `rsemu` in `cargo tree`. This is checked in CI. The *default*
+  shows only `rsemu` and the `rsemu-*` crates it is made of (today
+  `rsemu-core`) in `cargo tree`. This is checked in CI (design §3.3). The *default*
   features are the binary's (`full`: every component and frontend), so they
   reach the permitted crates below; an embedder turns the defaults off and
   names what it wants.
