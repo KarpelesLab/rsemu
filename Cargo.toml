@@ -107,6 +107,11 @@ rsemu-cpu-spc700 = { version = "0.2", default-features = false, optional = true 
 # old paths re-export it. The code lives at github.com/rsemu/rsemu-cpu-mips.
 rsemu-cpu-mips = { version = "0.2", default-features = false, optional = true }
 
+# SuperH SH-4A CPU core for the rsemu emulator, which was `crate::cpu::sh4a`
+# here; the old paths re-export it. The code lives at
+# github.com/rsemu/rsemu-cpu-sh4a.
+rsemu-cpu-sh4a = { version = "0.2", default-features = false, optional = true }
+
 # PNG and APNG encoding for `host::display::png`: headless frame capture for CI,
 # the docs' screenshots, and the frame-hash regression. First-party (Karpelès
 # Lab, MIT) and pure Rust; `default-features = false` drops `oxideav-core`, so
@@ -535,7 +540,7 @@ full = [
 
 # Pulls in `std`. Without it the crate is `no_std + alloc`, which CI builds on
 # every commit — the emulation core must never depend on `std` (ROADMAP.md §0).
-std = ["rsemu-core/std", "rsemu-float?/std", "rsemu-ir?/std", "rsemu-jit?/std", "rsemu-bus/std", "rsemu-cpu-mos6502?/std", "rsemu-cpu-w65c816?/std", "rsemu-cpu-z80?/std", "rsemu-cpu-sm83?/std", "rsemu-cpu-spc700?/std", "rsemu-cpu-mips?/std"]
+std = ["rsemu-core/std", "rsemu-float?/std", "rsemu-ir?/std", "rsemu-jit?/std", "rsemu-bus/std", "rsemu-cpu-mos6502?/std", "rsemu-cpu-w65c816?/std", "rsemu-cpu-z80?/std", "rsemu-cpu-sm83?/std", "rsemu-cpu-spc700?/std", "rsemu-cpu-mips?/std", "rsemu-cpu-sh4a?/std"]
 
 # Guest RAM read, written and cleared a machine word at a time
 # (src/core/space/store.rs): an aligned 2-, 4- or 8-byte access is one host
@@ -636,7 +641,7 @@ monitor = ["std", "gdb"]
 # writes a *file* needs `std`, and that is `host::trace`, already inside
 # `host/`. Adds no dependency — the format is written by hand, in two columns,
 # for the same reason the CLI parses its own arguments.
-trace = ["rsemu-core/trace", "rsemu-cpu-mos6502?/trace", "rsemu-cpu-w65c816?/trace", "rsemu-cpu-z80?/trace", "rsemu-cpu-sm83?/trace", "rsemu-cpu-spc700?/trace", "rsemu-cpu-mips?/trace"]
+trace = ["rsemu-core/trace", "rsemu-cpu-mos6502?/trace", "rsemu-cpu-w65c816?/trace", "rsemu-cpu-z80?/trace", "rsemu-cpu-sm83?/trace", "rsemu-cpu-spc700?/trace", "rsemu-cpu-mips?/trace", "rsemu-cpu-sh4a?/trace"]
 
 # The test fixtures one family's tests borrow from another's
 # (`docs/split/design.md` §4): `core::trace::counting_exceptions`, which every
@@ -5360,7 +5365,7 @@ machine-esp32s3 = ["cpu-xtensa", "dev-esp32", "dev-st77xx", "dev-usb-dwc2", "dev
 # the core exports. Ships a disassembler generated from the same instruction
 # table. Caches are not modelled (their arrays read invalid). Needs `float`;
 # adds no dependencies and is `no_std + alloc`.
-cpu-sh4a = ["float"]
+cpu-sh4a = ["float", "dep:rsemu-cpu-sh4a", "rsemu-cpu-sh4a/cpu-sh4a"]
 
 # The `m68k-mini` board (machines/m68k-mini.machine plus the classes it names):
 # a big-endian 24-bit space, ROM at zero holding the exception vector table and

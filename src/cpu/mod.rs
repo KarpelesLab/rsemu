@@ -42,7 +42,7 @@ pub use rsemu_cpu_mos6502 as mos6502;
 
 #[cfg(feature = "cpu-sh4a")]
 #[cfg_attr(docsrs, doc(cfg(feature = "cpu-sh4a")))]
-pub mod sh4a;
+pub use rsemu_cpu_sh4a as sh4a;
 
 #[cfg(feature = "cpu-xtensa")]
 #[cfg_attr(docsrs, doc(cfg(feature = "cpu-xtensa")))]
