@@ -170,6 +170,11 @@ rsemu-dev-display = { version = "0.2", default-features = false }
 # optional: the module was not feature-gated here.
 rsemu-dev-periph = { version = "0.2", default-features = false }
 
+# USB host and device controllers and USB devices for the rsemu emulator, which
+# was `crate::dev::usb` here; the old paths re-export it. The code lives at
+# github.com/rsemu/rsemu-dev-usb.
+rsemu-dev-usb = { version = "0.2", default-features = false, optional = true }
+
 # PNG and APNG encoding for `host::display::png`: headless frame capture for CI,
 # the docs' screenshots, and the frame-hash regression. First-party (Karpelès
 # Lab, MIT) and pure Rust; `default-features = false` drops `oxideav-core`, so
@@ -594,7 +599,7 @@ full = [
 
 # Pulls in `std`. Without it the crate is `no_std + alloc`, which CI builds on
 # every commit — the emulation core must never depend on `std` (ROADMAP.md §0).
-std = ["rsemu-core/std", "rsemu-float?/std", "rsemu-ir?/std", "rsemu-jit?/std", "rsemu-bus/std", "rsemu-cpu-mos6502?/std", "rsemu-cpu-w65c816?/std", "rsemu-cpu-z80?/std", "rsemu-cpu-sm83?/std", "rsemu-cpu-spc700?/std", "rsemu-cpu-mips?/std", "rsemu-cpu-sh4a?/std", "rsemu-cpu-xtensa?/std", "rsemu-cpu-m68k?/std", "rsemu-cpu-riscv?/std", "rsemu-cpu-x86?/std", "rsemu-cpu-arm/std", "rsemu-usermode?/std", "rsemu-fw-pcbios?/std", "rsemu-dev-storage/std", "rsemu-dev-platform/std", "rsemu-accel?/std", "rsemu-dev-display/std", "rsemu-dev-periph/std"]
+std = ["rsemu-core/std", "rsemu-float?/std", "rsemu-ir?/std", "rsemu-jit?/std", "rsemu-bus/std", "rsemu-cpu-mos6502?/std", "rsemu-cpu-w65c816?/std", "rsemu-cpu-z80?/std", "rsemu-cpu-sm83?/std", "rsemu-cpu-spc700?/std", "rsemu-cpu-mips?/std", "rsemu-cpu-sh4a?/std", "rsemu-cpu-xtensa?/std", "rsemu-cpu-m68k?/std", "rsemu-cpu-riscv?/std", "rsemu-cpu-x86?/std", "rsemu-cpu-arm/std", "rsemu-usermode?/std", "rsemu-fw-pcbios?/std", "rsemu-dev-storage/std", "rsemu-dev-platform/std", "rsemu-accel?/std", "rsemu-dev-display/std", "rsemu-dev-periph/std", "rsemu-dev-usb?/std"]
 
 # Guest RAM read, written and cleared a machine word at a time
 # (src/core/space/store.rs): an aligned 2-, 4- or 8-byte access is one host
@@ -1128,7 +1133,7 @@ bus-usb = ["rsemu-bus/bus-usb"]
 # Isochronous nodes are followed and not executed, and the module says so.
 # Written from the freely available EHCI 1.0 specification; the Linux USB stack
 # is GPLv2 and was not opened (ROADMAP.md §1). Needs `bus-usb`.
-dev-usb-ehci = ["bus-usb"]
+dev-usb-ehci = ["bus-usb", "dep:rsemu-dev-usb", "rsemu-dev-usb/dev-usb-ehci"]
 
 # The ChipIdea/ARC dual-role USB controller (src/dev/usb/chipidea.rs): a **thin
 # wrapper** over `dev-usb-ehci`, and thin is the claim being made — it contains
@@ -1141,7 +1146,7 @@ dev-usb-ehci = ["bus-usb"]
 # host schedule stops) and no further. The addresses are machine-file
 # properties, never constants: this is one SoC's placement of a reusable core.
 # Needs `dev-usb-ehci`.
-dev-usb-chipidea = ["dev-usb-ehci"]
+dev-usb-chipidea = ["dev-usb-ehci", "dep:rsemu-dev-usb", "rsemu-dev-usb/dev-usb-chipidea"]
 
 # A Synopsys DesignWare USB 2.0 OTG host controller (src/dev/usb/dwc2.rs) — the
 # `dwc2` core, which is what STM32's OTG_FS block is. **Nothing like an EHCI**,
@@ -1171,7 +1176,7 @@ dev-usb-chipidea = ["dev-usb-ehci"]
 # emulator answers none of them. Written from ST's RM0090 §34 and USB 2.0; no
 # driver and no emulator was opened (ROADMAP.md §1) — in particular not the
 # Linux dwc2 gadget driver, which is GPLv2. Needs `bus-usb`.
-dev-usb-dwc2 = ["bus-usb"]
+dev-usb-dwc2 = ["bus-usb", "dep:rsemu-dev-usb", "rsemu-dev-usb/dev-usb-dwc2"]
 
 # A USB HID boot-protocol mouse (src/dev/usb/hid.rs): the smallest honest device
 # that proves the whole stack — it enumerates, it answers the eleven standard
@@ -1182,7 +1187,7 @@ dev-usb-dwc2 = ["bus-usb"]
 # tree's hub does not have one either, so a device that claimed to be low speed
 # behind either would be a device that never enumerated. Written from USB 2.0 §9,
 # HID 1.11 and the HID Usage Tables. Needs `bus-usb`.
-dev-usb-hid = ["bus-usb"]
+dev-usb-hid = ["bus-usb", "dep:rsemu-dev-usb", "rsemu-dev-usb/dev-usb-hid"]
 
 # A USB host for one port that wants the device's serial port
 # (src/dev/usb/cdc_host.rs): `usb.cdc-host` waits for something to be plugged
@@ -1196,7 +1201,7 @@ dev-usb-hid = ["bus-usb"]
 # a device. An empty socket costs ten events a second, an attached device one
 # frame a millisecond. Written from USB 2.0 chapters 8 and 9 and the CDC 1.2
 # and PSTN 1.2 class documents. Needs `bus-usb`.
-dev-usb-cdc-host = ["bus-usb"]
+dev-usb-cdc-host = ["bus-usb", "dep:rsemu-dev-usb", "rsemu-dev-usb/dev-usb-cdc-host"]
 
 # A USB 2.0 hub (src/dev/usb/hub.rs): **the device that makes the bus a tree**.
 # Downstream ports with the state machine of USB 2.0 §11.5, the nine class
@@ -1211,7 +1216,7 @@ dev-usb-cdc-host = ["bus-usb"]
 # a full- or low-speed device behind a high-speed hub does not enable and says
 # so at the port. A `speed = "full"` hub needs no translator and carries full-
 # and low-speed devices completely. Needs `bus-usb`.
-dev-usb-hub = ["bus-usb"]
+dev-usb-hub = ["bus-usb", "dep:rsemu-dev-usb", "rsemu-dev-usb/dev-usb-hub"]
 
 # A USB mass storage device (src/dev/usb/msd.rs): **Bulk-Only Transport and a
 # SCSI command set over two bulk endpoints, with a real medium behind it**. This
@@ -1247,7 +1252,7 @@ dev-usb-hub = ["bus-usb"]
 # Commands Reference Manual for the command formats; no emulator and no operating
 # system's usb-storage or SCSI driver was opened (ROADMAP.md §1). Needs `bus-usb`
 # for the fabric and `dev-ata-disk` for the `Medium` seam.
-dev-usb-msd = ["bus-usb", "dev-ata-disk"]
+dev-usb-msd = ["bus-usb", "dev-ata-disk", "dep:rsemu-dev-usb", "rsemu-dev-usb/dev-usb-msd"]
 
 # An xHCI host controller (src/dev/usb/xhci.rs): **the modern USB controller,
 # and the one shaped like NVMe rather than like EHCI**. Where EHCI hands the
@@ -1276,7 +1281,7 @@ dev-usb-msd = ["bus-usb", "dev-ata-disk"]
 # Requirements Specification revision 1.2c (Intel, document 868295), read
 # directly; no emulator source and no operating system's xHCI driver was opened
 # (ROADMAP.md §1). Needs `bus-usb`.
-dev-usb-xhci = ["bus-usb"]
+dev-usb-xhci = ["bus-usb", "dep:rsemu-dev-usb", "rsemu-dev-usb/dev-usb-xhci"]
 
 # The xHCI controller above as a **PCI function** (src/dev/usb/xhci/pci.rs):
 # `usb.xhci-pci`, class code 0C0330h, its register block behind a 64-bit memory
@@ -1300,7 +1305,7 @@ dev-usb-xhci = ["bus-usb"]
 # Specification for the class code; no emulator source was opened
 # (ROADMAP.md §1). Needs `dev-usb-xhci` for the engine and `bus-pci` for the
 # fabric.
-dev-usb-xhci-pci = ["dev-usb-xhci", "bus-pci"]
+dev-usb-xhci-pci = ["dev-usb-xhci", "bus-pci", "rsemu-dev-usb/dev-usb-xhci-pci"]
 
 # The Sitronix ST7272A (src/dev/sitronix): a 320RGBx240 dual-gate TFT panel
 # driver, configured over 3-wire SPI. Its **SPI carries registers only** —
@@ -4383,7 +4388,7 @@ machine-z80-mini = ["cpu-z80", "rsemu-cpu-z80/machine-z80-mini"]
 # schedule runs on its own clock a microframe at a time and the claim worth
 # making needs a program executing. The `firmware` slot takes that program and
 # the `usb0` slot takes the disk.
-machine-usb-mini = ["cpu-riscv", "dev-riscv", "dev-usb-ehci", "dev-usb-msd"]
+machine-usb-mini = ["cpu-riscv", "dev-riscv", "dev-usb-ehci", "dev-usb-msd", "rsemu-dev-usb/machine-usb-mini"]
 
 # The `xhci-mini` board (machines/xhci-mini.machine plus the classes it names):
 # the same shape as `usb-mini` — a RISC-V hart, RAM, a PLIC and a `usb.storage`
@@ -4398,7 +4403,7 @@ machine-usb-mini = ["cpu-riscv", "dev-riscv", "dev-usb-ehci", "dev-usb-msd"]
 #
 # The `firmware` media slot takes the program the hart runs, and the `usb0` slot
 # takes the disk.
-machine-xhci-mini = ["cpu-riscv", "dev-riscv", "dev-usb-xhci", "dev-usb-msd"]
+machine-xhci-mini = ["cpu-riscv", "dev-riscv", "dev-usb-xhci", "dev-usb-msd", "rsemu-dev-usb/machine-xhci-mini"]
 
 # The `xhci-pci-mini` board (machines/xhci-pci-mini.machine plus the classes it
 # names): **the first board in this tree with a screen and a mouse at once**.
@@ -4427,7 +4432,7 @@ machine-xhci-pci-mini = ["dev-usb-xhci-pci", "dev-usb-hid", "dev-pc-pci", "dev-p
 # not have routed. The disk sits where the hub's one-based port numbers and the
 # fabric's zero-based indices disagree, so a conversion bug fails the test rather
 # than cancelling out. `tests/usb_hub.rs` boots it.
-machine-hub-mini = ["cpu-riscv", "dev-riscv", "dev-usb-ehci", "dev-usb-hub", "dev-usb-msd"]
+machine-hub-mini = ["cpu-riscv", "dev-riscv", "dev-usb-ehci", "dev-usb-hub", "dev-usb-msd", "rsemu-dev-usb/machine-hub-mini"]
 
 # The Sharp SM83 core (src/cpu/sm83): the Game Boy's processor, an M-cycle
 # accurate interpreter with all 256 base and 256 $CB encodings, the eleven

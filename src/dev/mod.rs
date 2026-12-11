@@ -520,7 +520,7 @@ pub use rsemu_dev_platform::virtio;
         feature = "dev-usb-xhci"
     )))
 )]
-pub mod usb;
+pub use rsemu_dev_usb as usb;
 
 #[cfg(feature = "dev-wdc")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-wdc")))]
