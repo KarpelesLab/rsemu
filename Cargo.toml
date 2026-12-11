@@ -74,6 +74,12 @@ rsemu-ir = { version = "0.2", default-features = false, optional = true }
 # lives at github.com/rsemu/rsemu-jit.
 rsemu-jit = { version = "0.2", default-features = false, optional = true }
 
+# Bus models (I2C, SPI, UART, PCI, USB, DSI, i8080, SWI, APB bridge) for the
+# rsemu emulator, which was `crate::bus::family` here; the old paths re-export
+# it. The code lives at github.com/rsemu/rsemu-bus. Not optional: the module
+# was not feature-gated here.
+rsemu-bus = { version = "0.2", default-features = false }
+
 # PNG and APNG encoding for `host::display::png`: headless frame capture for CI,
 # the docs' screenshots, and the frame-hash regression. First-party (Karpelès
 # Lab, MIT) and pure Rust; `default-features = false` drops `oxideav-core`, so
@@ -502,7 +508,7 @@ full = [
 
 # Pulls in `std`. Without it the crate is `no_std + alloc`, which CI builds on
 # every commit — the emulation core must never depend on `std` (ROADMAP.md §0).
-std = ["rsemu-core/std", "rsemu-float?/std", "rsemu-ir?/std", "rsemu-jit?/std"]
+std = ["rsemu-core/std", "rsemu-float?/std", "rsemu-ir?/std", "rsemu-jit?/std", "rsemu-bus/std"]
 
 # Guest RAM read, written and cleared a machine word at a time
 # (src/core/space/store.rs): an aligned 2-, 4- or 8-byte access is one host
@@ -959,7 +965,7 @@ machine-beneater = ["cpu-mos6502", "dev-wdc"]
 # Specification Rev 2.1 (§3.7.4.1, §6.1, §6.2, §6.2.5.1, §6.2.5.2) and the Intel
 # 82441FX datasheet (§3.1.1, §3.1.2, Table 1); no emulator source was consulted
 # (ROADMAP.md §1). `no_std + alloc`, no dependencies.
-bus-pci = []
+bus-pci = ["rsemu-bus/bus-pci"]
 
 # The SPI bus (src/bus/spi): the fabric, the peripheral seam, and a generic
 # memory-mapped controller. Models the link **both ways** and makes the choice a
@@ -970,7 +976,7 @@ bus-pci = []
 # the four CPOL/CPHA modes, 1-32 bit words, MSB/LSB first, eight chip selects and
 # genuine full duplex. A peripheral implements the word-level `SpiSlave` once and
 # gets the bit-level front end free. `no_std + alloc`, no dependencies.
-bus-spi = []
+bus-spi = ["rsemu-bus/bus-spi"]
 
 # The Intel 8080-series MCU parallel interface (src/bus/i8080): how a TFT
 # controller with its own frame memory hangs off a microcontroller's external
@@ -989,7 +995,7 @@ bus-spi = []
 # the Solomon SSD1322 datasheet's 8080 timing and ST RM0090's FMC chapter; no
 # emulator source was consulted (ROADMAP.md S1). `no_std + alloc`, no
 # dependencies.
-bus-i8080 = []
+bus-i8080 = ["rsemu-bus/bus-i8080"]
 
 # MIPI DSI at the transaction level (src/bus/dsi): the seam between a DSI host
 # controller and the panel controller on its link. A peripheral implements
@@ -1002,7 +1008,7 @@ bus-i8080 = []
 # DSI Host chapter and the OTM8009A/NT35510 datasheets' restatement of MIPI
 # DSI/DCS; no emulator or driver source was consulted (ROADMAP.md S1).
 # `no_std + alloc`, no dependencies.
-bus-dsi = []
+bus-dsi = ["rsemu-bus/bus-dsi"]
 
 # The USB bus (src/bus/usb): the fabric, the device seam, descriptors and the
 # default control pipe. **Controller-agnostic**, which is the whole point
@@ -1019,7 +1025,7 @@ bus-dsi = []
 # that is not a controller with a schedule — a test harness, a loopback, a
 # future usbfs bridge. Hubs and split transactions are deliberately absent and
 # the module says so. `no_std + alloc`, no dependencies.
-bus-usb = []
+bus-usb = ["rsemu-bus/bus-usb"]
 
 # A generic EHCI host controller (src/dev/usb/ehci.rs): the EHCI 1.0 capability
 # and operational register file, and — the part that matters — the **schedule
@@ -1922,7 +1928,7 @@ dev-watchdog-pin = []
 # clock, a write posted (or, with `posted-writes = false` for a core with no
 # write buffer such as the Cortex-M0+, its whole transfer too). Lazily advanced on the APB clock, so the cost follows
 # the prescaler. `no_std + alloc`, no dependencies.
-dev-apb-bridge = []
+dev-apb-bridge = ["rsemu-bus/dev-apb-bridge"]
 
 # A stand-in I2C target (src/dev/i2c_regfile.rs, `i2c.regfile`): a 256-byte
 # register file with an auto-incrementing pointer at each address it lists,
@@ -2410,7 +2416,7 @@ dev-psram-qspi = ["bus-spi"]
 # arbitration and the general call. A peripheral implements the byte-level
 # `I2cSlave` once and gets the bit-level front end free. Written from NXP
 # UM10204 Rev. 7.0, cited by section. `no_std + alloc`, no dependencies.
-bus-i2c = []
+bus-i2c = ["rsemu-bus/bus-i2c"]
 
 # SWI, Microchip CryptoAuthentication's **single-wire interface**
 # (src/bus/swi): one self-clocked line, no clock and no address, with a UART at
@@ -2426,14 +2432,14 @@ bus-i2c = []
 # openly published Microchip ATECC608B-TFLXTLS (DS40002249B) chapter 8 and
 # ATSHA204A (DS40002025A) chapter 5, cited by section; CryptoAuthLib is not
 # permissively licensed and was not opened. `no_std + alloc`, no dependencies.
-bus-swi = []
+bus-swi = ["rsemu-bus/bus-swi"]
 
 # A serial line between two devices of one machine (src/bus/uart): two ends of
 # a `UartLink`, each a `CharDevice`, meeting by name as a rendezvous so a UART
 # can talk to a sub-processor model on the same board instead of to a host
 # port -- which would record it as outside input and, unwatched, discard it.
 # `no_std + alloc`, no dependencies.
-bus-uart = []
+bus-uart = ["rsemu-bus/bus-uart"]
 
 # The Atmel AT24C01D/02D I2C serial EEPROM (src/dev/atmel): 128 or 256 bytes on
 # two wires, and the smallest honest device that proves an I2C bus works. Byte

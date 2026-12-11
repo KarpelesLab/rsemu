@@ -48,37 +48,41 @@
 //! as it is.
 
 // The bus family's registration: always compiled, each component an arm under
-// its own feature.
-pub mod family;
+// its own feature. The family is the `rsemu-bus` crate now; this module keeps
+// its entry point at the old path.
+/// The bus family's entry point, from `rsemu-bus`.
+pub mod family {
+    pub use rsemu_bus::register;
+}
 
 #[cfg(feature = "bus-dsi")]
 #[cfg_attr(docsrs, doc(cfg(feature = "bus-dsi")))]
-pub mod dsi;
+pub use rsemu_bus::dsi;
 
 #[cfg(feature = "bus-i2c")]
 #[cfg_attr(docsrs, doc(cfg(feature = "bus-i2c")))]
-pub mod i2c;
+pub use rsemu_bus::i2c;
 
 #[cfg(feature = "bus-i8080")]
 #[cfg_attr(docsrs, doc(cfg(feature = "bus-i8080")))]
-pub mod i8080;
+pub use rsemu_bus::i8080;
 
 #[cfg(feature = "bus-pci")]
 #[cfg_attr(docsrs, doc(cfg(feature = "bus-pci")))]
-pub mod pci;
+pub use rsemu_bus::pci;
 
 #[cfg(feature = "bus-spi")]
 #[cfg_attr(docsrs, doc(cfg(feature = "bus-spi")))]
-pub mod spi;
+pub use rsemu_bus::spi;
 
 #[cfg(feature = "bus-swi")]
 #[cfg_attr(docsrs, doc(cfg(feature = "bus-swi")))]
-pub mod swi;
+pub use rsemu_bus::swi;
 
 #[cfg(feature = "bus-uart")]
 #[cfg_attr(docsrs, doc(cfg(feature = "bus-uart")))]
-pub mod uart;
+pub use rsemu_bus::uart;
 
 #[cfg(feature = "bus-usb")]
 #[cfg_attr(docsrs, doc(cfg(feature = "bus-usb")))]
-pub mod usb;
+pub use rsemu_bus::usb;

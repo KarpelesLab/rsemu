@@ -375,7 +375,7 @@ pub mod watchdog;
 
 #[cfg(feature = "dev-apb-bridge")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-apb-bridge")))]
-pub mod apb_bridge;
+pub use rsemu_bus::apb_bridge;
 
 #[cfg(feature = "dev-i2c-regfile")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-i2c-regfile")))]
