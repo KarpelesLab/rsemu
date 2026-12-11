@@ -133,7 +133,7 @@ pub use rsemu_float as float;
 
 #[cfg(feature = "ir")]
 #[cfg_attr(docsrs, doc(cfg(feature = "ir")))]
-pub mod ir;
+pub use rsemu_ir as ir;
 
 #[cfg(feature = "jit")]
 #[cfg_attr(docsrs, doc(cfg(feature = "jit")))]

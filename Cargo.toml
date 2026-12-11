@@ -64,6 +64,11 @@ rsemu-core = { version = "0.2", default-features = false }
 # it. The code lives at github.com/rsemu/rsemu-float.
 rsemu-float = { version = "0.2", default-features = false, optional = true }
 
+# The rsemu emulator's CPU-independent intermediate representation for
+# translated guest code, which was `crate::ir` here; the old paths re-export
+# it. The code lives at github.com/rsemu/rsemu-ir.
+rsemu-ir = { version = "0.2", default-features = false, optional = true }
+
 # PNG and APNG encoding for `host::display::png`: headless frame capture for CI,
 # the docs' screenshots, and the frame-hash regression. First-party (Karpelès
 # Lab, MIT) and pure Rust; `default-features = false` drops `oxideav-core`, so
@@ -492,7 +497,7 @@ full = [
 
 # Pulls in `std`. Without it the crate is `no_std + alloc`, which CI builds on
 # every commit — the emulation core must never depend on `std` (ROADMAP.md §0).
-std = ["rsemu-core/std", "rsemu-float?/std"]
+std = ["rsemu-core/std", "rsemu-float?/std", "rsemu-ir?/std"]
 
 # Guest RAM read, written and cleared a machine word at a time
 # (src/core/space/store.rs): an aligned 2-, 4- or 8-byte access is one host
@@ -1398,7 +1403,7 @@ machine-tft-spi = ["bus-spi", "dev-st77xx"]
 # needs W^X buffers and raw syscalls, and emitting wasm needs an embedder
 # import, so both live in `jit/` above the `std` line. Adds no dependencies and
 # is `no_std + alloc`.
-ir = []
+ir = ["dep:rsemu-ir", "rsemu-ir/ir"]
 
 # The translation runtime (src/jit): the three mechanisms ROADMAP.md §9.1 says
 # actually produce speed, in the order it puts them in. A per-CPU
