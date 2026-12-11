@@ -391,15 +391,6 @@ purecrypto = { version = "0.10", default-features = false, features = [
 # github.com/rsemu/rsemu-accel.
 rsemu-accel = { version = "0.2", default-features = false, optional = true }
 
-[dev-dependencies]
-# The same `rsemu-core` with its test fixtures on (`test-support`):
-# `core::trace::counting_exceptions`, which the CPU cores' unit tests here
-# still hold. Only the tests see it.
-rsemu-core = { version = "0.2", default-features = false, features = ["test-support"] }
-# `rsemu-cpu-x86`'s `testkit` (`test-support`), which the PC's APIC tests
-# still here boot their CPUs with.
-rsemu-cpu-x86 = { version = "0.2", default-features = false, features = ["test-support"] }
-
 [features]
 # The emulation core is always compiled and never feature-gated. Everything
 # else is one feature per component, so a NES build links a 6502 and nothing
