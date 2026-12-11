@@ -164,6 +164,12 @@ rsemu-dev-platform = { version = "0.2", default-features = false }
 # feature-gated here.
 rsemu-dev-display = { version = "0.2", default-features = false }
 
+# Small board peripherals for the rsemu emulator: PMICs, touch controllers,
+# RTCs, cameras, keypads, which was `crate::dev::periph` here; the old paths
+# re-export it. The code lives at github.com/rsemu/rsemu-dev-periph. Not
+# optional: the module was not feature-gated here.
+rsemu-dev-periph = { version = "0.2", default-features = false }
+
 # PNG and APNG encoding for `host::display::png`: headless frame capture for CI,
 # the docs' screenshots, and the frame-hash regression. First-party (Karpelès
 # Lab, MIT) and pure Rust; `default-features = false` drops `oxideav-core`, so
@@ -588,7 +594,7 @@ full = [
 
 # Pulls in `std`. Without it the crate is `no_std + alloc`, which CI builds on
 # every commit — the emulation core must never depend on `std` (ROADMAP.md §0).
-std = ["rsemu-core/std", "rsemu-float?/std", "rsemu-ir?/std", "rsemu-jit?/std", "rsemu-bus/std", "rsemu-cpu-mos6502?/std", "rsemu-cpu-w65c816?/std", "rsemu-cpu-z80?/std", "rsemu-cpu-sm83?/std", "rsemu-cpu-spc700?/std", "rsemu-cpu-mips?/std", "rsemu-cpu-sh4a?/std", "rsemu-cpu-xtensa?/std", "rsemu-cpu-m68k?/std", "rsemu-cpu-riscv?/std", "rsemu-cpu-x86?/std", "rsemu-cpu-arm/std", "rsemu-usermode?/std", "rsemu-fw-pcbios?/std", "rsemu-dev-storage/std", "rsemu-dev-platform/std", "rsemu-accel?/std", "rsemu-dev-display/std"]
+std = ["rsemu-core/std", "rsemu-float?/std", "rsemu-ir?/std", "rsemu-jit?/std", "rsemu-bus/std", "rsemu-cpu-mos6502?/std", "rsemu-cpu-w65c816?/std", "rsemu-cpu-z80?/std", "rsemu-cpu-sm83?/std", "rsemu-cpu-spc700?/std", "rsemu-cpu-mips?/std", "rsemu-cpu-sh4a?/std", "rsemu-cpu-xtensa?/std", "rsemu-cpu-m68k?/std", "rsemu-cpu-riscv?/std", "rsemu-cpu-x86?/std", "rsemu-cpu-arm/std", "rsemu-usermode?/std", "rsemu-fw-pcbios?/std", "rsemu-dev-storage/std", "rsemu-dev-platform/std", "rsemu-accel?/std", "rsemu-dev-display/std", "rsemu-dev-periph/std"]
 
 # Guest RAM read, written and cleared a machine word at a time
 # (src/core/space/store.rs): an aligned 2-, 4- or 8-byte access is one host
@@ -2015,7 +2021,7 @@ dev-apb-bridge = ["rsemu-bus/dev-apb-bridge"]
 # so a board's unmodelled codecs, decoders and serializers acknowledge and
 # read back instead of timing their drivers out. A placeholder by name.
 # `no_std + alloc`, no dependencies beyond the I2C bus.
-dev-i2c-regfile = ["bus-i2c"]
+dev-i2c-regfile = ["bus-i2c", "rsemu-dev-periph/dev-i2c-regfile"]
 
 # An I2C bridge (src/dev/i2c_bridge.rs, `i2c.bridge`): two open-drain pins on
 # a board's nets whose traffic -- START, address, bytes, acknowledges, STOP --
@@ -2025,19 +2031,19 @@ dev-i2c-regfile = ["bus-i2c"]
 # the STM32C011 system bootloader and the C011's own I2C slave, from the main
 # MCU of a two-chip board. `no_std + alloc`, no dependencies beyond the I2C
 # bus.
-dev-i2c-bridge = ["bus-i2c"]
+dev-i2c-bridge = ["bus-i2c", "rsemu-dev-periph/dev-i2c-bridge"]
 
 # An AKM AK77xx-family audio DSP's I2C command set (src/dev/ak77xx.rs,
 # `akm.ak77xx`): control registers, coefficient and program RAM downloads and
 # the CRC the host checks them with. The navi's echo canceller. No signal
 # processing. `no_std + alloc`, no dependencies beyond the I2C bus.
-dev-ak77xx = ["bus-i2c"]
+dev-ak77xx = ["bus-i2c", "rsemu-dev-periph/dev-ak77xx"]
 
 # A ROHM BU21023-class resistive touch controller on I2C (src/dev/bu21023.rs,
 # `rohm.bu21023`): the register file, the firmware download and start-up
 # handshake, and one active-low interrupt per sample, fed by the host pointer.
 # The navi's touch panel. `no_std + alloc`, no dependencies beyond the I2C bus.
-dev-bu21023 = ["bus-i2c"]
+dev-bu21023 = ["bus-i2c", "rsemu-dev-periph/dev-bu21023"]
 
 # A FocalTech FT6206/FT6236/FT6336-class capacitive touch controller on I2C
 # (src/dev/ft6x06.rs, `focaltech.ft6x06`): the working-mode register map at
@@ -2051,7 +2057,7 @@ dev-bu21023 = ["bus-i2c"]
 # panel behind the Trezor Model T class of devices. Written from FocalTech's
 # FT6x06 datasheet and its CTPM application note. `no_std + alloc`, no `unsafe`,
 # no dependencies beyond the I2C bus.
-dev-ft6x06 = ["bus-i2c"]
+dev-ft6x06 = ["bus-i2c", "rsemu-dev-periph/dev-ft6x06"]
 
 # The Goodix GT911 five-point capacitive touch controller (src/dev/gt911.rs),
 # `goodix.gt911`, on I2C at 0x5D: 16-bit register addresses, the product ID
@@ -2065,7 +2071,7 @@ dev-ft6x06 = ["bus-i2c"]
 # Goodix's GT911 Programming Guide and datasheet Rev.09; no driver or emulator
 # source was consulted (ROADMAP.md S1). `no_std + alloc`, no `unsafe`, no
 # dependencies beyond the I2C bus.
-dev-gt911 = ["bus-i2c"]
+dev-gt911 = ["bus-i2c", "rsemu-dev-periph/dev-gt911"]
 
 # The Hynitron CST3xx-class (CST328) five-point capacitive touch controller
 # (src/dev/cst3xx.rs), `hynitron.cst3xx`, on I2C at 0x1A: 16-bit register
@@ -2078,7 +2084,7 @@ dev-gt911 = ["bus-i2c"]
 # Hynitron's CST328 DataSheet V2.2; no driver, firmware or emulator source was
 # consulted (ROADMAP.md S1). `no_std + alloc`, no `unsafe`, no dependencies
 # beyond the I2C bus.
-dev-cst3xx = ["bus-i2c"]
+dev-cst3xx = ["bus-i2c", "rsemu-dev-periph/dev-cst3xx"]
 
 # A black-box stand-in for a TMC THD89 secure element (src/dev/thd89.rs),
 # `tmc.thd89`, as OneKey's Pro bootloader talks to it over I2C: no host
@@ -2089,7 +2095,7 @@ dev-cst3xx = ["bus-i2c"]
 # MACed exchanges that come later are not modelled. Run, never read: the
 # firmware is GPL. `no_std + alloc`, no `unsafe`, no dependencies beyond the
 # I2C bus.
-dev-thd89 = ["bus-i2c"]
+dev-thd89 = ["bus-i2c", "rsemu-dev-periph/dev-thd89"]
 
 # MIPI DSI panel controllers (src/dev/dsipanel.rs): the Orise OTM8009A
 # (`orise.otm8009a`) and the Novatek NT35510 (`novatek.nt35510`), the 480x800
@@ -2120,18 +2126,18 @@ dev-dsi-panel = ["bus-dsi", "rsemu-dev-display/dev-dsi-panel"]
 # OV2640, GC0308 and GC2145 datasheets, and for the parts whose datasheet was
 # not to hand from permissive (MIT/Apache-2.0) register facts, each named in
 # its file. `no_std + alloc`, no `unsafe`, no dependencies beyond the I2C bus.
-dev-camera = ["bus-i2c"]
+dev-camera = ["bus-i2c", "rsemu-dev-periph/dev-camera"]
 
 # Load a still PNG as a camera picture (`camera::Image::from_png`), so a test
 # or a front end can put a rendered QR code in front of a `camera.sensor`.
 # Adds `oxideav-png`, the permitted decoder, and needs `std`.
-camera-png = ["dev-camera", "std", "dep:oxideav-png"]
+camera-png = ["dev-camera", "std", "dep:oxideav-png", "rsemu-dev-periph/camera-png"]
 
 # An Epson RX-8581 real-time clock on I2C (src/dev/rx8581.rs, `epson.rx8581`):
 # the BCD calendar counting on its own 32.768 kHz crystal from a `time`
 # property, flags and the STOP bit; alarm and timer are storage. The navi's
 # RTC. `no_std + alloc`, no dependencies beyond the I2C bus.
-dev-rx8581 = ["bus-i2c"]
+dev-rx8581 = ["bus-i2c", "rsemu-dev-periph/dev-rx8581"]
 
 # An STMicroelectronics STC3115 battery gas gauge on I2C (src/dev/stc3115.rs,
 # `st.stc3115`): the register file with its identity, RAM and OCV table, the
@@ -2139,7 +2145,7 @@ dev-rx8581 = ["bus-i2c"]
 # voltage, charge, temperature and current are properties. What a
 # battery-powered board's firmware reads its charge level from. No cell model.
 # `no_std + alloc`, no dependencies beyond the I2C bus.
-dev-stc3115 = ["bus-i2c"]
+dev-stc3115 = ["bus-i2c", "rsemu-dev-periph/dev-stc3115"]
 
 # An ST21NFC / ST54-family NFC controller on I2C (src/dev/st21nfc.rs,
 # `st.st21nfc`): NCI 2.0 control packets, the reset and initialisation
@@ -2154,7 +2160,7 @@ dev-st21nfc = ["bus-i2c"]
 # back, the ON key input and the active-low interrupt it raises through
 # SUB_INT0 and its mask. Nothing is charged or regulated. `no_std + alloc`, no
 # dependencies beyond the I2C bus.
-dev-pca9420 = ["bus-i2c"]
+dev-pca9420 = ["bus-i2c", "rsemu-dev-periph/dev-pca9420"]
 
 # An SG Micro SGM7220 USB Type-C configuration-channel controller on I2C
 # (src/dev/sgm7220.rs, `sgmicro.sgm7220`): the TUSB320-compatible register
@@ -2162,7 +2168,7 @@ dev-pca9420 = ["bus-i2c"]
 # self-clearing soft reset and an active-low `int` while INTERRUPT_STATUS is
 # set. Nothing is ever plugged in, so the port reads unattached. `no_std +
 # alloc`, no dependencies beyond the I2C bus.
-dev-sgm7220 = ["bus-i2c"]
+dev-sgm7220 = ["bus-i2c", "rsemu-dev-periph/dev-sgm7220"]
 
 # A Texas Instruments BQ2560x single-cell battery charger on I2C
 # (src/dev/bq2560x.rs, `ti.bq2560x`): the register file with the BQ25601's
@@ -2171,7 +2177,7 @@ dev-sgm7220 = ["bus-i2c"]
 # charging). Lets a driver that checks for its charger and programs it get
 # through; nothing is charged and no timer runs. `no_std + alloc`, no
 # dependencies beyond the I2C bus.
-dev-bq2560x = ["bus-i2c"]
+dev-bq2560x = ["bus-i2c", "rsemu-dev-periph/dev-bq2560x"]
 
 # A GROW GM65-class serial barcode/QR scanner module (src/dev/gm65.rs,
 # `grow.gm65`), as Specter DIY and the Specter Shield carry: one end of a
@@ -2182,7 +2188,7 @@ dev-bq2560x = ["bus-i2c"]
 # terminator, and EEPROM-saved settings. What the camera sees arrives as
 # decoded strings from a named host port through record/replay, so a test can
 # scan a PSBT QR deterministically. `no_std + alloc`, no dependencies.
-dev-gm65 = ["bus-uart"]
+dev-gm65 = ["bus-uart", "rsemu-dev-periph/dev-gm65"]
 
 # A Sharp Memory-in-Pixel LCD (src/dev/sharp_memlcd.rs, `sharp.memlcd`): the
 # LS013B7DH03, LS018B7DH02 and their family, one bit a pixel held in the glass
@@ -2205,7 +2211,7 @@ dev-sharp-memlcd = ["bus-spi", "rsemu-dev-display/dev-sharp-memlcd"]
 # power key's short, long and power-off presses from a named host port through
 # record/replay, timed by the scheduler. Nothing charges. `no_std + alloc`, no
 # dependencies beyond the I2C bus.
-dev-axp192 = ["bus-i2c"]
+dev-axp192 = ["bus-i2c", "rsemu-dev-periph/dev-axp192"]
 
 # A Nordic nPM1300 power-management IC on I2C (src/dev/npm1300.rs,
 # `nordic.npm1300`): the 16-bit-addressed register file with the MAIN event
@@ -2217,7 +2223,7 @@ dev-axp192 = ["bus-i2c"]
 # and the software power cycle, with a `ship` output a board wires as its
 # power-off. Nothing charges. `no_std + alloc`, no dependencies beyond the
 # I2C bus.
-dev-npm1300 = ["bus-i2c"]
+dev-npm1300 = ["bus-i2c", "rsemu-dev-periph/dev-npm1300"]
 
 # An Analog Devices ADP5587 keypad decoder and I/O expander on I2C
 # (src/dev/adp5587.rs, `adi.adp5587`): an 8x10 key matrix fed by a named host
@@ -2227,7 +2233,7 @@ dev-npm1300 = ["bus-i2c"]
 # eighteen row/column pins as GPIO wires (outputs, pull-ups, GPI interrupts and
 # GPI events). Lets a keypad driver that drains KEY_EVENT on INT see real keys.
 # `no_std + alloc`, no dependencies beyond the I2C bus.
-dev-adp5587 = ["bus-i2c"]
+dev-adp5587 = ["bus-i2c", "rsemu-dev-periph/dev-adp5587"]
 
 # A debugging tap (src/dev/linux_printk.rs, `linux.printk`): gives a Linux
 # kernel whose printk was compiled to a stub its log back, by patching the stub
@@ -2395,7 +2401,7 @@ dev-emmc = ["dev-sd-card", "rsemu-dev-storage/dev-emmc"]
 # is `core::wire`'s, which cites ST RM0090 §8.3.10 for the pad side. No emulator
 # source was consulted (ROADMAP.md §1). `no_std + alloc`, no `unsafe`, no
 # dependencies.
-dev-keypad-matrix = []
+dev-keypad-matrix = ["rsemu-dev-periph/dev-keypad-matrix"]
 
 # The STM32H7 SDMMC host controller (src/dev/stm32/sdmmc.rs): the register
 # block a driver programs -- POWER, CLKCR, ARGR, CMDR, RESPCMDR, RESP1R-RESP4R,
@@ -3608,7 +3614,7 @@ dev-stm32-adc = []
 # from ST RM0351 Rev 11 S26; ST's STMTouch library was not read and no
 # emulator source was consulted (ROADMAP.md S1). `no_std + alloc`, no
 # `unsafe`, no dependencies.
-dev-stm32-tsc = []
+dev-stm32-tsc = ["rsemu-dev-periph/dev-stm32-tsc"]
 
 # The STM32WB's second core, CPU2, as the firmware on it behaves
 # (src/dev/stm32/wb_cpu2.rs): one class, `st.wb-cpu2`. The real CPU2 runs ST's

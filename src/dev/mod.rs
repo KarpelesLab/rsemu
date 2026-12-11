@@ -74,7 +74,7 @@
 // compiled; each component is an arm under its own feature.
 pub mod apple;
 pub use rsemu_dev_display as display;
-pub mod periph;
+pub use rsemu_dev_periph as periph;
 pub use rsemu_dev_platform as platform;
 pub mod secure;
 pub use rsemu_dev_storage as storage;
@@ -156,7 +156,7 @@ pub use rsemu_dev_storage::flash;
 
 #[cfg(feature = "dev-keypad-matrix")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-keypad-matrix")))]
-pub mod keypad;
+pub use rsemu_dev_periph::keypad;
 
 #[cfg(feature = "dev-mos8520")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-mos8520")))]
@@ -379,35 +379,35 @@ pub use rsemu_bus::apb_bridge;
 
 #[cfg(feature = "dev-i2c-regfile")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-i2c-regfile")))]
-pub mod i2c_regfile;
+pub use rsemu_dev_periph::i2c_regfile;
 
 #[cfg(feature = "dev-i2c-bridge")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-i2c-bridge")))]
-pub mod i2c_bridge;
+pub use rsemu_dev_periph::i2c_bridge;
 
 #[cfg(feature = "dev-ak77xx")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-ak77xx")))]
-pub mod ak77xx;
+pub use rsemu_dev_periph::ak77xx;
 
 #[cfg(feature = "dev-bu21023")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-bu21023")))]
-pub mod bu21023;
+pub use rsemu_dev_periph::bu21023;
 
 #[cfg(feature = "dev-ft6x06")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-ft6x06")))]
-pub mod ft6x06;
+pub use rsemu_dev_periph::ft6x06;
 
 #[cfg(feature = "dev-gt911")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-gt911")))]
-pub mod gt911;
+pub use rsemu_dev_periph::gt911;
 
 #[cfg(feature = "dev-cst3xx")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-cst3xx")))]
-pub mod cst3xx;
+pub use rsemu_dev_periph::cst3xx;
 
 #[cfg(feature = "dev-thd89")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-thd89")))]
-pub mod thd89;
+pub use rsemu_dev_periph::thd89;
 
 #[cfg(feature = "dev-dsi-panel")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-dsi-panel")))]
@@ -415,15 +415,15 @@ pub use rsemu_dev_display::dsipanel;
 
 #[cfg(feature = "dev-camera")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-camera")))]
-pub mod camera;
+pub use rsemu_dev_periph::camera;
 
 #[cfg(feature = "dev-rx8581")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-rx8581")))]
-pub mod rx8581;
+pub use rsemu_dev_periph::rx8581;
 
 #[cfg(feature = "dev-stc3115")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-stc3115")))]
-pub mod stc3115;
+pub use rsemu_dev_periph::stc3115;
 
 #[cfg(feature = "dev-st21nfc")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-st21nfc")))]
@@ -431,19 +431,19 @@ pub mod st21nfc;
 
 #[cfg(feature = "dev-pca9420")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-pca9420")))]
-pub mod pca9420;
+pub use rsemu_dev_periph::pca9420;
 
 #[cfg(feature = "dev-sgm7220")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-sgm7220")))]
-pub mod sgm7220;
+pub use rsemu_dev_periph::sgm7220;
 
 #[cfg(feature = "dev-bq2560x")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-bq2560x")))]
-pub mod bq2560x;
+pub use rsemu_dev_periph::bq2560x;
 
 #[cfg(feature = "dev-gm65")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-gm65")))]
-pub mod gm65;
+pub use rsemu_dev_periph::gm65;
 
 #[cfg(feature = "dev-sharp-memlcd")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-sharp-memlcd")))]
@@ -451,15 +451,15 @@ pub use rsemu_dev_display::sharp_memlcd;
 
 #[cfg(feature = "dev-axp192")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-axp192")))]
-pub mod axp192;
+pub use rsemu_dev_periph::axp192;
 
 #[cfg(feature = "dev-adp5587")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-adp5587")))]
-pub mod adp5587;
+pub use rsemu_dev_periph::adp5587;
 
 #[cfg(feature = "dev-npm1300")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-npm1300")))]
-pub mod npm1300;
+pub use rsemu_dev_periph::npm1300;
 
 #[cfg(feature = "dev-linux-printk")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-linux-printk")))]
