@@ -235,6 +235,11 @@ rsemu-dev-amiga = { version = "0.2", default-features = false, optional = true }
 # github.com/rsemu/rsemu-dev-mac.
 rsemu-dev-mac = { version = "0.2", default-features = false, optional = true }
 
+# Game Boy hardware and boards for the rsemu emulator, which was
+# `crate::dev::gb` here; the old paths re-export it. The code lives at
+# github.com/rsemu/rsemu-dev-gb.
+rsemu-dev-gb = { version = "0.2", default-features = false, optional = true }
+
 # PNG and APNG encoding for `host::display::png`: headless frame capture for CI,
 # the docs' screenshots, and the frame-hash regression. First-party (Karpelès
 # Lab, MIT) and pure Rust; `default-features = false` drops `oxideav-core`, so
@@ -659,7 +664,7 @@ full = [
 
 # Pulls in `std`. Without it the crate is `no_std + alloc`, which CI builds on
 # every commit — the emulation core must never depend on `std` (ROADMAP.md §0).
-std = ["rsemu-core/std", "rsemu-float?/std", "rsemu-ir?/std", "rsemu-jit?/std", "rsemu-bus/std", "rsemu-cpu-mos6502?/std", "rsemu-cpu-w65c816?/std", "rsemu-cpu-z80?/std", "rsemu-cpu-sm83?/std", "rsemu-cpu-spc700?/std", "rsemu-cpu-mips?/std", "rsemu-cpu-sh4a?/std", "rsemu-cpu-xtensa?/std", "rsemu-cpu-m68k?/std", "rsemu-cpu-riscv?/std", "rsemu-cpu-x86?/std", "rsemu-cpu-arm/std", "rsemu-usermode?/std", "rsemu-fw-pcbios?/std", "rsemu-dev-storage/std", "rsemu-dev-platform/std", "rsemu-accel?/std", "rsemu-dev-display/std", "rsemu-dev-periph/std", "rsemu-dev-usb?/std", "rsemu-dev-secure/std", "rsemu-dev-stm32?/std", "rsemu-dev-rp2?/std", "rsemu-dev-esp32?/std", "rsemu-dev-k210?/std", "rsemu-dev-samd51?/std", "rsemu-dev-nrf52?/std", "rsemu-dev-bcm2835?/std", "rsemu-dev-rcar?/std", "rsemu-dev-pc?/std", "rsemu-dev-amiga?/std", "rsemu-dev-mac?/std"]
+std = ["rsemu-core/std", "rsemu-float?/std", "rsemu-ir?/std", "rsemu-jit?/std", "rsemu-bus/std", "rsemu-cpu-mos6502?/std", "rsemu-cpu-w65c816?/std", "rsemu-cpu-z80?/std", "rsemu-cpu-sm83?/std", "rsemu-cpu-spc700?/std", "rsemu-cpu-mips?/std", "rsemu-cpu-sh4a?/std", "rsemu-cpu-xtensa?/std", "rsemu-cpu-m68k?/std", "rsemu-cpu-riscv?/std", "rsemu-cpu-x86?/std", "rsemu-cpu-arm/std", "rsemu-usermode?/std", "rsemu-fw-pcbios?/std", "rsemu-dev-storage/std", "rsemu-dev-platform/std", "rsemu-accel?/std", "rsemu-dev-display/std", "rsemu-dev-periph/std", "rsemu-dev-usb?/std", "rsemu-dev-secure/std", "rsemu-dev-stm32?/std", "rsemu-dev-rp2?/std", "rsemu-dev-esp32?/std", "rsemu-dev-k210?/std", "rsemu-dev-samd51?/std", "rsemu-dev-nrf52?/std", "rsemu-dev-bcm2835?/std", "rsemu-dev-rcar?/std", "rsemu-dev-pc?/std", "rsemu-dev-amiga?/std", "rsemu-dev-mac?/std", "rsemu-dev-gb?/std"]
 
 # Guest RAM read, written and cleared a machine word at a time
 # (src/core/space/store.rs): an aligned 2-, 4- or 8-byte access is one host
@@ -4519,7 +4524,7 @@ machine-hub-mini = ["cpu-riscv", "dev-riscv", "dev-usb-ehci", "dev-usb-hub", "de
 # five interrupt inputs are edge-triggered wire pins, which is what gives STAT
 # blocking for free. A disassembler is generated from the same table. Adds no
 # dependencies and is `no_std + alloc`.
-cpu-sm83 = ["dep:rsemu-cpu-sm83", "rsemu-cpu-sm83/cpu-sm83"]
+cpu-sm83 = ["dep:rsemu-cpu-sm83", "rsemu-cpu-sm83/cpu-sm83", "rsemu-dev-gb?/cpu-sm83"]
 
 # The Sony SPC700 core (src/cpu/spc700): the SNES audio processor's CPU, a
 # cycle-accurate interpreter over all 256 opcodes -- MUL/DIV with the documented
@@ -4539,7 +4544,7 @@ cpu-spc700 = ["dep:rsemu-cpu-spc700", "rsemu-cpu-spc700/cpu-spc700"]
 # MBC2, MBC3 (real-time clock included, on the cartridge's own crystal) and
 # MBC5; the joypad matrix; and the serial port, which is how a headless test ROM
 # reports its result. `no_std + alloc` and dependency-free.
-dev-gb = []
+dev-gb = ["dep:rsemu-dev-gb", "rsemu-dev-gb/dev-gb"]
 
 # The SNES's chips (src/dev/snes), one feature for all of them -- crates.io
 # caps a crate at 300 features. `no_std + alloc`, no dependencies beyond the
@@ -4590,7 +4595,7 @@ dev-snes = ["cpu-spc700", "cpu-w65c816"]
 # The Game Boy as a machine (machines/gameboy.machine plus the classes it
 # names). `rsemu run gameboy --cart tetris.gb`. Phase 4's genericity proof:
 # a machine that is not NES-shaped, on the same core. Adds no dependencies.
-machine-gameboy = ["cpu-sm83", "dev-gb"]
+machine-gameboy = ["cpu-sm83", "dev-gb", "rsemu-dev-gb/machine-gameboy"]
 
 # The Sega Master System's chips (src/dev/sms): the 315-5124 VDP with mode 4 --
 # four bitplanes, 32 colours, per-tile flip and priority, hardware scroll and

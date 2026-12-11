@@ -141,7 +141,7 @@ pub mod cart;
 
 #[cfg(feature = "dev-gb")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-gb")))]
-pub mod gb;
+pub use rsemu_dev_gb as gb;
 
 #[cfg(feature = "dev-snes")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-snes")))]
