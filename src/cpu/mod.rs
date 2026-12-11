@@ -74,4 +74,4 @@ pub use rsemu_cpu_spc700 as spc700;
 
 #[cfg(feature = "cpu-riscv")]
 #[cfg_attr(docsrs, doc(cfg(feature = "cpu-riscv")))]
-pub mod riscv;
+pub use rsemu_cpu_riscv as riscv;
