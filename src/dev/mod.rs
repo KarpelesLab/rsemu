@@ -73,7 +73,7 @@
 // them compiled for every member (`docs/split/design.md` §1.2). Always
 // compiled; each component is an arm under its own feature.
 pub mod apple;
-pub mod display;
+pub use rsemu_dev_display as display;
 pub mod periph;
 pub use rsemu_dev_platform as platform;
 pub mod secure;
@@ -213,11 +213,11 @@ pub mod ppu;
         feature = "dev-dsi-panel"
     )))
 )]
-pub mod lcd;
+pub use rsemu_dev_display::lcd;
 
 #[cfg(feature = "dev-ili9488")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-ili9488")))]
-pub mod ilitek;
+pub use rsemu_dev_display::ilitek;
 
 #[cfg(feature = "dev-linuxboot")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-linuxboot")))]
@@ -229,7 +229,7 @@ pub use rsemu_dev_storage::dfuse;
 
 #[cfg(any(feature = "dev-st7272a", feature = "dev-st77xx"))]
 #[cfg_attr(docsrs, doc(cfg(any(feature = "dev-st7272a", feature = "dev-st77xx"))))]
-pub mod sitronix;
+pub use rsemu_dev_display::sitronix;
 
 #[cfg(any(
     feature = "dev-ssd1306",
@@ -244,11 +244,11 @@ pub mod sitronix;
         feature = "dev-ssd16xx"
     )))
 )]
-pub mod solomon;
+pub use rsemu_dev_display::solomon;
 
 #[cfg(feature = "dev-uc81xx")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-uc81xx")))]
-pub mod ultrachip;
+pub use rsemu_dev_display::ultrachip;
 
 #[cfg(feature = "dev-st25dv")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-st25dv")))]
@@ -411,7 +411,7 @@ pub mod thd89;
 
 #[cfg(feature = "dev-dsi-panel")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-dsi-panel")))]
-pub mod dsipanel;
+pub use rsemu_dev_display::dsipanel;
 
 #[cfg(feature = "dev-camera")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-camera")))]
@@ -447,7 +447,7 @@ pub mod gm65;
 
 #[cfg(feature = "dev-sharp-memlcd")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-sharp-memlcd")))]
-pub mod sharp_memlcd;
+pub use rsemu_dev_display::sharp_memlcd;
 
 #[cfg(feature = "dev-axp192")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-axp192")))]

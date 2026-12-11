@@ -158,6 +158,12 @@ rsemu-dev-storage = { version = "0.2", default-features = false }
 # feature-gated here.
 rsemu-dev-platform = { version = "0.2", default-features = false }
 
+# Display controllers and panels for the rsemu emulator, which was
+# `crate::dev::display` here; the old paths re-export it. The code lives at
+# github.com/rsemu/rsemu-dev-display. Not optional: the module was not
+# feature-gated here.
+rsemu-dev-display = { version = "0.2", default-features = false }
+
 # PNG and APNG encoding for `host::display::png`: headless frame capture for CI,
 # the docs' screenshots, and the frame-hash regression. First-party (Karpelès
 # Lab, MIT) and pure Rust; `default-features = false` drops `oxideav-core`, so
@@ -582,7 +588,7 @@ full = [
 
 # Pulls in `std`. Without it the crate is `no_std + alloc`, which CI builds on
 # every commit — the emulation core must never depend on `std` (ROADMAP.md §0).
-std = ["rsemu-core/std", "rsemu-float?/std", "rsemu-ir?/std", "rsemu-jit?/std", "rsemu-bus/std", "rsemu-cpu-mos6502?/std", "rsemu-cpu-w65c816?/std", "rsemu-cpu-z80?/std", "rsemu-cpu-sm83?/std", "rsemu-cpu-spc700?/std", "rsemu-cpu-mips?/std", "rsemu-cpu-sh4a?/std", "rsemu-cpu-xtensa?/std", "rsemu-cpu-m68k?/std", "rsemu-cpu-riscv?/std", "rsemu-cpu-x86?/std", "rsemu-cpu-arm/std", "rsemu-usermode?/std", "rsemu-fw-pcbios?/std", "rsemu-dev-storage/std", "rsemu-dev-platform/std", "rsemu-accel?/std"]
+std = ["rsemu-core/std", "rsemu-float?/std", "rsemu-ir?/std", "rsemu-jit?/std", "rsemu-bus/std", "rsemu-cpu-mos6502?/std", "rsemu-cpu-w65c816?/std", "rsemu-cpu-z80?/std", "rsemu-cpu-sm83?/std", "rsemu-cpu-spc700?/std", "rsemu-cpu-mips?/std", "rsemu-cpu-sh4a?/std", "rsemu-cpu-xtensa?/std", "rsemu-cpu-m68k?/std", "rsemu-cpu-riscv?/std", "rsemu-cpu-x86?/std", "rsemu-cpu-arm/std", "rsemu-usermode?/std", "rsemu-fw-pcbios?/std", "rsemu-dev-storage/std", "rsemu-dev-platform/std", "rsemu-accel?/std", "rsemu-dev-display/std"]
 
 # Guest RAM read, written and cleared a machine word at a time
 # (src/core/space/store.rs): an aligned 2-, 4- or 8-byte access is one host
@@ -936,7 +942,7 @@ float = ["dep:rsemu-float", "rsemu-float/float"]
 # §9.1), so guest floating point is bit-reproducible across hosts. RV32 is a
 # construction property rather than a build flag, so one build runs both. Adds
 # no dependencies and is `no_std + alloc`.
-cpu-riscv = ["float", "dep:rsemu-cpu-riscv", "rsemu-cpu-riscv/cpu-riscv", "rsemu-usermode?/cpu-riscv"]
+cpu-riscv = ["float", "dep:rsemu-cpu-riscv", "rsemu-cpu-riscv/cpu-riscv", "rsemu-usermode?/cpu-riscv", "rsemu-dev-display/cpu-riscv"]
 
 # The RISC-V IR frontend (src/cpu/riscv/lift.rs): lifting guest instructions
 # into `ir::Block`s — the first frontend for the translation IR, and the half
@@ -1298,7 +1304,7 @@ dev-usb-xhci-pci = ["dev-usb-xhci", "bus-pci"]
 # full register map of datasheet v0.5 §8.1, VSYNC-latched command shadowing
 # (§7.1(c)), the BIST patterns (§12.1), and the colour pipeline of §8.2.2-§8.2.7
 # so a firmware that dims the panel produces a dimmer picture. Needs `bus-spi`.
-dev-st7272a = ["bus-spi"]
+dev-st7272a = ["bus-spi", "rsemu-dev-display/dev-st7272a"]
 
 # The Solomon Systech SSD1306/SSD1309/SSD1312 and the Sino Wealth SH1106 and
 # SH1107 (src/dev/solomon): the 128x64 monochrome OLED on more hobby boards than any
@@ -1323,7 +1329,7 @@ dev-st7272a = ["bus-spi"]
 # D/C as an ordinary wire, 3-wire SPI where D/C is the first of nine bits, and
 # I2C where a control byte selects command-versus-data. Needs `bus-spi` and
 # `bus-i2c`. `no_std + alloc`, no dependencies.
-dev-ssd1306 = ["bus-spi", "bus-i2c"]
+dev-ssd1306 = ["bus-spi", "bus-i2c", "rsemu-dev-display/dev-ssd1306"]
 
 # A Solomon Systech SSD16xx-class black-and-white e-paper controller
 # (src/dev/solomon/ssd16xx.rs): the panel on an e-reader, a shelf label or a
@@ -1345,7 +1351,7 @@ dev-ssd1306 = ["bus-spi", "bus-i2c"]
 # data sheets; the module docs say for each command whether it is modelled or
 # only stored, and list where the model and the data sheets differ. 4-wire SPI
 # with a D/C pin. Needs `bus-spi`. `no_std + alloc`, no dependencies.
-dev-ssd16xx = ["bus-spi"]
+dev-ssd16xx = ["bus-spi", "rsemu-dev-display/dev-ssd16xx"]
 
 # The Solomon Systech SSD1322 (src/dev/solomon/ssd1322.rs): the 480x128
 # sixteen-level greyscale OLED controller, here on the 256x64 module a KeepKey
@@ -1361,7 +1367,7 @@ dev-ssd16xx = ["bus-spi"]
 # LQFP64 bit-bangs -- 4-wire SPI with a D/C# pin, and 3-wire SPI. Written from
 # the SSD1322 datasheet Rev 1.2. Needs `bus-spi` and `bus-i8080`.
 # `no_std + alloc`, no dependencies.
-dev-ssd1322 = ["bus-spi", "bus-i8080"]
+dev-ssd1322 = ["bus-spi", "bus-i8080", "rsemu-dev-display/dev-ssd1322"]
 
 # The Sitronix ST7789/ST7789V and ST7735/ST7735S (src/dev/sitronix/st77xx.rs):
 # the 240x320 and 128x160 colour TFT controllers on every small IPS module. Like
@@ -1389,7 +1395,7 @@ dev-ssd1322 = ["bus-spi", "bus-i8080"]
 # oscillator (ST7789VW 9.2.18), edge-exact in virtual time; without either it
 # has no scan at all. Needs `bus-spi` and `bus-i8080`. `no_std + alloc`, no
 # dependencies.
-dev-st77xx = ["bus-spi", "bus-i8080"]
+dev-st77xx = ["bus-spi", "bus-i8080", "rsemu-dev-display/dev-st77xx"]
 
 # An UltraChip UC81xx-class e-paper timing controller on SPI
 # (src/dev/ultrachip/uc81xx.rs): the third kind of display. Like `dev-ssd1306`
@@ -1408,7 +1414,7 @@ dev-st77xx = ["bus-spi", "bus-i8080"]
 # which behaviours are the model's own choices and where the protocol differs
 # from the UC8151D/UC8176c/UC8179c/UC8253c data sheets. Needs `bus-spi`.
 # `no_std + alloc`, no dependencies.
-dev-uc81xx = ["bus-spi"]
+dev-uc81xx = ["bus-spi", "rsemu-dev-display/dev-uc81xx"]
 # The ILITEK ILI9488 (src/dev/ilitek/ili9488.rs): the 320x480 colour TFT
 # controller of the common 3.5" module, on its 3-line serial interface -- nine
 # bit words whose first bit is D/CX. Like `dev-st77xx` it holds the picture, so
@@ -1433,7 +1439,7 @@ dev-uc81xx = ["bus-spi"]
 # SPI bus with D/CX on a GPIO -- the Kendryte K210's SPI0 in octal frame
 # format, as on the Sipeed Maix Amigo.
 # Needs `bus-spi`. `no_std + alloc`, no dependencies.
-dev-ili9488 = ["bus-spi"]
+dev-ili9488 = ["bus-spi", "rsemu-dev-display/dev-ili9488"]
 
 # A generic RGB scanout engine (src/dev/lcd): the half of a display path that
 # owns *where the pixels are* — a framebuffer base in an address space, a
@@ -1443,7 +1449,7 @@ dev-ili9488 = ["bus-spi"]
 # observe a pixel clock or a DE edge, so it is three numbers rather than a bus.
 # A real SoC's display controller is a thin register wrapper over this engine.
 # `no_std + alloc`, no dependencies.
-dev-lcdc = []
+dev-lcdc = ["rsemu-dev-display/dev-lcdc"]
 
 # The `spi-panel` board (machines/spi-panel.machine plus the classes it names):
 # an RV32 hart, RAM holding a framebuffer, an SPI controller, a Sitronix ST7272A
@@ -1452,7 +1458,7 @@ dev-lcdc = []
 # devices have somewhere real to run, and so `rsemu run spi-panel` draws
 # something. The machine file writes down which SPI modelling style it uses, and
 # `-p link=transactional` switches it. Adds no dependencies.
-machine-spi-panel = ["cpu-riscv", "bus-spi", "dev-st7272a", "dev-lcdc"]
+machine-spi-panel = ["cpu-riscv", "bus-spi", "dev-st7272a", "dev-lcdc", "rsemu-dev-display/machine-spi-panel"]
 
 # The `oled-spi` board (machines/oled-spi.machine plus the classes it names): an
 # SPI controller and an SSD1306 on the far end of it, and nothing else -- **no
@@ -1463,7 +1469,7 @@ machine-spi-panel = ["cpu-riscv", "bus-spi", "dev-st7272a", "dev-lcdc"]
 # device-owned framebuffer reachable end to end: `tests/oled_panel.rs` clocks a
 # real initialisation sequence and a real frame down a real SPI link and
 # captures the picture through `host::display::panel`. Adds no dependencies.
-machine-oled-spi = ["bus-spi", "dev-ssd1306"]
+machine-oled-spi = ["bus-spi", "dev-ssd1306", "rsemu-dev-display/machine-oled-spi"]
 
 # The `tft-spi` board (machines/tft-spi.machine plus the classes it names):
 # `oled-spi`'s colour twin -- an SPI controller and an ST7789 on the far end of
@@ -1472,7 +1478,7 @@ machine-oled-spi = ["bus-spi", "dev-ssd1306"]
 # reach them the way a driver does, and so `tests/tft_panel.rs` can clock a real
 # frame down a real SPI link and capture the picture through
 # `host::display::panel`. Adds no dependencies.
-machine-tft-spi = ["bus-spi", "dev-st77xx"]
+machine-tft-spi = ["bus-spi", "dev-st77xx", "rsemu-dev-display/machine-tft-spi"]
 
 # The translation IR (src/ir): the architecture-neutral op set every CPU
 # frontend lifts into and every JIT backend lowers from, its typed SSA blocks,
@@ -2098,7 +2104,7 @@ dev-thd89 = ["bus-i2c"]
 # panel. From the datasheets' DCS numbering and ST's BSD-3-Clause component
 # drivers' constants; no emulator source was consulted (ROADMAP.md S1).
 # `no_std + alloc`, no dependencies.
-dev-dsi-panel = ["bus-dsi"]
+dev-dsi-panel = ["bus-dsi", "rsemu-dev-display/dev-dsi-panel"]
 
 # DVP camera sensors on SCCB (src/dev/camera, `camera.sensor`): the OmniVision
 # OVM7690, OV7740 and OV2640 and the GalaxyCore GC0308, GC0328 and GC2145, one
@@ -2187,7 +2193,7 @@ dev-gm65 = ["bus-uart"]
 # layout chosen by a `model` property. Presents the device-owned framebuffer
 # seam of `src/dev/lcd/panel.rs`, so a host shows it like any smart panel.
 # Needs `bus-spi`. `no_std + alloc`, no dependencies.
-dev-sharp-memlcd = ["bus-spi"]
+dev-sharp-memlcd = ["bus-spi", "rsemu-dev-display/dev-sharp-memlcd"]
 
 # An X-Powers AXP192 or AXP173 power-management IC on I2C (src/dev/axp192.rs,
 # `xpowers.axp192`, `variant` picks the part): the register file with the data
@@ -2981,7 +2987,7 @@ dev-stm32-dma2d = []
 # `err`) and the RCC gate pins. Written from ST RM0433 Rev 9 and CMSIS
 # `stm32h743xx.h` (Apache-2.0); no emulator, driver or HAL source was consulted
 # (ROADMAP.md S1). `no_std + alloc`, no `unsafe`, no dependencies.
-dev-stm32-ltdc = []
+dev-stm32-ltdc = ["rsemu-dev-display/dev-stm32-ltdc"]
 
 # The STM32 DSI Host (src/dev/stm32/dsi.rs), class `st.dsi`: the MIPI DSI
 # controller and wrapper of the STM32F469/F479 (RM0386, DSI Host chapter), at
