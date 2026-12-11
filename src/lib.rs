@@ -109,7 +109,7 @@ extern crate alloc;
 // silicon" means when the host is a browser.
 #[cfg(all(feature = "accel-kvm", target_os = "linux", target_arch = "x86_64"))]
 #[cfg_attr(docsrs, doc(cfg(feature = "accel-kvm")))]
-pub mod accel;
+pub use rsemu_accel as accel;
 
 pub mod bus;
 pub mod core;

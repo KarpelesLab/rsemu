@@ -267,22 +267,15 @@ purecrypto = { version = "0.10", default-features = false, features = [
   "cipher",
 ], optional = true }
 
-# The operating-system layer under the KVM backend (src/accel, the `accel-kvm`
-# feature): opening `/dev/kvm`, the `ioctl`s, the `mmap` of guest RAM and the
-# `kvm_run` page, and the raw `timer_create` family. First-party (Karpelès Lab,
-# MIT), zero dependencies, and on Linux it is raw `syscall` instructions with no
-# libc -- the `purestd` pattern CLAUDE.md asks for, kept in one crate instead of
-# hand-rolled here. `default-features = false` leaves it `no_std`: nothing here
-# needs its `std` conversions or its allocating calls. Optional, so the default
-# `cargo tree` is still only `rsemu`.
-#
-# Linux x86-64 only, the one target `src/accel` compiles on (lib.rs), so a
-# macOS, Windows or wasm build with the feature on fetches nothing.
-#
-# Its MSRV is 1.95, which is this crate's too: the floor was raised to match so
-# the `msrv` CI job can build `--all-features` again.
+# The KVM backend (`accel-kvm`) is Linux x86-64 only, the one target it
+# compiles on, so a macOS, Windows or wasm build with the feature on fetches
+# nothing. `rsemu-accel` reaches the OS through `oscall`, which is its own
+# dependency now.
 [target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
-oscall = { version = "0.1", default-features = false, optional = true }
+# KVM hardware acceleration for the rsemu emulator's x86 machines, which was
+# `crate::accel` here; the old paths re-export it. The code lives at
+# github.com/rsemu/rsemu-accel.
+rsemu-accel = { version = "0.2", default-features = false, optional = true }
 
 [dev-dependencies]
 # The same `rsemu-core` with its test fixtures on (`test-support`):
@@ -589,7 +582,7 @@ full = [
 
 # Pulls in `std`. Without it the crate is `no_std + alloc`, which CI builds on
 # every commit — the emulation core must never depend on `std` (ROADMAP.md §0).
-std = ["rsemu-core/std", "rsemu-float?/std", "rsemu-ir?/std", "rsemu-jit?/std", "rsemu-bus/std", "rsemu-cpu-mos6502?/std", "rsemu-cpu-w65c816?/std", "rsemu-cpu-z80?/std", "rsemu-cpu-sm83?/std", "rsemu-cpu-spc700?/std", "rsemu-cpu-mips?/std", "rsemu-cpu-sh4a?/std", "rsemu-cpu-xtensa?/std", "rsemu-cpu-m68k?/std", "rsemu-cpu-riscv?/std", "rsemu-cpu-x86?/std", "rsemu-cpu-arm/std", "rsemu-usermode?/std", "rsemu-fw-pcbios?/std", "rsemu-dev-storage/std", "rsemu-dev-platform/std"]
+std = ["rsemu-core/std", "rsemu-float?/std", "rsemu-ir?/std", "rsemu-jit?/std", "rsemu-bus/std", "rsemu-cpu-mos6502?/std", "rsemu-cpu-w65c816?/std", "rsemu-cpu-z80?/std", "rsemu-cpu-sm83?/std", "rsemu-cpu-spc700?/std", "rsemu-cpu-mips?/std", "rsemu-cpu-sh4a?/std", "rsemu-cpu-xtensa?/std", "rsemu-cpu-m68k?/std", "rsemu-cpu-riscv?/std", "rsemu-cpu-x86?/std", "rsemu-cpu-arm/std", "rsemu-usermode?/std", "rsemu-fw-pcbios?/std", "rsemu-dev-storage/std", "rsemu-dev-platform/std", "rsemu-accel?/std"]
 
 # Guest RAM read, written and cleared a machine word at a time
 # (src/core/space/store.rs): an aligned 2-, 4- or 8-byte access is one host
@@ -1659,7 +1652,7 @@ usermode = ["dep:rsemu-usermode", "rsemu-usermode/usermode"]
 # Implies `std` because `accel/` lives above the `std` line with `host/` and
 # `jit/` — it uses none of it, but that is what keeps it out of the `no_std`
 # gate.
-accel-kvm = ["std", "dep:oscall"]
+accel-kvm = ["std", "dep:rsemu-accel", "rsemu-accel/accel-kvm"]
 
 # The MOS 6502 core (src/cpu/mos6502): a cycle-accurate interpreter with every
 # documented and undocumented opcode, a disassembler generated from the same
@@ -1936,7 +1929,7 @@ machine-alphard-navi = [
 # -- to get it. With `dev-riscv` also enabled it grows the device-tree node a
 # RISC-V board describes it with, the same way `dev-flash-cfi` grows its
 # `cfi-flash` node; on its own it is a serial port and nothing else.
-dev-uart-ns16550 = ["rsemu-dev-platform/dev-uart-ns16550"]
+dev-uart-ns16550 = ["rsemu-dev-platform/dev-uart-ns16550", "rsemu-accel?/dev-uart-ns16550"]
 
 # Renesas SH-4A/R-Car on-chip peripherals (src/dev/rcar), the blocks Renesas
 # carried from the SH-4A into R-Car with the same register map: `rcar.scif`, the
@@ -4545,7 +4538,7 @@ machine-sms = ["cpu-z80", "dev-sms"]
 # tables. Gated against SingleStepTests/8088 — a corpus captured from real
 # silicon — run both as an 8088 and as a 386. Adds no dependencies and is
 # `no_std + alloc`.
-cpu-x86 = ["float", "dep:rsemu-cpu-x86", "rsemu-cpu-x86/cpu-x86", "rsemu-usermode?/cpu-x86"]
+cpu-x86 = ["float", "dep:rsemu-cpu-x86", "rsemu-cpu-x86/cpu-x86", "rsemu-usermode?/cpu-x86", "rsemu-accel?/cpu-x86"]
 
 # The chips an IBM PC/AT-class board is built from (src/dev/pc): two 8259A
 # interrupt controllers, an 8254 timer, an 8042 keyboard controller with the
