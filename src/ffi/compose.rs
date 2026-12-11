@@ -1,7 +1,7 @@
 //! rsemu's own C library: the ABI over the whole build's catalog.
 //!
 //! The ABI asks the library it is linked into for its catalog and its build
-//! description ([`provider`](super::provider) has the contract). This is the
+//! description (`rsemu-ffi`'s `provider` module has the contract). This is the
 //! umbrella's answer — every family this build enabled
 //! ([`catalog::compose`](crate::machine::catalog::compose)) and the umbrella's
 //! [`build_info`](crate::build_info) — and is the only file of the C ABI that

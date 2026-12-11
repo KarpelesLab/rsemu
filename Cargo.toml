@@ -267,6 +267,11 @@ rsemu-host = { version = "0.2", default-features = false }
 # code lives at github.com/rsemu/rsemu-dev-nes.
 rsemu-dev-nes = { version = "0.2", default-features = false, optional = true }
 
+# C ABI for the rsemu emulator over a caller-provided machine catalog, which
+# was `crate::ffi` here; the old paths re-export it. The code lives at
+# github.com/rsemu/rsemu-ffi.
+rsemu-ffi = { version = "0.2", default-features = false, optional = true }
+
 # PNG and APNG encoding for `host::display::png`: headless frame capture for CI,
 # the docs' screenshots, and the frame-hash regression. First-party (Karpelès
 # Lab, MIT) and pure Rust; `default-features = false` drops `oxideav-core`, so
@@ -691,7 +696,7 @@ full = [
 
 # Pulls in `std`. Without it the crate is `no_std + alloc`, which CI builds on
 # every commit — the emulation core must never depend on `std` (ROADMAP.md §0).
-std = ["rsemu-core/std", "rsemu-float?/std", "rsemu-ir?/std", "rsemu-jit?/std", "rsemu-bus/std", "rsemu-cpu-mos6502?/std", "rsemu-cpu-w65c816?/std", "rsemu-cpu-z80?/std", "rsemu-cpu-sm83?/std", "rsemu-cpu-spc700?/std", "rsemu-cpu-mips?/std", "rsemu-cpu-sh4a?/std", "rsemu-cpu-xtensa?/std", "rsemu-cpu-m68k?/std", "rsemu-cpu-riscv?/std", "rsemu-cpu-x86?/std", "rsemu-cpu-arm/std", "rsemu-usermode?/std", "rsemu-fw-pcbios?/std", "rsemu-dev-storage/std", "rsemu-dev-platform/std", "rsemu-accel?/std", "rsemu-dev-display/std", "rsemu-dev-periph/std", "rsemu-dev-usb?/std", "rsemu-dev-secure/std", "rsemu-dev-stm32?/std", "rsemu-dev-rp2?/std", "rsemu-dev-esp32?/std", "rsemu-dev-k210?/std", "rsemu-dev-samd51?/std", "rsemu-dev-nrf52?/std", "rsemu-dev-bcm2835?/std", "rsemu-dev-rcar?/std", "rsemu-dev-pc?/std", "rsemu-dev-amiga?/std", "rsemu-dev-mac?/std", "rsemu-dev-gb?/std", "rsemu-dev-sms?/std", "rsemu-dev-snes?/std", "rsemu-dev-apple/std", "rsemu-host/std", "rsemu-dev-nes?/std"]
+std = ["rsemu-core/std", "rsemu-float?/std", "rsemu-ir?/std", "rsemu-jit?/std", "rsemu-bus/std", "rsemu-cpu-mos6502?/std", "rsemu-cpu-w65c816?/std", "rsemu-cpu-z80?/std", "rsemu-cpu-sm83?/std", "rsemu-cpu-spc700?/std", "rsemu-cpu-mips?/std", "rsemu-cpu-sh4a?/std", "rsemu-cpu-xtensa?/std", "rsemu-cpu-m68k?/std", "rsemu-cpu-riscv?/std", "rsemu-cpu-x86?/std", "rsemu-cpu-arm/std", "rsemu-usermode?/std", "rsemu-fw-pcbios?/std", "rsemu-dev-storage/std", "rsemu-dev-platform/std", "rsemu-accel?/std", "rsemu-dev-display/std", "rsemu-dev-periph/std", "rsemu-dev-usb?/std", "rsemu-dev-secure/std", "rsemu-dev-stm32?/std", "rsemu-dev-rp2?/std", "rsemu-dev-esp32?/std", "rsemu-dev-k210?/std", "rsemu-dev-samd51?/std", "rsemu-dev-nrf52?/std", "rsemu-dev-bcm2835?/std", "rsemu-dev-rcar?/std", "rsemu-dev-pc?/std", "rsemu-dev-amiga?/std", "rsemu-dev-mac?/std", "rsemu-dev-gb?/std", "rsemu-dev-sms?/std", "rsemu-dev-snes?/std", "rsemu-dev-apple/std", "rsemu-host/std", "rsemu-dev-nes?/std", "rsemu-ffi?/std"]
 
 # Guest RAM read, written and cleared a machine word at a time
 # (src/core/space/store.rs): an aligned 2-, 4- or 8-byte access is one host
@@ -720,7 +725,7 @@ cli = ["std"]
 # dependency policy does not have room for one. Needs `std`: containing a panic
 # at the boundary is `std::panic::catch_unwind`, and an embedder that wants
 # RSEMU_PANIC rather than an abort must link an unwinding build.
-ffi = ["std"]
+ffi = ["std", "dep:rsemu-ffi", "rsemu-ffi/ffi"]
 
 # The gdbstub (src/host/gdb): the GDB remote serial protocol over TCP —
 # registers, memory, breakpoints and write watchpoints, a machine's CPUs as GDB
@@ -1025,7 +1030,7 @@ dev-apple1 = ["rsemu-dev-apple/dev-apple1"]
 # The smallest complete machine rsemu ships and the first one a person can type
 # at: `rsemu run apple1` boots a monitor over the terminal. Adds no
 # dependencies.
-machine-apple1 = ["cpu-mos6502", "dev-apple1", "rsemu-dev-apple/machine-apple1", "rsemu-host/machine-apple1"]
+machine-apple1 = ["cpu-mos6502", "dev-apple1", "rsemu-dev-apple/machine-apple1", "rsemu-host/machine-apple1", "rsemu-ffi?/machine-apple1"]
 
 # Software IEEE-754 arithmetic (src/float): binary32, binary64 and the x87
 # 80-bit double extended format, computed on integers and rounded once, with
@@ -5251,7 +5256,7 @@ machine-pc-at = [
 # the window existed. The second processor comes up parked in wait-for-SIPI and
 # runs only when firmware sends it the MP specification's INIT/Start-Up pair.
 # Same parts as `machine-pc-at`, so it adds no dependencies.
-machine-pc-at-smp = ["machine-pc-at", "rsemu-dev-pc/machine-pc-at-smp"]
+machine-pc-at-smp = ["machine-pc-at", "rsemu-dev-pc/machine-pc-at-smp", "rsemu-ffi?/machine-pc-at-smp"]
 
 # The same lineage stripped to its interrupt path (machines/pc-apic.machine):
 # **two** x86s with a local APIC each, the two cascaded 8259As, an I/O APIC and
@@ -5386,7 +5391,7 @@ machine-pc64 = ["cpu-x86", "dev-pc", "dev-uart-ns16550", "dev-linuxboot", "rsemu
 # ACPI RSDP/RSDT/XSDT/FADT/MADT/DSDT set, and SMBIOS — generated from the
 # machine description rather than written down, so a board with two processors
 # publishes two. Adds no dependencies and is `no_std + alloc`.
-fw-pcbios = ["dep:rsemu-fw-pcbios", "rsemu-fw-pcbios/fw-pcbios", "rsemu-dev-pc?/fw-pcbios"]
+fw-pcbios = ["dep:rsemu-fw-pcbios", "rsemu-fw-pcbios/fw-pcbios", "rsemu-dev-pc?/fw-pcbios", "rsemu-ffi?/fw-pcbios"]
 
 # The Motorola 680x0 core (src/cpu/m68k): an interpreter that models the
 # 68000's two-word prefetch queue explicitly, charges four cycles per bus access
