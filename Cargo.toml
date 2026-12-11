@@ -240,6 +240,11 @@ rsemu-dev-mac = { version = "0.2", default-features = false, optional = true }
 # github.com/rsemu/rsemu-dev-gb.
 rsemu-dev-gb = { version = "0.2", default-features = false, optional = true }
 
+# Sega Master System hardware and boards for the rsemu emulator, which was
+# `crate::dev::sms` here; the old paths re-export it. The code lives at
+# github.com/rsemu/rsemu-dev-sms.
+rsemu-dev-sms = { version = "0.2", default-features = false, optional = true }
+
 # PNG and APNG encoding for `host::display::png`: headless frame capture for CI,
 # the docs' screenshots, and the frame-hash regression. First-party (Karpelès
 # Lab, MIT) and pure Rust; `default-features = false` drops `oxideav-core`, so
@@ -664,7 +669,7 @@ full = [
 
 # Pulls in `std`. Without it the crate is `no_std + alloc`, which CI builds on
 # every commit — the emulation core must never depend on `std` (ROADMAP.md §0).
-std = ["rsemu-core/std", "rsemu-float?/std", "rsemu-ir?/std", "rsemu-jit?/std", "rsemu-bus/std", "rsemu-cpu-mos6502?/std", "rsemu-cpu-w65c816?/std", "rsemu-cpu-z80?/std", "rsemu-cpu-sm83?/std", "rsemu-cpu-spc700?/std", "rsemu-cpu-mips?/std", "rsemu-cpu-sh4a?/std", "rsemu-cpu-xtensa?/std", "rsemu-cpu-m68k?/std", "rsemu-cpu-riscv?/std", "rsemu-cpu-x86?/std", "rsemu-cpu-arm/std", "rsemu-usermode?/std", "rsemu-fw-pcbios?/std", "rsemu-dev-storage/std", "rsemu-dev-platform/std", "rsemu-accel?/std", "rsemu-dev-display/std", "rsemu-dev-periph/std", "rsemu-dev-usb?/std", "rsemu-dev-secure/std", "rsemu-dev-stm32?/std", "rsemu-dev-rp2?/std", "rsemu-dev-esp32?/std", "rsemu-dev-k210?/std", "rsemu-dev-samd51?/std", "rsemu-dev-nrf52?/std", "rsemu-dev-bcm2835?/std", "rsemu-dev-rcar?/std", "rsemu-dev-pc?/std", "rsemu-dev-amiga?/std", "rsemu-dev-mac?/std", "rsemu-dev-gb?/std"]
+std = ["rsemu-core/std", "rsemu-float?/std", "rsemu-ir?/std", "rsemu-jit?/std", "rsemu-bus/std", "rsemu-cpu-mos6502?/std", "rsemu-cpu-w65c816?/std", "rsemu-cpu-z80?/std", "rsemu-cpu-sm83?/std", "rsemu-cpu-spc700?/std", "rsemu-cpu-mips?/std", "rsemu-cpu-sh4a?/std", "rsemu-cpu-xtensa?/std", "rsemu-cpu-m68k?/std", "rsemu-cpu-riscv?/std", "rsemu-cpu-x86?/std", "rsemu-cpu-arm/std", "rsemu-usermode?/std", "rsemu-fw-pcbios?/std", "rsemu-dev-storage/std", "rsemu-dev-platform/std", "rsemu-accel?/std", "rsemu-dev-display/std", "rsemu-dev-periph/std", "rsemu-dev-usb?/std", "rsemu-dev-secure/std", "rsemu-dev-stm32?/std", "rsemu-dev-rp2?/std", "rsemu-dev-esp32?/std", "rsemu-dev-k210?/std", "rsemu-dev-samd51?/std", "rsemu-dev-nrf52?/std", "rsemu-dev-bcm2835?/std", "rsemu-dev-rcar?/std", "rsemu-dev-pc?/std", "rsemu-dev-amiga?/std", "rsemu-dev-mac?/std", "rsemu-dev-gb?/std", "rsemu-dev-sms?/std"]
 
 # Guest RAM read, written and cleared a machine word at a time
 # (src/core/space/store.rs): an aligned 2-, 4- or 8-byte access is one host
@@ -4606,7 +4611,7 @@ machine-gameboy = ["cpu-sm83", "dev-gb", "rsemu-dev-gb/machine-gameboy"]
 # $DC/$DD with $3E/$3F, the Reset button and Pause wired to /NMI; and the SDSC
 # debug console at $FC/$FD, which is how a Master System test ROM reports a
 # result without a screen. `no_std + alloc` and dependency-free.
-dev-sms = []
+dev-sms = ["dep:rsemu-dev-sms", "rsemu-dev-sms/dev-sms"]
 
 # The Master System as a machine (machines/sms-ntsc.machine and
 # machines/sms-pal.machine plus the classes they name).
@@ -4617,7 +4622,7 @@ dev-sms = []
 # because the region changes the oscillator and the frame height, and
 # ROADMAP.md 4.2 makes that part of the machine's identity. Adds no
 # dependencies.
-machine-sms = ["cpu-z80", "dev-sms"]
+machine-sms = ["cpu-z80", "dev-sms", "rsemu-dev-sms/machine-sms"]
 
 # The Intel x86 core (src/cpu/x86): one interpreter covering the 8086, the
 # 8088, the 80386, the 80486 and a generic x86-64, chosen by a construction

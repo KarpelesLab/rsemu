@@ -268,7 +268,7 @@ pub use rsemu_dev_secure::st31;
 
 #[cfg(feature = "dev-sms")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-sms")))]
-pub mod sms;
+pub use rsemu_dev_sms as sms;
 
 #[cfg(any(
     feature = "dev-stm32",
