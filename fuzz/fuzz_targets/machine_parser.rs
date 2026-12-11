@@ -146,6 +146,9 @@ fn visit_stmt(stmt: &Stmt) {
         Stmt::Threading(t) => {
             let _ = t.mode.span;
         }
+        // `quantum = 20us`: the duration is an expression, parameters
+        // included, so it is evaluated like any other.
+        Stmt::Quantum(q) => visit_expr(&q.value),
         Stmt::Include(_) => {}
         Stmt::Template(t) => {
             visit_name(&t.name);
