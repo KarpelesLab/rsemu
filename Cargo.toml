@@ -245,6 +245,11 @@ rsemu-dev-gb = { version = "0.2", default-features = false, optional = true }
 # github.com/rsemu/rsemu-dev-sms.
 rsemu-dev-sms = { version = "0.2", default-features = false, optional = true }
 
+# Super Nintendo hardware and boards for the rsemu emulator, which was
+# `crate::dev::snes` here; the old paths re-export it. The code lives at
+# github.com/rsemu/rsemu-dev-snes.
+rsemu-dev-snes = { version = "0.2", default-features = false, optional = true }
+
 # PNG and APNG encoding for `host::display::png`: headless frame capture for CI,
 # the docs' screenshots, and the frame-hash regression. First-party (Karpelès
 # Lab, MIT) and pure Rust; `default-features = false` drops `oxideav-core`, so
@@ -669,7 +674,7 @@ full = [
 
 # Pulls in `std`. Without it the crate is `no_std + alloc`, which CI builds on
 # every commit — the emulation core must never depend on `std` (ROADMAP.md §0).
-std = ["rsemu-core/std", "rsemu-float?/std", "rsemu-ir?/std", "rsemu-jit?/std", "rsemu-bus/std", "rsemu-cpu-mos6502?/std", "rsemu-cpu-w65c816?/std", "rsemu-cpu-z80?/std", "rsemu-cpu-sm83?/std", "rsemu-cpu-spc700?/std", "rsemu-cpu-mips?/std", "rsemu-cpu-sh4a?/std", "rsemu-cpu-xtensa?/std", "rsemu-cpu-m68k?/std", "rsemu-cpu-riscv?/std", "rsemu-cpu-x86?/std", "rsemu-cpu-arm/std", "rsemu-usermode?/std", "rsemu-fw-pcbios?/std", "rsemu-dev-storage/std", "rsemu-dev-platform/std", "rsemu-accel?/std", "rsemu-dev-display/std", "rsemu-dev-periph/std", "rsemu-dev-usb?/std", "rsemu-dev-secure/std", "rsemu-dev-stm32?/std", "rsemu-dev-rp2?/std", "rsemu-dev-esp32?/std", "rsemu-dev-k210?/std", "rsemu-dev-samd51?/std", "rsemu-dev-nrf52?/std", "rsemu-dev-bcm2835?/std", "rsemu-dev-rcar?/std", "rsemu-dev-pc?/std", "rsemu-dev-amiga?/std", "rsemu-dev-mac?/std", "rsemu-dev-gb?/std", "rsemu-dev-sms?/std"]
+std = ["rsemu-core/std", "rsemu-float?/std", "rsemu-ir?/std", "rsemu-jit?/std", "rsemu-bus/std", "rsemu-cpu-mos6502?/std", "rsemu-cpu-w65c816?/std", "rsemu-cpu-z80?/std", "rsemu-cpu-sm83?/std", "rsemu-cpu-spc700?/std", "rsemu-cpu-mips?/std", "rsemu-cpu-sh4a?/std", "rsemu-cpu-xtensa?/std", "rsemu-cpu-m68k?/std", "rsemu-cpu-riscv?/std", "rsemu-cpu-x86?/std", "rsemu-cpu-arm/std", "rsemu-usermode?/std", "rsemu-fw-pcbios?/std", "rsemu-dev-storage/std", "rsemu-dev-platform/std", "rsemu-accel?/std", "rsemu-dev-display/std", "rsemu-dev-periph/std", "rsemu-dev-usb?/std", "rsemu-dev-secure/std", "rsemu-dev-stm32?/std", "rsemu-dev-rp2?/std", "rsemu-dev-esp32?/std", "rsemu-dev-k210?/std", "rsemu-dev-samd51?/std", "rsemu-dev-nrf52?/std", "rsemu-dev-bcm2835?/std", "rsemu-dev-rcar?/std", "rsemu-dev-pc?/std", "rsemu-dev-amiga?/std", "rsemu-dev-mac?/std", "rsemu-dev-gb?/std", "rsemu-dev-sms?/std", "rsemu-dev-snes?/std"]
 
 # Guest RAM read, written and cleared a machine word at a time
 # (src/core/space/store.rs): an aligned 2-, 4- or 8-byte access is one host
@@ -770,7 +775,7 @@ monitor = ["std", "gdb"]
 # writes a *file* needs `std`, and that is `host::trace`, already inside
 # `host/`. Adds no dependency — the format is written by hand, in two columns,
 # for the same reason the CLI parses its own arguments.
-trace = ["rsemu-core/trace", "rsemu-cpu-mos6502?/trace", "rsemu-cpu-w65c816?/trace", "rsemu-cpu-z80?/trace", "rsemu-cpu-sm83?/trace", "rsemu-cpu-spc700?/trace", "rsemu-cpu-mips?/trace", "rsemu-cpu-sh4a?/trace", "rsemu-cpu-m68k?/trace", "rsemu-cpu-riscv?/trace", "rsemu-cpu-x86?/trace", "rsemu-cpu-arm/trace"]
+trace = ["rsemu-core/trace", "rsemu-cpu-mos6502?/trace", "rsemu-cpu-w65c816?/trace", "rsemu-cpu-z80?/trace", "rsemu-cpu-sm83?/trace", "rsemu-cpu-spc700?/trace", "rsemu-cpu-mips?/trace", "rsemu-cpu-sh4a?/trace", "rsemu-cpu-m68k?/trace", "rsemu-cpu-riscv?/trace", "rsemu-cpu-x86?/trace", "rsemu-cpu-arm/trace", "rsemu-dev-snes?/trace"]
 
 # The test fixtures one family's tests borrow from another's
 # (`docs/split/design.md` §4): `core::trace::counting_exceptions`, which every
@@ -990,7 +995,7 @@ machine-nes = ["cpu-mos6502", "dev-nes"]
 # with its on-chip peripherals -- the S-PPU, the audio unit (SPC700 + S-DSP),
 # WRAM and a LoROM/HiROM/ExHiROM cartridge. `rsemu run snes-ntsc --media
 # cart=game.sfc`. docs/platforms/snes.md has the account. Adds no dependencies.
-machine-snes = ["dev-snes"]
+machine-snes = ["dev-snes", "rsemu-dev-snes/machine-snes"]
 
 # The Apple 1's chips (src/dev/apple1): the MC6821 PIA as that board wires it —
 # keyboard on port A, a 40x24 character terminal on port B — the 256-byte
@@ -4595,7 +4600,7 @@ dev-gb = ["dep:rsemu-dev-gb", "rsemu-dev-gb/dev-gb"]
 # ring buffer in audio RAM, the 8-tap FIR, feedback and the write-disable flag.
 # Scheduled on fullsnes's 32-slot per-sample timeline; integer arithmetic only.
 # Exposes the `SDsp` seam the S-SMP drives. `no_std + alloc`, no dependencies.
-dev-snes = ["cpu-spc700", "cpu-w65c816"]
+dev-snes = ["cpu-spc700", "cpu-w65c816", "dep:rsemu-dev-snes", "rsemu-dev-snes/dev-snes"]
 
 # The Game Boy as a machine (machines/gameboy.machine plus the classes it
 # names). `rsemu run gameboy --cart tetris.gb`. Phase 4's genericity proof:

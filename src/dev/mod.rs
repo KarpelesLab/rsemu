@@ -145,7 +145,7 @@ pub use rsemu_dev_gb as gb;
 
 #[cfg(feature = "dev-snes")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-snes")))]
-pub mod snes;
+pub use rsemu_dev_snes as snes;
 
 #[cfg(any(feature = "dev-flash-cfi", feature = "dev-flash-spinor"))]
 #[cfg_attr(
