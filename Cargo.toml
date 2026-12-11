@@ -215,6 +215,11 @@ rsemu-dev-nrf52 = { version = "0.2", default-features = false, optional = true }
 # The code lives at github.com/rsemu/rsemu-dev-bcm2835.
 rsemu-dev-bcm2835 = { version = "0.2", default-features = false, optional = true }
 
+# Renesas R-Car SoC, PowerVR SGX and the Alphard navigation board for the rsemu
+# emulator, which was `crate::dev::rcar` here; the old paths re-export it. The
+# code lives at github.com/rsemu/rsemu-dev-rcar.
+rsemu-dev-rcar = { version = "0.2", default-features = false, optional = true }
+
 # PNG and APNG encoding for `host::display::png`: headless frame capture for CI,
 # the docs' screenshots, and the frame-hash regression. First-party (Karpelès
 # Lab, MIT) and pure Rust; `default-features = false` drops `oxideav-core`, so
@@ -639,7 +644,7 @@ full = [
 
 # Pulls in `std`. Without it the crate is `no_std + alloc`, which CI builds on
 # every commit — the emulation core must never depend on `std` (ROADMAP.md §0).
-std = ["rsemu-core/std", "rsemu-float?/std", "rsemu-ir?/std", "rsemu-jit?/std", "rsemu-bus/std", "rsemu-cpu-mos6502?/std", "rsemu-cpu-w65c816?/std", "rsemu-cpu-z80?/std", "rsemu-cpu-sm83?/std", "rsemu-cpu-spc700?/std", "rsemu-cpu-mips?/std", "rsemu-cpu-sh4a?/std", "rsemu-cpu-xtensa?/std", "rsemu-cpu-m68k?/std", "rsemu-cpu-riscv?/std", "rsemu-cpu-x86?/std", "rsemu-cpu-arm/std", "rsemu-usermode?/std", "rsemu-fw-pcbios?/std", "rsemu-dev-storage/std", "rsemu-dev-platform/std", "rsemu-accel?/std", "rsemu-dev-display/std", "rsemu-dev-periph/std", "rsemu-dev-usb?/std", "rsemu-dev-secure/std", "rsemu-dev-stm32?/std", "rsemu-dev-rp2?/std", "rsemu-dev-esp32?/std", "rsemu-dev-k210?/std", "rsemu-dev-samd51?/std", "rsemu-dev-nrf52?/std", "rsemu-dev-bcm2835?/std"]
+std = ["rsemu-core/std", "rsemu-float?/std", "rsemu-ir?/std", "rsemu-jit?/std", "rsemu-bus/std", "rsemu-cpu-mos6502?/std", "rsemu-cpu-w65c816?/std", "rsemu-cpu-z80?/std", "rsemu-cpu-sm83?/std", "rsemu-cpu-spc700?/std", "rsemu-cpu-mips?/std", "rsemu-cpu-sh4a?/std", "rsemu-cpu-xtensa?/std", "rsemu-cpu-m68k?/std", "rsemu-cpu-riscv?/std", "rsemu-cpu-x86?/std", "rsemu-cpu-arm/std", "rsemu-usermode?/std", "rsemu-fw-pcbios?/std", "rsemu-dev-storage/std", "rsemu-dev-platform/std", "rsemu-accel?/std", "rsemu-dev-display/std", "rsemu-dev-periph/std", "rsemu-dev-usb?/std", "rsemu-dev-secure/std", "rsemu-dev-stm32?/std", "rsemu-dev-rp2?/std", "rsemu-dev-esp32?/std", "rsemu-dev-k210?/std", "rsemu-dev-samd51?/std", "rsemu-dev-nrf52?/std", "rsemu-dev-bcm2835?/std", "rsemu-dev-rcar?/std"]
 
 # Guest RAM read, written and cleared a machine word at a time
 # (src/core/space/store.rs): an aligned 2-, 4- or 8-byte access is one host
@@ -1968,6 +1973,7 @@ machine-alphard-navi = [
     "dev-arm-l2c310",
     "dev-flash-cfi",
     "dev-rcar",
+    "rsemu-dev-rcar/machine-alphard-navi",
 ]
 
 # A National Semiconductor 16550 UART (src/dev/uart/ns16550.rs): the eight
@@ -2009,7 +2015,7 @@ dev-uart-ns16550 = ["rsemu-dev-platform/dev-uart-ns16550", "rsemu-accel?/dev-uar
 # Renesas SH7780 Hardware Manual (SCIF §25, TMU §22), the R-Car SCIF/HSCIF and
 # DU chapters, and a black-box trace of a real DU driver's register writes.
 # `no_std + alloc`, no `unsafe`, no dependencies.
-dev-rcar = ["dev-sd-card", "bus-uart", "bus-spi", "bus-i2c"]
+dev-rcar = ["dev-sd-card", "bus-uart", "bus-spi", "bus-i2c", "dep:rsemu-dev-rcar", "rsemu-dev-rcar/dev-rcar"]
 
 # Broadcom BCM2835 on-chip peripherals (src/dev/bcm2835), the SoC of the
 # Raspberry Pi Zero and Model A/B/B+: the ARM interrupt controller, the system
@@ -2293,14 +2299,14 @@ dev-linux-printk = ["rsemu-dev-platform/dev-linux-printk"]
 # rendering. Also the USSE2 shader-engine ISA (`dev::sgx::usse`: decoder,
 # disassembler, interpreter), not yet wired into the device. `no_std + alloc`,
 # no dependencies.
-dev-sgx = []
+dev-sgx = ["dep:rsemu-dev-rcar", "rsemu-dev-rcar/dev-sgx"]
 
 # The Toyota Alphard navigation unit's board-level peers (src/dev/navi): today
 # `navi.psc`, the base board MCU's power-supply-control protocol peer on a UART
 # link -- the ACK/NAK packet protocol the kernel uses to switch the SD slot's
 # supply, among much else. Learnt from the unit's own kernel image, read as
 # data. `no_std + alloc`, no dependencies beyond the UART link.
-dev-navi = ["bus-uart", "bus-spi"]
+dev-navi = ["bus-uart", "bus-spi", "dep:rsemu-dev-rcar", "rsemu-dev-rcar/dev-navi"]
 
 # The RISC-V `virt` board's chips (src/dev/riscv): the CLINT, the PLIC, a system
 # controller, virtio-MMIO with block and entropy devices, and a **device tree
@@ -5480,7 +5486,7 @@ machine-esp32s3 = ["cpu-xtensa", "dev-esp32", "dev-st77xx", "dev-usb-dwc2", "dev
 # the core exports. Ships a disassembler generated from the same instruction
 # table. Caches are not modelled (their arrays read invalid). Needs `float`;
 # adds no dependencies and is `no_std + alloc`.
-cpu-sh4a = ["float", "dep:rsemu-cpu-sh4a", "rsemu-cpu-sh4a/cpu-sh4a"]
+cpu-sh4a = ["float", "dep:rsemu-cpu-sh4a", "rsemu-cpu-sh4a/cpu-sh4a", "rsemu-dev-rcar?/cpu-sh4a"]
 
 # The `m68k-mini` board (machines/m68k-mini.machine plus the classes it names):
 # a big-endian 24-bit space, ROM at zero holding the exception vector table and

@@ -352,7 +352,7 @@ pub mod q35;
 
 #[cfg(feature = "dev-navi")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-navi")))]
-pub mod navi;
+pub use rsemu_dev_rcar::navi;
 
 #[cfg(feature = "dev-bcm2835")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-bcm2835")))]
@@ -363,7 +363,7 @@ pub use rsemu_dev_esp32 as esp32;
 
 #[cfg(feature = "dev-rcar")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-rcar")))]
-pub mod rcar;
+pub use rsemu_dev_rcar::rcar;
 
 #[cfg(feature = "dev-riscv")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-riscv")))]
@@ -467,7 +467,7 @@ pub use rsemu_dev_platform::linux_printk;
 
 #[cfg(feature = "dev-sgx")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-sgx")))]
-pub mod sgx;
+pub use rsemu_dev_rcar::sgx;
 
 #[cfg(feature = "dev-scsi")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-scsi")))]
