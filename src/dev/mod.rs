@@ -319,7 +319,7 @@ pub mod sms;
     feature = "machine-spi-flash"
 ))]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-stm32")))]
-pub mod stm32;
+pub use rsemu_dev_stm32 as stm32;
 
 #[cfg(feature = "dev-rp2350")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-rp2350")))]

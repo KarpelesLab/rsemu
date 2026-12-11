@@ -181,6 +181,11 @@ rsemu-dev-usb = { version = "0.2", default-features = false, optional = true }
 # feature-gated here.
 rsemu-dev-secure = { version = "0.2", default-features = false }
 
+# STM32 microcontrollers peripherals and boards for the rsemu emulator, which
+# was `crate::dev::stm32` here; the old paths re-export it. The code lives at
+# github.com/rsemu/rsemu-dev-stm32.
+rsemu-dev-stm32 = { version = "0.2", default-features = false, optional = true }
+
 # PNG and APNG encoding for `host::display::png`: headless frame capture for CI,
 # the docs' screenshots, and the frame-hash regression. First-party (Karpelès
 # Lab, MIT) and pure Rust; `default-features = false` drops `oxideav-core`, so
@@ -605,7 +610,7 @@ full = [
 
 # Pulls in `std`. Without it the crate is `no_std + alloc`, which CI builds on
 # every commit — the emulation core must never depend on `std` (ROADMAP.md §0).
-std = ["rsemu-core/std", "rsemu-float?/std", "rsemu-ir?/std", "rsemu-jit?/std", "rsemu-bus/std", "rsemu-cpu-mos6502?/std", "rsemu-cpu-w65c816?/std", "rsemu-cpu-z80?/std", "rsemu-cpu-sm83?/std", "rsemu-cpu-spc700?/std", "rsemu-cpu-mips?/std", "rsemu-cpu-sh4a?/std", "rsemu-cpu-xtensa?/std", "rsemu-cpu-m68k?/std", "rsemu-cpu-riscv?/std", "rsemu-cpu-x86?/std", "rsemu-cpu-arm/std", "rsemu-usermode?/std", "rsemu-fw-pcbios?/std", "rsemu-dev-storage/std", "rsemu-dev-platform/std", "rsemu-accel?/std", "rsemu-dev-display/std", "rsemu-dev-periph/std", "rsemu-dev-usb?/std", "rsemu-dev-secure/std"]
+std = ["rsemu-core/std", "rsemu-float?/std", "rsemu-ir?/std", "rsemu-jit?/std", "rsemu-bus/std", "rsemu-cpu-mos6502?/std", "rsemu-cpu-w65c816?/std", "rsemu-cpu-z80?/std", "rsemu-cpu-sm83?/std", "rsemu-cpu-spc700?/std", "rsemu-cpu-mips?/std", "rsemu-cpu-sh4a?/std", "rsemu-cpu-xtensa?/std", "rsemu-cpu-m68k?/std", "rsemu-cpu-riscv?/std", "rsemu-cpu-x86?/std", "rsemu-cpu-arm/std", "rsemu-usermode?/std", "rsemu-fw-pcbios?/std", "rsemu-dev-storage/std", "rsemu-dev-platform/std", "rsemu-accel?/std", "rsemu-dev-display/std", "rsemu-dev-periph/std", "rsemu-dev-usb?/std", "rsemu-dev-secure/std", "rsemu-dev-stm32?/std"]
 
 # Guest RAM read, written and cleared a machine word at a time
 # (src/core/space/store.rs): an aligned 2-, 4- or 8-byte access is one host
@@ -1105,7 +1110,7 @@ bus-i8080 = ["rsemu-bus/bus-i8080"]
 # DSI Host chapter and the OTM8009A/NT35510 datasheets' restatement of MIPI
 # DSI/DCS; no emulator or driver source was consulted (ROADMAP.md S1).
 # `no_std + alloc`, no dependencies.
-bus-dsi = ["rsemu-bus/bus-dsi"]
+bus-dsi = ["rsemu-bus/bus-dsi", "rsemu-dev-stm32?/bus-dsi"]
 
 # The USB bus (src/bus/usb): the fabric, the device seam, descriptors and the
 # default control pipe. **Controller-agnostic**, which is the whole point
@@ -1530,7 +1535,7 @@ ir = ["dep:rsemu-ir", "rsemu-ir/ir"]
 # and therefore no `unsafe` and no `std`: it is `no_std + alloc` like the IR it
 # serves, so §11's bare-metal row gets the cache too. The `std` line moves in
 # the file that needs it, when one does. Needs `ir`; adds no dependencies.
-jit = ["ir", "dep:rsemu-jit", "rsemu-jit/jit", "rsemu-cpu-m68k?/jit", "rsemu-cpu-riscv?/jit", "rsemu-cpu-x86?/jit", "rsemu-cpu-arm/jit", "rsemu-dev-platform/jit"]
+jit = ["ir", "dep:rsemu-jit", "rsemu-jit/jit", "rsemu-cpu-m68k?/jit", "rsemu-cpu-riscv?/jit", "rsemu-cpu-x86?/jit", "rsemu-cpu-arm/jit", "rsemu-dev-platform/jit", "rsemu-dev-stm32?/jit"]
 
 # The x86-64 host code generator (src/jit/x86): ROADMAP.md §9's first backend,
 # and §9.1's fourth mechanism after the TLB, the block cache and SMC detection.
@@ -1555,7 +1560,7 @@ jit = ["ir", "dep:rsemu-jit", "rsemu-jit/jit", "rsemu-cpu-m68k?/jit", "rsemu-cpu
 # wasm has no writable-then-executable memory at all (§11.4), so the module is
 # absent there rather than present and refusing. Turning the feature on for a
 # wasm or macOS build is harmless.
-jit-x86 = ["jit", "std", "rsemu-jit/jit-x86", "rsemu-cpu-m68k?/jit-x86", "rsemu-cpu-riscv?/jit-x86", "rsemu-cpu-x86?/jit-x86", "rsemu-cpu-arm/jit-x86"]
+jit-x86 = ["jit", "std", "rsemu-jit/jit-x86", "rsemu-cpu-m68k?/jit-x86", "rsemu-cpu-riscv?/jit-x86", "rsemu-cpu-x86?/jit-x86", "rsemu-cpu-arm/jit-x86", "rsemu-dev-stm32?/jit-x86"]
 
 # The aarch64 host code generator (src/jit/arm64): ROADMAP.md §9's second
 # backend, and the reason `engine = "jit-host"` stops being a synonym for the
@@ -2042,7 +2047,7 @@ dev-i2c-regfile = ["bus-i2c", "rsemu-dev-periph/dev-i2c-regfile"]
 # the STM32C011 system bootloader and the C011's own I2C slave, from the main
 # MCU of a two-chip board. `no_std + alloc`, no dependencies beyond the I2C
 # bus.
-dev-i2c-bridge = ["bus-i2c", "rsemu-dev-periph/dev-i2c-bridge"]
+dev-i2c-bridge = ["bus-i2c", "rsemu-dev-periph/dev-i2c-bridge", "rsemu-dev-stm32?/dev-i2c-bridge"]
 
 # An AKM AK77xx-family audio DSP's I2C command set (src/dev/ak77xx.rs,
 # `akm.ak77xx`): control registers, coefficient and program RAM downloads and
@@ -2199,7 +2204,7 @@ dev-bq2560x = ["bus-i2c", "rsemu-dev-periph/dev-bq2560x"]
 # terminator, and EEPROM-saved settings. What the camera sees arrives as
 # decoded strings from a named host port through record/replay, so a test can
 # scan a PSBT QR deterministically. `no_std + alloc`, no dependencies.
-dev-gm65 = ["bus-uart", "rsemu-dev-periph/dev-gm65"]
+dev-gm65 = ["bus-uart", "rsemu-dev-periph/dev-gm65", "rsemu-dev-stm32?/dev-gm65"]
 
 # A Sharp Memory-in-Pixel LCD (src/dev/sharp_memlcd.rs, `sharp.memlcd`): the
 # LS013B7DH03, LS018B7DH02 and their family, one bit a pixel held in the glass
@@ -2427,7 +2432,7 @@ dev-keypad-matrix = ["rsemu-dev-periph/dev-keypad-matrix"]
 # (IDMABASER, IDMALAR, IDMABAR, a 12-bit IDMABNDT) and its bus attributes from
 # GTZC1's TZSC. Written from ST's RM0433 and RM0456. `no_std + alloc`, no
 # `unsafe`, no dependencies.
-dev-stm32-sdmmc = ["dev-sd-card"]
+dev-stm32-sdmmc = ["dev-sd-card", "dep:rsemu-dev-stm32", "rsemu-dev-stm32/dev-stm32-sdmmc"]
 
 # The STM32 **SDIO** host controller (src/dev/stm32/sdio.rs): the *other* SD
 # host, and the one most in-field STM32 designs actually have -- SDIO on the
@@ -2450,7 +2455,7 @@ dev-stm32-sdmmc = ["dev-sd-card"]
 # end. Also drives `irq` from STA & MASK. Needs `dev-sd-card` to have anything
 # to talk to. Written from ST RM0090 and RM0351; no emulator source was
 # consulted (ROADMAP.md S1). `no_std + alloc`, no `unsafe`, no dependencies.
-dev-stm32-sdio = ["dev-sd-card"]
+dev-stm32-sdio = ["dev-sd-card", "dep:rsemu-dev-stm32", "rsemu-dev-stm32/dev-stm32-sdio"]
 
 # The STM32 camera interface (src/dev/stm32/dcmi.rs, `st.dcmi`): the F2/F4
 # block of RM0090 S15 and, with `variant = "f7"`, the F7/H7 one of
@@ -2464,7 +2469,7 @@ dev-stm32-sdio = ["dev-sd-card"]
 # (`dev-stm32-dma`, not implied: the CPU path works without one). Written from
 # ST RM0090, RM0385 and RM0433; no emulator source was consulted (ROADMAP.md
 # S1). `no_std + alloc`, no `unsafe`, no dependencies.
-dev-stm32-dcmi = ["dev-stm32", "dev-camera"]
+dev-stm32-dcmi = ["dev-stm32", "dev-camera", "rsemu-dev-stm32/dev-stm32-dcmi"]
 
 # Serial NOR flash (src/dev/flash/spinor.rs): a Winbond **W25Q**-class SPI part
 # -- the chip on the back of nearly every board with an SoC on the front. The
@@ -2488,7 +2493,7 @@ dev-stm32-dcmi = ["dev-stm32", "dev-camera"]
 # into the part can be backed by a host file (`--drive firmware=flash.bin`)
 # and `Device::flush` writes it back at the end of a run. That feature is
 # empty -- no dependency, one `no_std` module.
-dev-flash-spinor = ["bus-spi", "dev-medium", "rsemu-dev-storage/dev-flash-spinor"]
+dev-flash-spinor = ["bus-spi", "dev-medium", "rsemu-dev-storage/dev-flash-spinor", "rsemu-dev-stm32?/dev-flash-spinor"]
 # QSPI pseudo-static RAM (src/dev/psram.rs): an AP Memory **APS6404L**-class
 # part -- the two to eight megabytes of RAM a microcontroller board hangs off
 # its OCTOSPI when the die's own SRAM runs out. Read (03h), fast read (0Bh),
@@ -2502,7 +2507,7 @@ dev-flash-spinor = ["bus-spi", "dev-medium", "rsemu-dev-storage/dev-flash-spinor
 # time the chip select may stay low before the array goes unrefreshed -- as a
 # cycle budget the part checks and reports. Written from the APS6404L
 # datasheet. Needs `bus-spi`.
-dev-psram-qspi = ["bus-spi", "rsemu-dev-storage/dev-psram-qspi"]
+dev-psram-qspi = ["bus-spi", "rsemu-dev-storage/dev-psram-qspi", "rsemu-dev-stm32?/dev-psram-qspi"]
 # The I2C bus (src/bus/i2c): the fabric, in both modelling styles that
 # docs/buses/low-speed.md asks to be deliberate rather than accidental.
 # `transactional` hands a bus event to the slave in one call; `wired` makes SCL
@@ -2545,7 +2550,7 @@ bus-uart = ["rsemu-bus/bus-uart"]
 # internally self-timed write cycle that makes acknowledge polling work, and the
 # WP pin sampled at the STOP condition. Written from Atmel-8871F, cited by
 # section. Needs `bus-i2c`.
-dev-at24c = ["bus-i2c", "rsemu-dev-secure/dev-at24c"]
+dev-at24c = ["bus-i2c", "rsemu-dev-secure/dev-at24c", "rsemu-dev-stm32?/dev-at24c"]
 
 # The ST ST25DV04K/16K/64K **dynamic NFC tag** (src/dev/st25dv): an EEPROM with
 # two faces. An I2C host reaches it on two device addresses -- 0x53 for user
@@ -2599,7 +2604,7 @@ dev-st25r3916 = ["bus-i2c", "rsemu-dev-secure/dev-st25r3916"]
 # the same keys and hash the same. `dev-medium` because the part is EEPROM a
 # guest writes: `drive` names a host medium holding the zones and the
 # counters, read at construction and written back when a run ends.
-dev-atecc = ["bus-i2c", "bus-swi", "dev-medium", "dep:purecrypto", "rsemu-dev-secure/dev-atecc"]
+dev-atecc = ["bus-i2c", "bus-swi", "dev-medium", "dep:purecrypto", "rsemu-dev-secure/dev-atecc", "rsemu-dev-stm32?/dev-atecc"]
 
 # The Infineon OPTIGA Trust M (SLS32AIA) secure element
 # (src/dev/infineon/optiga/): the part Trezor's Safe 3, 5 and 7 pair their MCU
@@ -2674,7 +2679,7 @@ dev-st31 = ["cpu-arm-v6m", "bus-uart", "dep:purecrypto", "rsemu-dev-secure/dev-s
 # clock stretching, and the EV/ER interrupt outputs. Slave mode and SMBus are
 # deliberately absent and the module says so. Written from ST RM0090 Rev. 4
 # chapter 25, cited by section. Needs `bus-i2c` and `dev-stm32`.
-dev-stm32-i2c = ["dev-stm32", "bus-i2c"]
+dev-stm32-i2c = ["dev-stm32", "bus-i2c", "dep:rsemu-dev-stm32", "rsemu-dev-stm32/dev-stm32-i2c"]
 
 # The STM32 I2C peripheral, **v2** -- the completely different block an F0, F3,
 # F7, L0, L4, L5, G0, G4, H7, U5 or WB carries, with TIMINGR, ISR/ICR, PECR and
@@ -2690,7 +2695,7 @@ dev-stm32-i2c = ["dev-stm32", "bus-i2c"]
 # -- on the transactional link; the wired link needs a combined bit engine that
 # `bus::i2c` does not have yet, and the module says so. Written from ST RM0351
 # Rev. 9 chapter 39, cited by section. Needs `bus-i2c` and `dev-stm32`.
-dev-stm32-i2c-v2 = ["dev-stm32", "bus-i2c"]
+dev-stm32-i2c-v2 = ["dev-stm32", "bus-i2c", "dep:rsemu-dev-stm32", "rsemu-dev-stm32/dev-stm32-i2c-v2"]
 
 
 # The STM32 SPI master (src/dev/stm32/spi.rs): CR1/CR2, SR, DR, CRCPR and the
@@ -2708,7 +2713,7 @@ dev-stm32-i2c-v2 = ["dev-stm32", "bus-i2c"]
 # than a third value. Drives `dma-rx`/`dma-tx` request levels (`RXDMAEN` and
 # `RXNE`, `TXDMAEN` and `TXE`) for one of `st.dma`'s `req` inputs
 # (`dev-stm32-dma`, not implied). `no_std + alloc`, no dependencies.
-dev-stm32-spi = ["bus-spi"]
+dev-stm32-spi = ["bus-spi", "dep:rsemu-dev-stm32", "rsemu-dev-stm32/dev-stm32-spi"]
 
 # The STM32H7 SPI (src/dev/stm32/spi_h7.rs, class `stm32.spi-h7`): RM0433 S50's
 # new IP, which shares nothing of `stm32.spi`'s register map -- CR1 with
@@ -2723,7 +2728,7 @@ dev-stm32-spi = ["bus-spi"]
 # RDIOM/RDIOP, AUTOCR, no I2S, and `fifo = 8` as the limited SPI3. Written from
 # ST RM0433, ST RM0456 and the CMSIS stm32h743xx.h/stm32u585xx.h (Apache-2.0).
 # `no_std + alloc`, no dependencies.
-dev-stm32-spi-h7 = ["bus-spi"]
+dev-stm32-spi-h7 = ["bus-spi", "dep:rsemu-dev-stm32", "rsemu-dev-stm32/dev-stm32-spi-h7"]
 
 # The OCTOSPI controller (src/dev/stm32/octospi.rs): the indirect mode, which
 # is another way to drive a serial flash, and the **memory-mapped** mode, which
@@ -2733,7 +2738,7 @@ dev-stm32-spi-h7 = ["bus-spi"]
 # Also the L4+'s OCTOSPI I/O manager (`st.octospim`, src/dev/stm32/octospim.rs),
 # the matrix that gives each controller a set of pins, from RM0432 §20.
 # `no_std + alloc`, no dependencies.
-dev-stm32-octospi = ["bus-spi"]
+dev-stm32-octospi = ["bus-spi", "dep:rsemu-dev-stm32", "rsemu-dev-stm32/dev-stm32-octospi"]
 
 # The QUADSPI controller of the STM32H742/743/753/750 (src/dev/stm32/quadspi.rs,
 # class `stm32.quadspi`): its single-register command (`CCR`), the 32-byte FIFO
@@ -2744,7 +2749,7 @@ dev-stm32-octospi = ["bus-spi"]
 # than an `stm32.octospi` variant because the register file is a different one
 # (the OCTOSPI is its successor). Written from ST RM0433 Rev 9 S23 and the
 # CMSIS stm32h743xx.h (Apache-2.0). `no_std + alloc`, no dependencies.
-dev-stm32-quadspi = ["bus-spi"]
+dev-stm32-quadspi = ["bus-spi", "dep:rsemu-dev-stm32", "rsemu-dev-stm32/dev-stm32-quadspi"]
 
 # The STM32 TIM timers (src/dev/stm32/tim.rs): one `st.tim` class covering the
 # basic (TIM6/TIM7), general-purpose (TIM2-TIM5) and advanced-control
@@ -2762,14 +2767,14 @@ dev-stm32-quadspi = ["bus-spi"]
 # repetition and the ARROK/CMPxOK/REPOK/DIEROK write-completion flags, worked
 # out from time rather than ticked (RM0456 §56). `no_std + alloc`, no
 # `unsafe`, no dependencies.
-dev-stm32-tim = []
+dev-stm32-tim = ["dep:rsemu-dev-stm32", "rsemu-dev-stm32/dev-stm32-tim"]
 
 # The `spi-flash` demo board (machines/spi-flash.machine plus the classes it
 # names): a hart, RAM, an STM32 SPI master and an OCTOSPI, and a W25Q-class
 # SPI-NOR part on the bus -- the smallest machine that exercises a serial flash
 # both ways, indirectly through a controller and by executing out of a
 # memory-mapped window. Adds no dependencies.
-machine-spi-flash = ["cpu-riscv", "dev-stm32-spi", "dev-stm32-octospi", "dev-flash-spinor"]
+machine-spi-flash = ["cpu-riscv", "dev-stm32-spi", "dev-stm32-octospi", "dev-flash-spinor", "dep:rsemu-dev-stm32", "rsemu-dev-stm32/machine-spi-flash"]
 
 # The RISC-V `virt` board as a machine (machines/riscv-virt.machine plus the
 # classes it names): the first machine rsemu can boot real system software on.
@@ -2884,7 +2889,7 @@ cpu-arm-v6m = ["cpu-arm-v7m", "rsemu-cpu-arm/cpu-arm-v6m"]
 # both want `jit` beside this feature, which builds the engine; the
 # interpreter is the default. Needs `cpu-arm-v7m` for the core and `ir` for
 # the block types. Adds no dependencies and is `no_std + alloc`.
-cpu-arm-v7m-lift = ["cpu-arm-v7m", "ir", "rsemu-cpu-arm/cpu-arm-v7m-lift"]
+cpu-arm-v7m-lift = ["cpu-arm-v7m", "ir", "rsemu-cpu-arm/cpu-arm-v7m-lift", "rsemu-dev-stm32?/cpu-arm-v7m-lift"]
 
 # STM32 peripherals (src/dev/stm32): a GPIO port and a USART, as separate
 # classes a `.machine` file places at the addresses its reference manual gives
@@ -2903,7 +2908,7 @@ cpu-arm-v7m-lift = ["cpu-arm-v7m", "ir", "rsemu-cpu-arm/cpu-arm-v7m-lift"]
 # and has no dependencies either. Likewise the other end of a `bus-uart` link
 # (`link = "..."`), a serial line to another device on the board such as a
 # barcode scanner module. `no_std + alloc`, no `unsafe`, no dependencies.
-dev-stm32 = ["bus-swi", "bus-uart"]
+dev-stm32 = ["bus-swi", "bus-uart", "dep:rsemu-dev-stm32", "rsemu-dev-stm32/dev-stm32"]
 
 # The STM32 DMA controllers (src/dev/stm32/dma.rs): one transfer engine behind
 # both of the family's register faces, chosen by a `variant` property. "stream"
@@ -2949,7 +2954,7 @@ dev-stm32 = ["bus-swi", "bus-uart"]
 # request, with packing, the mask write, the five per-channel flags and one
 # `irq`. Lazily advanced on its clock domain, a tick an item.
 # `no_std + alloc`, no `unsafe`, no dependencies.
-dev-stm32-dma = []
+dev-stm32-dma = ["dep:rsemu-dev-stm32", "rsemu-dev-stm32/dev-stm32-dma"]
 
 # The STM32 DMA2D, the Chrom-ART accelerator (src/dev/stm32/dma2d.rs), class
 # `st.dma2d`: the 2D blitter of the F427/437/429/439, the F7, H7 and U5. It
@@ -2988,7 +2993,7 @@ dev-stm32-dma = []
 # (RM0456 §45), storage only: the manual documents no register and no command,
 # so nothing it is given is drawn. `no_std + alloc`, no `unsafe`, no
 # dependencies.
-dev-stm32-dma2d = []
+dev-stm32-dma2d = ["dep:rsemu-dev-stm32", "rsemu-dev-stm32/dev-stm32-dma2d"]
 
 # The STM32 LTDC (src/dev/stm32/ltdc.rs), class `st.ltdc`: the LCD-TFT display
 # controller of the F429/F7/H7 (RM0433 S32, RM0090 S16). Two layers of guest
@@ -3004,7 +3009,7 @@ dev-stm32-dma2d = []
 # `err`) and the RCC gate pins. Written from ST RM0433 Rev 9 and CMSIS
 # `stm32h743xx.h` (Apache-2.0); no emulator, driver or HAL source was consulted
 # (ROADMAP.md S1). `no_std + alloc`, no `unsafe`, no dependencies.
-dev-stm32-ltdc = ["rsemu-dev-display/dev-stm32-ltdc"]
+dev-stm32-ltdc = ["rsemu-dev-display/dev-stm32-ltdc", "dep:rsemu-dev-stm32", "rsemu-dev-stm32/dev-stm32-ltdc"]
 
 # The STM32 DSI Host (src/dev/stm32/dsi.rs), class `st.dsi`: the MIPI DSI
 # controller and wrapper of the STM32F469/F479 (RM0386, DSI Host chapter), at
@@ -3022,7 +3027,7 @@ dev-stm32-ltdc = ["rsemu-dev-display/dev-stm32-ltdc"]
 # driver or HAL source was consulted (ROADMAP.md S1). `variant = "u5"` is the
 # STM32U59x/5Ax/5Fx/5Gx host (RM0456 §44): no regulator, its own `VR` and
 # D-PHY registers. `no_std + alloc`, no `unsafe`, no dependencies.
-dev-stm32-dsi = ["bus-dsi"]
+dev-stm32-dsi = ["bus-dsi", "dep:rsemu-dev-stm32", "rsemu-dev-stm32/dev-stm32-dsi"]
 
 # The STM32 DMAMUX (src/dev/stm32/dmamux.rs), class `st.dmamux`: the request
 # multiplexer that the L4+/G0/G4/WB/H7/L5/U5 put between their peripherals and
@@ -3050,7 +3055,7 @@ dev-stm32-dsi = ["bus-dsi"]
 # families -- note that **RM0351 has no DMAMUX at all** and routes with
 # DMA_CSELR instead. No emulator source was consulted (ROADMAP.md §1).
 # `no_std + alloc`, no `unsafe`, no dependencies.
-dev-stm32-dmamux = []
+dev-stm32-dmamux = ["dep:rsemu-dev-stm32", "rsemu-dev-stm32/dev-stm32-dmamux"]
 # The STM32 external interrupt controller and its pin multiplexer
 # (src/dev/stm32/exti.rs, src/dev/stm32/syscfg.rs): two classes, `st.exti` and
 # `st.syscfg`. Together they are the path from *a GPIO pin moved* to *the NVIC
@@ -3085,7 +3090,7 @@ dev-stm32-dmamux = []
 # RM0351 S9 and S13, ST RM0456 S15 and S22 and ST RM0434 S16 with the ST CMSIS
 # stm32u585xx.h and stm32wb55xx.h offsets (Apache-2.0); no emulator source was
 # consulted (ROADMAP.md S1). `no_std + alloc`, no `unsafe`, no dependencies.
-dev-stm32-exti = []
+dev-stm32-exti = ["dep:rsemu-dev-stm32", "rsemu-dev-stm32/dev-stm32-exti"]
 
 # The STM32L0/L4/L4+ Firewall (src/dev/stm32/firewall.rs): one class,
 # `st.firewall`, and the only peripheral in this tree whose answer to an
@@ -3107,7 +3112,7 @@ dev-stm32-exti = []
 # S4 and S9.2.2 and ST RM0432 S4, with the register offsets cross-checked
 # against ST's own CMSIS FIREWALL_TypeDef; no emulator source was consulted
 # (ROADMAP.md S1). `no_std + alloc`, no `unsafe`, no dependencies.
-dev-stm32-firewall = []
+dev-stm32-firewall = ["dep:rsemu-dev-stm32", "rsemu-dev-stm32/dev-stm32-firewall"]
 
 # The STM32U5 global TrustZone controller (src/dev/stm32/gtzc.rs), class
 # `st.gtzc`, both instances by `variant`: the TZSC's secure and privilege
@@ -3121,7 +3126,7 @@ dev-stm32-firewall = []
 # ST RM0456 Rev 7 S2.2, S3.5 and S5 and CMSIS `stm32u585xx.h` (Apache-2.0); no
 # emulator, HAL or TF-M source was consulted (ROADMAP.md S1). `no_std + alloc`,
 # no `unsafe`, no dependencies.
-dev-stm32-gtzc = []
+dev-stm32-gtzc = ["dep:rsemu-dev-stm32", "rsemu-dev-stm32/dev-stm32-gtzc"]
 
 # The STM32U5 general-purpose DMA controller (src/dev/stm32/gpdma.rs), class
 # `st.gpdma`: GPDMA1's sixteen channels, programmed directly or by a linked
@@ -3135,7 +3140,7 @@ dev-stm32-gtzc = []
 # RM0456 Rev 7 S17 and CMSIS `stm32u585xx.h` (Apache-2.0); no emulator, HAL or
 # LL source was consulted (ROADMAP.md S1). `no_std + alloc`, no `unsafe`, no
 # dependencies.
-dev-stm32-gpdma = ["dev-stm32"]
+dev-stm32-gpdma = ["dev-stm32", "dep:rsemu-dev-stm32", "rsemu-dev-stm32/dev-stm32-gpdma"]
 
 # The two STM32 watchdogs (src/dev/stm32/iwdg.rs, src/dev/stm32/wwdg.rs): two
 # classes, `st.iwdg` and `st.wwdg`. Both **reset the machine**, which is the
@@ -3154,7 +3159,7 @@ dev-stm32-gpdma = ["dev-stm32"]
 # that pin. Written from ST RM0090 S20 and S21 and ST RM0351 S35 and S36; no
 # emulator source was consulted (ROADMAP.md S1). `no_std + alloc`, no
 # `unsafe`, no dependencies.
-dev-stm32-wdg = []
+dev-stm32-wdg = ["dep:rsemu-dev-stm32", "rsemu-dev-stm32/dev-stm32-wdg"]
 
 # The STM32 debug support block (src/dev/stm32/dbgmcu.rs): one class,
 # `st.dbgmcu`, at 0xE0042000. Four registers -- IDCODE, CR, APB1_FZ and
@@ -3171,7 +3176,7 @@ dev-stm32-wdg = []
 # S38.16.2-4 for the rest) and ARM DDI 0403 B3.1 for why 0xE0042000 is
 # vendor space at all; no emulator source was consulted (ROADMAP.md S1).
 # `no_std + alloc`, no `unsafe`, no dependencies.
-dev-stm32-dbgmcu = []
+dev-stm32-dbgmcu = ["dep:rsemu-dev-stm32", "rsemu-dev-stm32/dev-stm32-dbgmcu"]
 
 # The STM32 CRC calculation unit (src/dev/stm32/crc.rs): one class, `st.crc`,
 # in the two shapes the family has. Every STM32 carries one at 0x40023000 and
@@ -3188,7 +3193,7 @@ dev-stm32-dbgmcu = []
 # rather than lifted from an implementation. Written from ST RM0090 S4.4 and
 # ST RM0351 S14; no emulator source was consulted (ROADMAP.md S1).
 # `no_std + alloc`, no `unsafe`, no dependencies.
-dev-stm32-crc = []
+dev-stm32-crc = ["dep:rsemu-dev-stm32", "rsemu-dev-stm32/dev-stm32-crc"]
 
 # The STM32 flexible memory controller (src/dev/stm32/fmc.rs): one class,
 # `st.fmc`, the FMC ("FSMC") an STM32 drives static memories and parallel
@@ -3222,7 +3227,7 @@ dev-stm32-crc = []
 # (Apache-2.0); no
 # emulator source was consulted (ROADMAP.md S1). `no_std + alloc`, no
 # `unsafe`, no dependencies.
-dev-stm32-fmc = []
+dev-stm32-fmc = ["dep:rsemu-dev-stm32", "rsemu-dev-stm32/dev-stm32-fmc"]
 
 # The STM32 USB full-speed device peripheral (src/dev/stm32/usbfs.rs): one
 # class, `st.usbfs`, the USB_FS block the F0x2/F1/F3/L0 carry — eight endpoint
@@ -3233,7 +3238,7 @@ dev-stm32-fmc = []
 # computed ISTR CTR/DIR/EP_ID, a clock gate and a level interrupt. Written from
 # ST RM0091 S30; no emulator source was consulted (ROADMAP.md S1). Needs
 # `bus-usb`. `no_std + alloc`, no `unsafe`, no dependencies beyond the bus.
-dev-stm32-usbfs = ["bus-usb"]
+dev-stm32-usbfs = ["bus-usb", "dep:rsemu-dev-stm32", "rsemu-dev-stm32/dev-stm32-usbfs"]
 
 # The STM32 HASH processor (src/dev/stm32/hash.rs): one class, `st.hash`, the
 # block that hashes a 512-bit message block without the core touching a rotate.
@@ -3260,7 +3265,7 @@ dev-stm32-usbfs = ["bus-usb"]
 # machines/tests/stm32f4-hash.machine is where tests/stm32_hash.rs runs it --
 # including the proof that it shares vector 80 with the RNG. No emulator source
 # was consulted (ROADMAP.md S1). `no_std + alloc`, no `unsafe`, no dependencies.
-dev-stm32-hash = []
+dev-stm32-hash = ["dep:rsemu-dev-stm32", "rsemu-dev-stm32/dev-stm32-hash"]
 
 # The STM32 CRYP cryptographic processor (src/dev/stm32/cryp.rs): one class,
 # `st.cryp`, the AES/DES/TDES engine of the STM32H753 that Foundation
@@ -3279,7 +3284,7 @@ dev-stm32-hash = []
 # DES ones). No emulator, HAL or driver source was consulted (ROADMAP.md S1).
 # `no_std + alloc`, no `unsafe`. Pulls `purecrypto` -- permitted -- for the AES
 # and DES block primitives; the chaining is the peripheral's and lives here.
-dev-stm32-cryp = ["dep:purecrypto"]
+dev-stm32-cryp = ["dep:purecrypto", "dep:rsemu-dev-stm32", "rsemu-dev-stm32/dev-stm32-cryp"]
 
 # The STM32U5 secure AES coprocessor (src/dev/stm32/saes.rs): one class,
 # `st.saes`, which Trezor's Safe 5 firmware polls for CCF. AES-128/256 in ECB
@@ -3296,7 +3301,7 @@ dev-stm32-cryp = ["dep:purecrypto"]
 # stm32u585xx.h (Apache-2.0), tested against FIPS 197 and SP 800-38A. No
 # emulator, HAL or TF-M source was consulted (ROADMAP.md S1). `no_std +
 # alloc`, no `unsafe`. Pulls `purecrypto` -- permitted -- for AES and SHA-256.
-dev-stm32-saes = ["dep:purecrypto"]
+dev-stm32-saes = ["dep:purecrypto", "dep:rsemu-dev-stm32", "rsemu-dev-stm32/dev-stm32-saes"]
 
 # The STM32L4/L4+ AES hardware accelerator (src/dev/stm32/aes.rs): one class,
 # `st.aes`, the block at 0x50060000 on an STM32L4R/L4S that a Coldcard Mk4's
@@ -3310,7 +3315,7 @@ dev-stm32-saes = ["dep:purecrypto"]
 # 800-38A/C/D. No emulator, HAL or driver source was consulted (ROADMAP.md
 # S1). `no_std + alloc`, no `unsafe`. Pulls `purecrypto` -- permitted -- for
 # the AES block; the chaining is the peripheral's and lives here.
-dev-stm32-aes = ["dep:purecrypto"]
+dev-stm32-aes = ["dep:purecrypto", "dep:rsemu-dev-stm32", "rsemu-dev-stm32/dev-stm32-aes"]
 
 # The STM32U5 public key accelerator (src/dev/stm32/pka.rs): one class,
 # `st.pka`, CR/SR/CLRFR and the 5336-byte PKA RAM at +0x400, with every
@@ -3328,7 +3333,7 @@ dev-stm32-aes = ["dep:purecrypto"]
 # P-256 vectors. No emulator, HAL or driver source was consulted (ROADMAP.md
 # S1). `no_std + alloc`, no `unsafe`. Pulls `purecrypto` -- permitted -- with
 # its `alloc` feature, for the `bignum` multi-precision arithmetic.
-dev-stm32-pka = ["dep:purecrypto", "purecrypto/alloc"]
+dev-stm32-pka = ["dep:purecrypto", "purecrypto/alloc", "dep:rsemu-dev-stm32", "rsemu-dev-stm32/dev-stm32-pka"]
 
 # The STM32 embedded flash interface (src/dev/stm32/flash.rs): the controller
 # at 0x4002_3C00 on an F4 and 0x4002_2000 on an L4, and **the array behind
@@ -3359,7 +3364,7 @@ dev-stm32-pka = ["dep:purecrypto", "purecrypto/alloc"]
 # ST RM0090 §3, ST RM0351 §3, ST RM0456 §7 and ST RM0434 §3 with the ST CMSIS
 # stm32u585xx.h and stm32wb55xx.h offsets (Apache-2.0); no emulator source was
 # consulted (ROADMAP.md §1). `no_std + alloc`, no `unsafe`, no dependencies.
-dev-stm32-flash = []
+dev-stm32-flash = ["dep:rsemu-dev-stm32", "rsemu-dev-stm32/dev-stm32-flash"]
 
 # The STM32 system-memory bootloader over I2C (src/dev/stm32/sysboot.rs, class
 # `st.sysboot`), as a behavioural model of what ST's ROM does -- no ROM image.
@@ -3376,7 +3381,7 @@ dev-stm32-flash = []
 # does. Written from ST AN4221, AN2606 and RM0490; no ROM, driver or emulator
 # source was consulted (ROADMAP.md §1). `no_std + alloc`, no `unsafe`, no
 # dependencies.
-dev-stm32-sysboot = ["dev-stm32-flash", "bus-i2c"]
+dev-stm32-sysboot = ["dev-stm32-flash", "bus-i2c", "rsemu-dev-stm32/dev-stm32-sysboot"]
 
 # The STM32H7 embedded flash interface (src/dev/stm32/flash_h7.rs, class
 # `st.flash-h7`): RM0433 §4's controller for the H742/743/750/753, a class of
@@ -3394,7 +3399,7 @@ dev-stm32-sysboot = ["dev-stm32-flash", "bus-i2c"]
 # and OPTSR's BCM4/BCM7 and D2 options, with Table 20's factory values and a
 # `boot-cm4` property for a part whose M4 is held. No emulator source was
 # consulted (ROADMAP.md §1). `no_std + alloc`, no `unsafe`, no dependencies.
-dev-stm32-flash-h7 = []
+dev-stm32-flash-h7 = ["dep:rsemu-dev-stm32", "rsemu-dev-stm32/dev-stm32-flash-h7"]
 
 # The STM32F0 embedded flash interface (src/dev/stm32/flash_f0.rs, class
 # `st.flash-f0`): RM0091 §3's controller, a class of its own because it is the
@@ -3405,7 +3410,7 @@ dev-stm32-flash-h7 = []
 # The array is a store on its read side, as `st.flash`'s is. Written from ST
 # RM0091 Rev 10 §3; no emulator source was consulted (ROADMAP.md §1).
 # `no_std + alloc`, no `unsafe`, no dependencies.
-dev-stm32-flash-f0 = []
+dev-stm32-flash-f0 = ["dep:rsemu-dev-stm32", "rsemu-dev-stm32/dev-stm32-flash-f0"]
 # The STM32 real-time clock (src/dev/stm32/rtc.rs): one class, `st.rtc`, and
 # the only peripheral on the die that keeps its state across a system reset --
 # which is why firmware parks a reset reason in one of the thirty-two `BKPxR`
@@ -3432,7 +3437,7 @@ dev-stm32-flash-f0 = []
 # and the APB clock gate. Written from ST RM0351 §37, ST RM0090 §26 and ST
 # RM0456 §63; no emulator source was consulted (ROADMAP.md §1). `no_std +
 # alloc`, no `unsafe`, no dependencies.
-dev-stm32-rtc = []
+dev-stm32-rtc = ["dep:rsemu-dev-stm32", "rsemu-dev-stm32/dev-stm32-rtc"]
 
 # The STM32U5 tamper and backup registers (src/dev/stm32/tamp.rs): one class,
 # `st.tamp`, which on a U5 holds what the RTC used to -- thirty-two backup
@@ -3447,7 +3452,7 @@ dev-stm32-rtc = []
 # S64 and CMSIS stm32u585xx.h (Apache-2.0); no emulator, HAL or TF-M source
 # was consulted (ROADMAP.md S1). `no_std + alloc`, no `unsafe`, no
 # dependencies.
-dev-stm32-tamp = []
+dev-stm32-tamp = ["dep:rsemu-dev-stm32", "rsemu-dev-stm32/dev-stm32-tamp"]
 # The STM32 reset and clock controller (src/dev/stm32/rcc.rs): the chip every
 # vendor startup sequence talks to first, and the one a board cannot fake with
 # RAM. `SystemInit` sets CR.HSEON and spins on HSERDY, sets PLLON and spins on
@@ -3469,7 +3474,7 @@ dev-stm32-tamp = []
 # `cores = 2` for the dual-core H747/H757 as its M7 sees it (RM0399 §9: GCR,
 # the M4's RCC_C2_ gate bank, its reset flags). `no_std + alloc`, no
 # `unsafe`, no dependencies.
-dev-stm32-rcc = []
+dev-stm32-rcc = ["dep:rsemu-dev-stm32", "rsemu-dev-stm32/dev-stm32-rcc"]
 
 # The STM32F0 reset and clock controller (src/dev/stm32/rcc_f0.rs, class
 # `st.rcc-f0`): RM0091 §6's register file, which is none of `st.rcc`'s layouts
@@ -3480,7 +3485,7 @@ dev-stm32-rcc = []
 # reset flags. Oscillators are ready the moment they are on. Written from ST
 # RM0091 Rev 10 §6; no emulator source was consulted (ROADMAP.md §1).
 # `no_std + alloc`, no `unsafe`, no dependencies.
-dev-stm32-rcc-f0 = []
+dev-stm32-rcc-f0 = ["dep:rsemu-dev-stm32", "rsemu-dev-stm32/dev-stm32-rcc-f0"]
 
 # The STM32 power controller (src/dev/stm32/pwr.rs): DBP, which is what opens
 # the RCC's backup domain and reaches it as a wire rather than a handle because
@@ -3498,7 +3503,7 @@ dev-stm32-rcc-f0 = []
 # `smps = true` for the dual-core H747/H757's (RM0399 §7): the SMPS step-down
 # converter's configurations of Table 33, SDEXTRDY and CPU2CR.
 # `no_std + alloc`, no `unsafe`, no dependencies.
-dev-stm32-pwr = []
+dev-stm32-pwr = ["dep:rsemu-dev-stm32", "rsemu-dev-stm32/dev-stm32-pwr"]
 
 # The STM32U5 ICACHE and DCACHE control blocks (src/dev/stm32/icache.rs): one
 # class, `st.icache`, with `variant = "icache"` or `"dcache"`. No line is ever
@@ -3514,7 +3519,7 @@ dev-stm32-pwr = []
 # it is linked to (RM0456 §6). From RM0456 and ST's Apache-2.0 CMSIS
 # `stm32u585xx.h`/`stm32u5g9xx.h`. `no_std + alloc`, no `unsafe`, no
 # dependencies.
-dev-stm32-icache = []
+dev-stm32-icache = ["dep:rsemu-dev-stm32", "rsemu-dev-stm32/dev-stm32-icache"]
 
 # The STM32 random number generator (src/dev/stm32/rng.rs): one class, `st.rng`,
 # three registers -- CR, SR, DR -- and the determinism problem behind them.
@@ -3536,7 +3541,7 @@ dev-stm32-icache = []
 # virtual time and no host time. Written from ST RM0090 S24 and ST RM0351 S26;
 # no emulator source was consulted (ROADMAP.md S1). `no_std + alloc`, no
 # `unsafe`, no dependencies.
-dev-stm32-rng = []
+dev-stm32-rng = ["dep:rsemu-dev-stm32", "rsemu-dev-stm32/dev-stm32-rng"]
 
 # The STM32WB inter-processor communication controller (src/dev/stm32/ipcc.rs):
 # one class, `st.ipcc`, the doorbells between the WB's application Cortex-M4
@@ -3551,7 +3556,7 @@ dev-stm32-rng = []
 # chapter, ST CMSIS stm32wb55xx.h and ST STM32WB55_CM4.svd (both Apache-2.0);
 # no emulator source was consulted (ROADMAP.md S1). `no_std + alloc`, no
 # `unsafe`, no dependencies.
-dev-stm32-ipcc = []
+dev-stm32-ipcc = ["dep:rsemu-dev-stm32", "rsemu-dev-stm32/dev-stm32-ipcc"]
 
 # The STM32WB and STM32H7 hardware semaphore (src/dev/stm32/hsem.rs): one
 # class, `st.hsem`, thirty-two locks the WB's two cores share -- or, with
@@ -3568,7 +3573,7 @@ dev-stm32-ipcc = []
 # ST RM0434's HSEM chapter, ST CMSIS stm32wb55xx.h and ST STM32WB55_CM4.svd
 # (both Apache-2.0); no emulator source was consulted (ROADMAP.md S1).
 # `no_std + alloc`, no `unsafe`, no dependencies.
-dev-stm32-hsem = []
+dev-stm32-hsem = ["dep:rsemu-dev-stm32", "rsemu-dev-stm32/dev-stm32-hsem"]
 
 # The STM32 clock recovery system (src/dev/stm32/crs.rs): one class, `st.crs`,
 # the block that trims HSI48 against the USB start of frame so a crystal-less
@@ -3582,7 +3587,7 @@ dev-stm32-hsem = []
 # ESYNCF and SYNCOKF, with no captured error. Written from ST RM0434's CRS
 # chapter; no emulator source was consulted (ROADMAP.md S1). `no_std + alloc`,
 # no `unsafe`, no dependencies.
-dev-stm32-crs = []
+dev-stm32-crs = ["dep:rsemu-dev-stm32", "rsemu-dev-stm32/dev-stm32-crs"]
 
 # The STM32L4 analog-to-digital converters (src/dev/stm32/adc.rs): one class,
 # `st.adc`, the kilobyte that holds ADC1, ADC2 and ADC3 and the registers they
@@ -3607,7 +3612,7 @@ dev-stm32-crs = []
 # object of its own. Written from ST RM0351's and RM0433's ADC chapters and ST
 # CMSIS stm32l476xx.h/stm32h743xx.h (Apache-2.0); no emulator source was
 # consulted (ROADMAP.md S1). `no_std + alloc`, no `unsafe`, no dependencies.
-dev-stm32-adc = []
+dev-stm32-adc = ["dep:rsemu-dev-stm32", "rsemu-dev-stm32/dev-stm32-adc"]
 
 # `st.tsc`, the touch sensing controller of the STM32L4, L4+ and WB (RM0351
 # S26, RM0432 S31, RM0434 S23): the charge-transfer acquisition engine. START
@@ -3625,7 +3630,7 @@ dev-stm32-adc = []
 # from ST RM0351 Rev 11 S26; ST's STMTouch library was not read and no
 # emulator source was consulted (ROADMAP.md S1). `no_std + alloc`, no
 # `unsafe`, no dependencies.
-dev-stm32-tsc = ["rsemu-dev-periph/dev-stm32-tsc"]
+dev-stm32-tsc = ["rsemu-dev-periph/dev-stm32-tsc", "dep:rsemu-dev-stm32", "rsemu-dev-stm32/dev-stm32-tsc"]
 
 # The STM32WB's second core, CPU2, as the firmware on it behaves
 # (src/dev/stm32/wb_cpu2.rs): one class, `st.wb-cpu2`. The real CPU2 runs ST's
@@ -3646,7 +3651,7 @@ dev-stm32-tsc = ["rsemu-dev-periph/dev-stm32-tsc"]
 # layouts; ST's SLA-licensed STM32_WPAN was not read and no emulator source was
 # consulted (ROADMAP.md S1). `no_std + alloc`, no `unsafe`; `purecrypto` for
 # the one AES block LE_Encrypt needs.
-dev-stm32-wb-cpu2 = ["dev-stm32-ipcc", "dep:purecrypto"]
+dev-stm32-wb-cpu2 = ["dev-stm32-ipcc", "dep:purecrypto", "dep:rsemu-dev-stm32", "rsemu-dev-stm32/dev-stm32-wb-cpu2"]
 
 # The STM32F407 as a machine (machines/stm32f407.machine plus the classes it
 # names): a Cortex-M4F at 168 MHz, 1 MiB of flash aliased at zero, the three
@@ -3708,6 +3713,7 @@ machine-stm32f407 = [
     # pins, two drivers apiece and a pull-up, which is what `{ pull = "up" }`
     # in the machine file selects.
     "dev-keypad-matrix",
+    "rsemu-dev-stm32/machine-stm32f407",
 ]
 
 # The STM32F427 board (machines/stm32f427.machine plus the classes it names):
@@ -3749,6 +3755,7 @@ machine-stm32f427 = [
     # The FMC, `variant = "f42x"`, and the panel on its first chip select.
     "dev-stm32-fmc",
     "dev-st77xx",
+    "rsemu-dev-stm32/machine-stm32f427",
 ]
 
 # The STM32F469 board (machines/stm32f469.machine plus the classes it names):
@@ -3768,6 +3775,7 @@ machine-stm32f469 = [
     # QUADSPI at 0xA0001000/0x90000000, and the board's 16 MiB NOR on it.
     "dev-stm32-quadspi",
     "dev-flash-spinor",
+    "rsemu-dev-stm32/machine-stm32f469",
 ]
 
 # The STM32U575 board (machines/stm32u575.machine plus the classes it names):
@@ -3818,6 +3826,7 @@ machine-stm32u575 = [
     # The clock recovery system at 0x40006000, `st.crs` with `variant = "u5"`,
     # trimming the HSI48 that USB runs from.
     "dev-stm32-crs",
+    "rsemu-dev-stm32/machine-stm32u575",
 ]
 
 # The STM32U585 board (machines/stm32u585.machine): the U575 with its crypto
@@ -3826,7 +3835,7 @@ machine-stm32u575 = [
 # TAMP) and the public key accelerator (PKA) are modelled; AES and OTFDEC are
 # not. Pulls `purecrypto` -- permitted -- through `dev-stm32-saes` and
 # `dev-stm32-pka`.
-machine-stm32u585 = ["machine-stm32u575", "dev-stm32-hash", "dev-stm32-saes", "dev-stm32-pka"]
+machine-stm32u585 = ["machine-stm32u575", "dev-stm32-hash", "dev-stm32-saes", "dev-stm32-pka", "rsemu-dev-stm32/machine-stm32u585"]
 
 # The STM32U585 with TrustZone enabled (machines/stm32u585-tz.machine, from
 # the same generator): the TZEN option bit set, so the Cortex-M33 has the
@@ -3836,7 +3845,7 @@ machine-stm32u585 = ["machine-stm32u575", "dev-stm32-hash", "dev-stm32-saes", "d
 # peripheral and SRAM block by security state and privilege; the flash
 # interface has its Secure register set and watermarks. What Trezor's
 # Safe 5 and Safe 3 rev. B run on. Adds no dependencies.
-machine-stm32u585-tz = ["machine-stm32u585", "dev-stm32-gtzc"]
+machine-stm32u585-tz = ["machine-stm32u585", "dev-stm32-gtzc", "rsemu-dev-stm32/machine-stm32u585-tz"]
 
 # The STM32U5G9 with TrustZone enabled (machines/stm32u5g9-tz.machine, from
 # the same generator): the larger U5 die the Trezor Safe 7's images name --
@@ -3845,7 +3854,7 @@ machine-stm32u585-tz = ["machine-stm32u585", "dev-stm32-gtzc"]
 # "u5"`), the GFXMMU's virtual buffers, the GPU2D's register block, the DMA2D,
 # the JPEG codec and DCACHE2, each behind GTZC1, and everything
 # `machine-stm32u585-tz` has. Adds no dependencies.
-machine-stm32u5g9-tz = ["machine-stm32u585-tz", "dev-stm32-ltdc", "dev-stm32-dsi"]
+machine-stm32u5g9-tz = ["machine-stm32u585-tz", "dev-stm32-ltdc", "dev-stm32-dsi", "rsemu-dev-stm32/machine-stm32u5g9-tz"]
 
 # The STM32WB55 board (machines/stm32wb55.machine, generated with its WB35
 # sibling by scripts/gen-stm32wb-machines.py): an STM32WB55RG as on ST's
@@ -3884,12 +3893,13 @@ machine-stm32wb55 = [
     # The touch sensing controller (seven groups on this part), on host
     # electrodes.
     "dev-stm32-tsc",
+    "rsemu-dev-stm32/machine-stm32wb55",
 ]
 
 # The STM32WB35 board (machines/stm32wb35.machine): an STM32WB35CE -- the WB55
 # with 512 KiB of flash, 32 KiB of SRAM1, and no GPIOD, LCD, SPI2 or TSC. The
 # same classes as the WB55, so it is that feature under a second name.
-machine-stm32wb35 = ["machine-stm32wb55"]
+machine-stm32wb35 = ["machine-stm32wb55", "rsemu-dev-stm32/machine-stm32wb35"]
 
 # The nRF52832 board (machines/nrf52832.machine plus the classes it names): a
 # Nordic nRF52832-QFAA as on the nRF52 DK -- a Cortex-M4F at 64 MHz, 512 KiB
@@ -3972,6 +3982,7 @@ machine-stm32l476 = [
     # The touch sensing controller, on host electrodes (`tsc-keys` lays a
     # keypad over them).
     "dev-stm32-tsc",
+    "rsemu-dev-stm32/machine-stm32l476",
 ]
 
 # The STM32C011 board (machines/stm32c011.machine, and the same chip as a
@@ -4002,6 +4013,7 @@ machine-stm32c011 = [
     "dev-stm32-spi",
     # The ST system bootloader on I2C1, which a blank part boots into.
     "dev-stm32-sysboot",
+    "rsemu-dev-stm32/machine-stm32c011",
 ]
 
 # The ST31H320 board (machines/st31h320.machine): the secure MCU on its own,
@@ -4036,6 +4048,7 @@ machine-stm32f042 = [
     "dev-stm32-spi",
     "dev-stm32-usbfs",
     "dev-stm32-crs",
+    "rsemu-dev-stm32/machine-stm32f042",
 ]
 
 # The STM32F205 board (machines/stm32f205.machine): an STM32F205RE -- the F4's
@@ -4074,6 +4087,7 @@ machine-stm32f205 = [
     # It brings `bus-usb`; the device half is on the named bus `usb` once
     # firmware connects it.
     "dev-usb-dwc2",
+    "rsemu-dev-stm32/machine-stm32f205",
 ]
 
 # The STM32L496 board (machines/stm32l496.machine, generated with the L476 by
@@ -4085,7 +4099,7 @@ machine-stm32f205 = [
 # call gate and protected segments are enforced (a violation is a system reset
 # with `RCC_CSR.FWRSTF`). The L476's classes plus `dev-stm32-firewall` and
 # the CRS (`dev-stm32-crs`); adds no dependencies.
-machine-stm32l496 = ["machine-stm32l476", "dev-stm32-firewall", "dev-stm32-crs"]
+machine-stm32l496 = ["machine-stm32l476", "dev-stm32-firewall", "dev-stm32-crs", "rsemu-dev-stm32/machine-stm32l496"]
 
 # The STM32H743 board (machines/stm32h743.machine): an STM32H743ZI as on ST's
 # NUCLEO-H743ZI2 -- a Cortex-M7 with its 16 KiB instruction and data caches,
@@ -4147,6 +4161,7 @@ machine-stm32h743 = [
     "dev-stm32-adc",
     # USB OTG1 and OTG2, `usb.dwc2`'s `h7` variant.
     "dev-usb-dwc2",
+    "rsemu-dev-stm32/machine-stm32h743",
 ]
 
 # The STM32H753 board (machines/stm32h753.machine): an STM32H753VI, the part
@@ -4157,7 +4172,7 @@ machine-stm32h743 = [
 # Written from ST RM0433 (S35, S36), DS12117 and the CMSIS stm32h753xx.h
 # (Apache-2.0). Adds no dependencies beyond the already-permitted
 # `purecrypto` that `dev-stm32-cryp` brings.
-machine-stm32h753 = ["machine-stm32h743", "dev-stm32-cryp", "dev-stm32-hash"]
+machine-stm32h753 = ["machine-stm32h743", "dev-stm32-cryp", "dev-stm32-hash", "rsemu-dev-stm32/machine-stm32h753"]
 
 # The STM32H747 board (machines/stm32h747.machine): an STM32H747XI as on ST's
 # STM32H747I-DISCO, modelled from its Cortex-M7's side (RM0399) -- the H743
@@ -4185,6 +4200,7 @@ machine-stm32h747 = [
     "dev-emmc",
     # Stand-ins for its four THD89 secure elements, on I2C4.
     "dev-thd89",
+    "rsemu-dev-stm32/machine-stm32h747",
 ]
 
 # The STM32H757 board (machines/stm32h757.machine): the H747 board's part
@@ -4193,7 +4209,7 @@ machine-stm32h747 = [
 # from RM0399 Rev 5 and the CMSIS stm32h757xx.h (Apache-2.0). Adds no
 # dependencies beyond the already-permitted `purecrypto` that
 # `dev-stm32-cryp` brings.
-machine-stm32h757 = ["machine-stm32h747", "dev-stm32-cryp", "dev-stm32-hash"]
+machine-stm32h757 = ["machine-stm32h747", "dev-stm32-cryp", "dev-stm32-hash", "rsemu-dev-stm32/machine-stm32h757"]
 
 # The STM32L4S5 board (machines/stm32l4s5.machine, the third entry in
 # scripts/gen-stm32l4-machines.py): an STM32L4S5VI -- the STM32L4+ of RM0432,
@@ -4213,6 +4229,7 @@ machine-stm32l4s5 = [
     "dev-stm32-aes",
     "dev-stm32-octospi",
     "dev-psram-qspi",
+    "rsemu-dev-stm32/machine-stm32l4s5",
 ]
 
 # The Raspberry Pi RP2350's own blocks (src/dev/rp2): the `rp.*` classes --
