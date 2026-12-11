@@ -97,7 +97,7 @@ pub use rsemu_dev_amiga::amiga;
 
 #[cfg(feature = "dev-mac")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-mac")))]
-pub mod mac;
+pub use rsemu_dev_mac as mac;
 
 #[cfg(feature = "dev-apple1")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-apple1")))]
