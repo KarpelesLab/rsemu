@@ -190,6 +190,11 @@ rsemu-dev-stm32 = { version = "0.2", default-features = false, optional = true }
 # github.com/rsemu/rsemu-dev-rp2.
 rsemu-dev-rp2 = { version = "0.2", default-features = false, optional = true }
 
+# ESP32 and ESP32-S3 peripherals and boards for the rsemu emulator, which was
+# `crate::dev::esp32` here; the old paths re-export it. The code lives at
+# github.com/rsemu/rsemu-dev-esp32.
+rsemu-dev-esp32 = { version = "0.2", default-features = false, optional = true }
+
 # PNG and APNG encoding for `host::display::png`: headless frame capture for CI,
 # the docs' screenshots, and the frame-hash regression. First-party (Karpelès
 # Lab, MIT) and pure Rust; `default-features = false` drops `oxideav-core`, so
@@ -614,7 +619,7 @@ full = [
 
 # Pulls in `std`. Without it the crate is `no_std + alloc`, which CI builds on
 # every commit — the emulation core must never depend on `std` (ROADMAP.md §0).
-std = ["rsemu-core/std", "rsemu-float?/std", "rsemu-ir?/std", "rsemu-jit?/std", "rsemu-bus/std", "rsemu-cpu-mos6502?/std", "rsemu-cpu-w65c816?/std", "rsemu-cpu-z80?/std", "rsemu-cpu-sm83?/std", "rsemu-cpu-spc700?/std", "rsemu-cpu-mips?/std", "rsemu-cpu-sh4a?/std", "rsemu-cpu-xtensa?/std", "rsemu-cpu-m68k?/std", "rsemu-cpu-riscv?/std", "rsemu-cpu-x86?/std", "rsemu-cpu-arm/std", "rsemu-usermode?/std", "rsemu-fw-pcbios?/std", "rsemu-dev-storage/std", "rsemu-dev-platform/std", "rsemu-accel?/std", "rsemu-dev-display/std", "rsemu-dev-periph/std", "rsemu-dev-usb?/std", "rsemu-dev-secure/std", "rsemu-dev-stm32?/std", "rsemu-dev-rp2?/std"]
+std = ["rsemu-core/std", "rsemu-float?/std", "rsemu-ir?/std", "rsemu-jit?/std", "rsemu-bus/std", "rsemu-cpu-mos6502?/std", "rsemu-cpu-w65c816?/std", "rsemu-cpu-z80?/std", "rsemu-cpu-sm83?/std", "rsemu-cpu-spc700?/std", "rsemu-cpu-mips?/std", "rsemu-cpu-sh4a?/std", "rsemu-cpu-xtensa?/std", "rsemu-cpu-m68k?/std", "rsemu-cpu-riscv?/std", "rsemu-cpu-x86?/std", "rsemu-cpu-arm/std", "rsemu-usermode?/std", "rsemu-fw-pcbios?/std", "rsemu-dev-storage/std", "rsemu-dev-platform/std", "rsemu-accel?/std", "rsemu-dev-display/std", "rsemu-dev-periph/std", "rsemu-dev-usb?/std", "rsemu-dev-secure/std", "rsemu-dev-stm32?/std", "rsemu-dev-rp2?/std", "rsemu-dev-esp32?/std"]
 
 # Guest RAM read, written and cleared a machine word at a time
 # (src/core/space/store.rs): an aligned 2-, 4- or 8-byte access is one host
@@ -5398,7 +5403,7 @@ machine-mips-mini = ["cpu-mips", "rsemu-cpu-mips/machine-mips-mini"]
 # not a build flag. Ships a disassembler generated from the same instruction
 # table and the syscall/breakpoint/fault exit seam. Adds no dependencies and
 # is `no_std + alloc`.
-cpu-xtensa = ["float", "dep:rsemu-cpu-xtensa", "rsemu-cpu-xtensa/cpu-xtensa"]
+cpu-xtensa = ["float", "dep:rsemu-cpu-xtensa", "rsemu-cpu-xtensa/cpu-xtensa", "rsemu-dev-esp32?/cpu-xtensa"]
 
 # Espressif ESP32 and ESP32-S3 on-chip peripherals (src/dev/esp32), the SoCs
 # of the Blockstream Jade and Jade Plus: the interrupt matrix, the ESP32's
@@ -5418,7 +5423,7 @@ cpu-xtensa = ["float", "dep:rsemu-cpu-xtensa", "rsemu-cpu-xtensa/cpu-xtensa"]
 # from Espressif's ESP32 and ESP32-S3 Technical Reference Manuals and
 # ESP-IDF's Apache-2.0 register headers. `no_std + alloc`; pulls `purecrypto`
 # -- permitted -- for the AES cipher (and, in tests, the reference hashes).
-dev-esp32 = ["bus-spi", "bus-uart", "bus-i2c", "dev-flash-spinor", "dev-psram-qspi", "dev-camera", "dep:purecrypto"]
+dev-esp32 = ["bus-spi", "bus-uart", "bus-i2c", "dev-flash-spinor", "dev-psram-qspi", "dev-camera", "dep:purecrypto", "dep:rsemu-dev-esp32", "rsemu-dev-esp32/dev-esp32"]
 
 # The `esp32` board (machines/esp32.machine): an ESP32-D0WDQ6-V3, two Xtensa
 # LX6 cores at 240 MHz, 520 KiB of SRAM, 4 MiB of flash and 4 MiB of PSRAM
@@ -5427,7 +5432,7 @@ dev-esp32 = ["bus-spi", "bus-uart", "bus-i2c", "dev-flash-spinor", "dev-psram-qs
 # keypad.matrix the host presses). Boots an ESP-IDF flash through
 # its second-stage bootloader, or an app image directly, on a behavioural
 # model of the mask ROM. Adds no dependencies.
-machine-esp32 = ["cpu-xtensa", "dev-esp32", "dev-st77xx", "dev-axp192", "dev-keypad-matrix"]
+machine-esp32 = ["cpu-xtensa", "dev-esp32", "dev-st77xx", "dev-axp192", "dev-keypad-matrix", "rsemu-dev-esp32/machine-esp32"]
 
 # The `esp32s3` board (machines/esp32s3.machine): an ESP32-S3-PICO-1-N8R8, two
 # Xtensa LX7 cores at 240 MHz, 512 KiB of SRAM, 8 MiB of flash and 8 MiB of
@@ -5436,7 +5441,7 @@ machine-esp32 = ["cpu-xtensa", "dev-esp32", "dev-st77xx", "dev-axp192", "dev-key
 # (dwc2) and its three buttons (a keypad.matrix the host presses). Boots an ESP-IDF flash through its second-stage bootloader, or an
 # app image directly, on a behavioural model of the mask ROM. Adds no
 # dependencies.
-machine-esp32s3 = ["cpu-xtensa", "dev-esp32", "dev-st77xx", "dev-usb-dwc2", "dev-sgm7220", "dev-i2c-regfile", "dev-keypad-matrix"]
+machine-esp32s3 = ["cpu-xtensa", "dev-esp32", "dev-st77xx", "dev-usb-dwc2", "dev-sgm7220", "dev-i2c-regfile", "dev-keypad-matrix", "rsemu-dev-esp32/machine-esp32s3"]
 
 # The Renesas SH-4A core (src/cpu/sh4a): a 32-bit SuperH interpreter of the
 # PVR.VER = H'20 SH-4A in the SH-4A Software Manual -- every user and
