@@ -76,20 +76,20 @@ pub mod apple;
 pub use rsemu_dev_display as display;
 pub use rsemu_dev_periph as periph;
 pub use rsemu_dev_platform as platform;
-pub mod secure;
+pub use rsemu_dev_secure as secure;
 pub use rsemu_dev_storage as storage;
 
 #[cfg(any(feature = "dev-at24c", feature = "dev-atecc"))]
 #[cfg_attr(docsrs, doc(cfg(any(feature = "dev-at24c", feature = "dev-atecc"))))]
-pub mod atmel;
+pub use rsemu_dev_secure::atmel;
 
 #[cfg(feature = "dev-optiga")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-optiga")))]
-pub mod infineon;
+pub use rsemu_dev_secure::infineon;
 
 #[cfg(feature = "dev-tropic01")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-tropic01")))]
-pub mod tropic;
+pub use rsemu_dev_secure::tropic;
 
 #[cfg(feature = "dev-amiga")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-amiga")))]
@@ -252,19 +252,19 @@ pub use rsemu_dev_display::ultrachip;
 
 #[cfg(feature = "dev-st25dv")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-st25dv")))]
-pub mod st25dv;
+pub use rsemu_dev_secure::st25dv;
 
 #[cfg(feature = "dev-st25r3916")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-st25r3916")))]
-pub mod st25r3916;
+pub use rsemu_dev_secure::st25r3916;
 
 #[cfg(feature = "dev-ds28c36")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-ds28c36")))]
-pub mod ds28c36;
+pub use rsemu_dev_secure::ds28c36;
 
 #[cfg(feature = "dev-st31")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-st31")))]
-pub mod st31;
+pub use rsemu_dev_secure::st31;
 
 #[cfg(feature = "dev-sms")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-sms")))]
@@ -427,7 +427,7 @@ pub use rsemu_dev_periph::stc3115;
 
 #[cfg(feature = "dev-st21nfc")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-st21nfc")))]
-pub mod st21nfc;
+pub use rsemu_dev_secure::st21nfc;
 
 #[cfg(feature = "dev-pca9420")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-pca9420")))]
