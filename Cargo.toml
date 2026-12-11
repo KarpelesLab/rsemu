@@ -127,6 +127,11 @@ rsemu-cpu-m68k = { version = "0.2", default-features = false, optional = true }
 # github.com/rsemu/rsemu-cpu-riscv.
 rsemu-cpu-riscv = { version = "0.2", default-features = false, optional = true }
 
+# x86 (16/32/64-bit) CPU core for the rsemu emulator, which was
+# `crate::cpu::x86` here; the old paths re-export it. The code lives at
+# github.com/rsemu/rsemu-cpu-x86.
+rsemu-cpu-x86 = { version = "0.2", default-features = false, optional = true }
+
 # PNG and APNG encoding for `host::display::png`: headless frame capture for CI,
 # the docs' screenshots, and the frame-hash regression. First-party (Karpelès
 # Lab, MIT) and pure Rust; `default-features = false` drops `oxideav-core`, so
@@ -258,6 +263,9 @@ oscall = { version = "0.1", default-features = false, optional = true }
 # `core::trace::counting_exceptions`, which the CPU cores' unit tests here
 # still hold. Only the tests see it.
 rsemu-core = { version = "0.2", default-features = false, features = ["test-support"] }
+# `rsemu-cpu-x86`'s `testkit` (`test-support`), which the PC's APIC tests
+# still here boot their CPUs with.
+rsemu-cpu-x86 = { version = "0.2", default-features = false, features = ["test-support"] }
 
 [features]
 # The emulation core is always compiled and never feature-gated. Everything
@@ -555,7 +563,7 @@ full = [
 
 # Pulls in `std`. Without it the crate is `no_std + alloc`, which CI builds on
 # every commit — the emulation core must never depend on `std` (ROADMAP.md §0).
-std = ["rsemu-core/std", "rsemu-float?/std", "rsemu-ir?/std", "rsemu-jit?/std", "rsemu-bus/std", "rsemu-cpu-mos6502?/std", "rsemu-cpu-w65c816?/std", "rsemu-cpu-z80?/std", "rsemu-cpu-sm83?/std", "rsemu-cpu-spc700?/std", "rsemu-cpu-mips?/std", "rsemu-cpu-sh4a?/std", "rsemu-cpu-xtensa?/std", "rsemu-cpu-m68k?/std", "rsemu-cpu-riscv?/std"]
+std = ["rsemu-core/std", "rsemu-float?/std", "rsemu-ir?/std", "rsemu-jit?/std", "rsemu-bus/std", "rsemu-cpu-mos6502?/std", "rsemu-cpu-w65c816?/std", "rsemu-cpu-z80?/std", "rsemu-cpu-sm83?/std", "rsemu-cpu-spc700?/std", "rsemu-cpu-mips?/std", "rsemu-cpu-sh4a?/std", "rsemu-cpu-xtensa?/std", "rsemu-cpu-m68k?/std", "rsemu-cpu-riscv?/std", "rsemu-cpu-x86?/std"]
 
 # Guest RAM read, written and cleared a machine word at a time
 # (src/core/space/store.rs): an aligned 2-, 4- or 8-byte access is one host
@@ -656,7 +664,7 @@ monitor = ["std", "gdb"]
 # writes a *file* needs `std`, and that is `host::trace`, already inside
 # `host/`. Adds no dependency — the format is written by hand, in two columns,
 # for the same reason the CLI parses its own arguments.
-trace = ["rsemu-core/trace", "rsemu-cpu-mos6502?/trace", "rsemu-cpu-w65c816?/trace", "rsemu-cpu-z80?/trace", "rsemu-cpu-sm83?/trace", "rsemu-cpu-spc700?/trace", "rsemu-cpu-mips?/trace", "rsemu-cpu-sh4a?/trace", "rsemu-cpu-m68k?/trace", "rsemu-cpu-riscv?/trace"]
+trace = ["rsemu-core/trace", "rsemu-cpu-mos6502?/trace", "rsemu-cpu-w65c816?/trace", "rsemu-cpu-z80?/trace", "rsemu-cpu-sm83?/trace", "rsemu-cpu-spc700?/trace", "rsemu-cpu-mips?/trace", "rsemu-cpu-sh4a?/trace", "rsemu-cpu-m68k?/trace", "rsemu-cpu-riscv?/trace", "rsemu-cpu-x86?/trace"]
 
 # The test fixtures one family's tests borrow from another's
 # (`docs/split/design.md` §4): `core::trace::counting_exceptions`, which every
@@ -668,7 +676,7 @@ trace = ["rsemu-core/trace", "rsemu-cpu-mos6502?/trace", "rsemu-cpu-w65c816?/tra
 # tests reach them under `cfg(test)` anyway; once the families are crates,
 # a family enables this on its dependency's `[dev-dependencies]` entry. No
 # dependency, no `std`, nothing in a shipped build.
-test-support = ["rsemu-core/test-support"]
+test-support = ["rsemu-core/test-support", "rsemu-cpu-x86?/test-support"]
 
 # Headless capture in `host::display::png`: a scanout surface as a PNG, and a
 # sequence of them as an APNG. Adds `oxideav-png` (and, through it, `compcol`)
@@ -964,7 +972,7 @@ cpu-riscv-lift = ["cpu-riscv", "ir", "rsemu-cpu-riscv/cpu-riscv-lift"]
 # for the core and `ir` for the block types; `jit` adds the cached and chained
 # half of the differential harness. Adds no dependencies and is
 # `no_std + alloc`.
-cpu-x86-lift = ["cpu-x86", "ir"]
+cpu-x86-lift = ["cpu-x86", "ir", "rsemu-cpu-x86/cpu-x86-lift"]
 
 # The MOS 8520 CIA (src/dev/mos/cia.rs): the peripheral chip an Amiga has two
 # of, and the first Amiga part that needs none of the custom chipset to exist.
@@ -1480,7 +1488,7 @@ ir = ["dep:rsemu-ir", "rsemu-ir/ir"]
 # and therefore no `unsafe` and no `std`: it is `no_std + alloc` like the IR it
 # serves, so §11's bare-metal row gets the cache too. The `std` line moves in
 # the file that needs it, when one does. Needs `ir`; adds no dependencies.
-jit = ["ir", "dep:rsemu-jit", "rsemu-jit/jit", "rsemu-cpu-m68k?/jit", "rsemu-cpu-riscv?/jit"]
+jit = ["ir", "dep:rsemu-jit", "rsemu-jit/jit", "rsemu-cpu-m68k?/jit", "rsemu-cpu-riscv?/jit", "rsemu-cpu-x86?/jit"]
 
 # The x86-64 host code generator (src/jit/x86): ROADMAP.md §9's first backend,
 # and §9.1's fourth mechanism after the TLB, the block cache and SMC detection.
@@ -1505,7 +1513,7 @@ jit = ["ir", "dep:rsemu-jit", "rsemu-jit/jit", "rsemu-cpu-m68k?/jit", "rsemu-cpu
 # wasm has no writable-then-executable memory at all (§11.4), so the module is
 # absent there rather than present and refusing. Turning the feature on for a
 # wasm or macOS build is harmless.
-jit-x86 = ["jit", "std", "rsemu-jit/jit-x86", "rsemu-cpu-m68k?/jit-x86", "rsemu-cpu-riscv?/jit-x86"]
+jit-x86 = ["jit", "std", "rsemu-jit/jit-x86", "rsemu-cpu-m68k?/jit-x86", "rsemu-cpu-riscv?/jit-x86", "rsemu-cpu-x86?/jit-x86"]
 
 # The aarch64 host code generator (src/jit/arm64): ROADMAP.md §9's second
 # backend, and the reason `engine = "jit-host"` stops being a synonym for the
@@ -1541,7 +1549,7 @@ jit-x86 = ["jit", "std", "rsemu-jit/jit-x86", "rsemu-cpu-m68k?/jit-x86", "rsemu-
 # (Apple silicon), where the code buffer is a `MAP_JIT` mapping toggled by
 # `pthread_jit_write_protect_np` through libSystem — no crate, see CLAUDE.md's
 # `unsafe` section.
-jit-arm64 = ["jit", "std", "rsemu-jit/jit-arm64", "rsemu-cpu-m68k?/jit-arm64", "rsemu-cpu-riscv?/jit-arm64"]
+jit-arm64 = ["jit", "std", "rsemu-jit/jit-arm64", "rsemu-cpu-m68k?/jit-arm64", "rsemu-cpu-riscv?/jit-arm64", "rsemu-cpu-x86?/jit-arm64"]
 
 # The WebAssembly code generator (src/jit/wasm): ROADMAP.md §11.4, "The JIT
 # without `mmap`". wasm has no writable-then-executable memory, so an IR block
@@ -4511,7 +4519,7 @@ machine-sms = ["cpu-z80", "dev-sms"]
 # tables. Gated against SingleStepTests/8088 — a corpus captured from real
 # silicon — run both as an 8088 and as a 386. Adds no dependencies and is
 # `no_std + alloc`.
-cpu-x86 = ["float"]
+cpu-x86 = ["float", "dep:rsemu-cpu-x86", "rsemu-cpu-x86/cpu-x86"]
 
 # The chips an IBM PC/AT-class board is built from (src/dev/pc): two 8259A
 # interrupt controllers, an 8254 timer, an 8042 keyboard controller with the

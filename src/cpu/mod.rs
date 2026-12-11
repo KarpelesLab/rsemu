@@ -62,7 +62,7 @@ pub use rsemu_cpu_z80 as z80;
 
 #[cfg(feature = "cpu-x86")]
 #[cfg_attr(docsrs, doc(cfg(feature = "cpu-x86")))]
-pub mod x86;
+pub use rsemu_cpu_x86 as x86;
 
 #[cfg(feature = "cpu-sm83")]
 #[cfg_attr(docsrs, doc(cfg(feature = "cpu-sm83")))]
