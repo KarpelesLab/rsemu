@@ -256,6 +256,12 @@ rsemu-dev-snes = { version = "0.2", default-features = false, optional = true }
 # feature-gated here.
 rsemu-dev-apple = { version = "0.2", default-features = false }
 
+# Host frontends for the rsemu emulator: gdb stub, monitor, VNC, native window,
+# trace, PNG capture, media loaders, which was `crate::host::gdb` here; the old
+# paths re-export it. The code lives at github.com/rsemu/rsemu-host. Not
+# optional: the module was not feature-gated here.
+rsemu-host = { version = "0.2", default-features = false }
+
 # PNG and APNG encoding for `host::display::png`: headless frame capture for CI,
 # the docs' screenshots, and the frame-hash regression. First-party (Karpelès
 # Lab, MIT) and pure Rust; `default-features = false` drops `oxideav-core`, so
@@ -680,7 +686,7 @@ full = [
 
 # Pulls in `std`. Without it the crate is `no_std + alloc`, which CI builds on
 # every commit — the emulation core must never depend on `std` (ROADMAP.md §0).
-std = ["rsemu-core/std", "rsemu-float?/std", "rsemu-ir?/std", "rsemu-jit?/std", "rsemu-bus/std", "rsemu-cpu-mos6502?/std", "rsemu-cpu-w65c816?/std", "rsemu-cpu-z80?/std", "rsemu-cpu-sm83?/std", "rsemu-cpu-spc700?/std", "rsemu-cpu-mips?/std", "rsemu-cpu-sh4a?/std", "rsemu-cpu-xtensa?/std", "rsemu-cpu-m68k?/std", "rsemu-cpu-riscv?/std", "rsemu-cpu-x86?/std", "rsemu-cpu-arm/std", "rsemu-usermode?/std", "rsemu-fw-pcbios?/std", "rsemu-dev-storage/std", "rsemu-dev-platform/std", "rsemu-accel?/std", "rsemu-dev-display/std", "rsemu-dev-periph/std", "rsemu-dev-usb?/std", "rsemu-dev-secure/std", "rsemu-dev-stm32?/std", "rsemu-dev-rp2?/std", "rsemu-dev-esp32?/std", "rsemu-dev-k210?/std", "rsemu-dev-samd51?/std", "rsemu-dev-nrf52?/std", "rsemu-dev-bcm2835?/std", "rsemu-dev-rcar?/std", "rsemu-dev-pc?/std", "rsemu-dev-amiga?/std", "rsemu-dev-mac?/std", "rsemu-dev-gb?/std", "rsemu-dev-sms?/std", "rsemu-dev-snes?/std", "rsemu-dev-apple/std"]
+std = ["rsemu-core/std", "rsemu-float?/std", "rsemu-ir?/std", "rsemu-jit?/std", "rsemu-bus/std", "rsemu-cpu-mos6502?/std", "rsemu-cpu-w65c816?/std", "rsemu-cpu-z80?/std", "rsemu-cpu-sm83?/std", "rsemu-cpu-spc700?/std", "rsemu-cpu-mips?/std", "rsemu-cpu-sh4a?/std", "rsemu-cpu-xtensa?/std", "rsemu-cpu-m68k?/std", "rsemu-cpu-riscv?/std", "rsemu-cpu-x86?/std", "rsemu-cpu-arm/std", "rsemu-usermode?/std", "rsemu-fw-pcbios?/std", "rsemu-dev-storage/std", "rsemu-dev-platform/std", "rsemu-accel?/std", "rsemu-dev-display/std", "rsemu-dev-periph/std", "rsemu-dev-usb?/std", "rsemu-dev-secure/std", "rsemu-dev-stm32?/std", "rsemu-dev-rp2?/std", "rsemu-dev-esp32?/std", "rsemu-dev-k210?/std", "rsemu-dev-samd51?/std", "rsemu-dev-nrf52?/std", "rsemu-dev-bcm2835?/std", "rsemu-dev-rcar?/std", "rsemu-dev-pc?/std", "rsemu-dev-amiga?/std", "rsemu-dev-mac?/std", "rsemu-dev-gb?/std", "rsemu-dev-sms?/std", "rsemu-dev-snes?/std", "rsemu-dev-apple/std", "rsemu-host/std"]
 
 # Guest RAM read, written and cleared a machine word at a time
 # (src/core/space/store.rs): an aligned 2-, 4- or 8-byte access is one host
@@ -717,7 +723,7 @@ ffi = ["std"]
 # core's register map, which is what lets gdb debug an architecture it was never
 # compiled to know about. Hand-rolled TCP and packet parsing on `std::net`; no
 # external crates. Needs `std`, and a CPU feature to have anything to debug.
-gdb = ["std"]
+gdb = ["std", "rsemu-host/gdb"]
 
 # The VNC server (src/host/vnc): the RFB protocol over TCP — the handshake, the
 # pixel-format negotiation, Raw-encoded framebuffer updates with row-band damage
@@ -728,7 +734,7 @@ gdb = ["std"]
 # a scan-code table. Implemented from RFC 6143 and nothing else; hand-rolled TCP
 # on `std::net`, no external crates, no thread per connection. Needs `std`, and
 # a display device to have anything to show.
-vnc = ["std"]
+vnc = ["std", "rsemu-host/vnc"]
 
 # A native window onto the machine's display (src/host/window, `--window`):
 # the same loop as `vnc` -- slices of virtual time, input posted through the
@@ -736,7 +742,7 @@ vnc = ["std"]
 # `minifb` instead of a socket. **Breaks the dependency policy on purpose and
 # says so**: it is the one GUI crate allowed in, opt-in only, like the
 # Hypervisor.framework and WHPX backends. Needs `std`.
-window = ["std", "dep:minifb"]
+window = ["std", "dep:minifb", "rsemu-host/window"]
 
 # The monitor console (src/host/monitor): an interactive prompt on a stopped
 # machine — the device tree and one device's whole current state, the memory
@@ -755,7 +761,7 @@ window = ["std", "dep:minifb"]
 # target and *forwards* the eight commands GDB's `qRcmd` packet already answers,
 # which is why `monitor map` inside gdb and `map` at this prompt are one answer
 # and not two. Needs `std` for a terminal and a file; adds no dependency.
-monitor = ["std", "gdb"]
+monitor = ["std", "gdb", "rsemu-host/monitor"]
 
 # Tracing and profiling output (src/core/trace.rs, src/host/trace.rs): what a
 # run *did*, as a two-column table of named counters — scheduler rounds and how
@@ -781,7 +787,7 @@ monitor = ["std", "gdb"]
 # writes a *file* needs `std`, and that is `host::trace`, already inside
 # `host/`. Adds no dependency — the format is written by hand, in two columns,
 # for the same reason the CLI parses its own arguments.
-trace = ["rsemu-core/trace", "rsemu-cpu-mos6502?/trace", "rsemu-cpu-w65c816?/trace", "rsemu-cpu-z80?/trace", "rsemu-cpu-sm83?/trace", "rsemu-cpu-spc700?/trace", "rsemu-cpu-mips?/trace", "rsemu-cpu-sh4a?/trace", "rsemu-cpu-m68k?/trace", "rsemu-cpu-riscv?/trace", "rsemu-cpu-x86?/trace", "rsemu-cpu-arm/trace", "rsemu-dev-snes?/trace"]
+trace = ["rsemu-core/trace", "rsemu-cpu-mos6502?/trace", "rsemu-cpu-w65c816?/trace", "rsemu-cpu-z80?/trace", "rsemu-cpu-sm83?/trace", "rsemu-cpu-spc700?/trace", "rsemu-cpu-mips?/trace", "rsemu-cpu-sh4a?/trace", "rsemu-cpu-m68k?/trace", "rsemu-cpu-riscv?/trace", "rsemu-cpu-x86?/trace", "rsemu-cpu-arm/trace", "rsemu-dev-snes?/trace", "rsemu-host/trace"]
 
 # The test fixtures one family's tests borrow from another's
 # (`docs/split/design.md` §4): `core::trace::counting_exceptions`, which every
@@ -798,7 +804,7 @@ test-support = ["rsemu-core/test-support", "rsemu-cpu-x86?/test-support", "rsemu
 # Headless capture in `host::display::png`: a scanout surface as a PNG, and a
 # sequence of them as an APNG. Adds `oxideav-png` (and, through it, `compcol`)
 # — the only dependency any feature of this crate pulls. Needs `std`.
-display-png = ["std", "dep:oxideav-png", "rsemu-core/display-png"]
+display-png = ["std", "dep:oxideav-png", "rsemu-core/display-png", "rsemu-host/display-png"]
 
 # The browser demo (web/): the wasm exports the page calls, plus the machines it
 # offers. This is the feature set `web/README.md` builds; plain `wasm` stays
@@ -1014,7 +1020,7 @@ dev-apple1 = ["rsemu-dev-apple/dev-apple1"]
 # The smallest complete machine rsemu ships and the first one a person can type
 # at: `rsemu run apple1` boots a monitor over the terminal. Adds no
 # dependencies.
-machine-apple1 = ["cpu-mos6502", "dev-apple1", "rsemu-dev-apple/machine-apple1"]
+machine-apple1 = ["cpu-mos6502", "dev-apple1", "rsemu-dev-apple/machine-apple1", "rsemu-host/machine-apple1"]
 
 # Software IEEE-754 arithmetic (src/float): binary32, binary64 and the x87
 # 80-bit double extended format, computed on integers and rounded once, with
@@ -4966,7 +4972,7 @@ dev-dfuse = ["rsemu-dev-storage/dev-dfuse"]
 # to name a trait, three functions and a three-valued enum. `no_std + alloc`; the
 # `std` half -- a host file through `fstool` -- is `dev-blk`, on the other side of
 # this seam, which is the arrangement that keeps the devices `no_std`.
-dev-medium = ["rsemu-core/dev-medium"]
+dev-medium = ["rsemu-core/dev-medium", "rsemu-host/dev-medium"]
 
 # What a **CD** is (src/dev/disc.rs): the disc, one level above `dev-medium`'s
 # bytes-by-offset. Sector layout (2048-byte user data and 2352-byte raw frames,
@@ -5079,7 +5085,7 @@ dev-blk = ["std", "dev-medium", "dep:fstool", "rsemu-dev-storage/dev-blk", "rsem
 #
 # Adds `fstool` (Karpelès Lab, MIT -- permitted, and already what `dev-blk`
 # uses), and `std`, because reading a file is the point.
-media-kickstart = ["std", "dep:fstool"]
+media-kickstart = ["std", "dep:fstool", "rsemu-host/media-kickstart"]
 
 # Amiga ADF disk images as a media source (src/host/media/adf.rs):
 # `--media df0=adf:<disk.adf>` checks the length and says whether the boot block
@@ -5091,7 +5097,7 @@ media-kickstart = ["std", "dep:fstool"]
 # path to an .adf works without this. Written from the Amiga ROM Kernel
 # Reference Manual: Devices, Appendix C, and ECMA-119. Adds `fstool` (MIT,
 # first-party) and `std`, as `media-kickstart` does, for the same reason.
-media-adf = ["std", "dep:fstool"]
+media-adf = ["std", "dep:fstool", "rsemu-host/media-adf"]
 
 # The PC/AT's IDE interface (src/dev/pc/ide.rs): one channel, which is address
 # decode and nothing else. The command block (0x1f0/0x170) and the control
@@ -5227,6 +5233,7 @@ machine-pc-at = [
   "dev-ata-disk",
   "dev-ata-atapi",
   "rsemu-dev-pc/machine-pc-at",
+  "rsemu-host/machine-pc-at",
 ]
 
 # The same board with **two processors** (machines/pc-at-smp.machine): every

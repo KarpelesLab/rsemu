@@ -44,15 +44,15 @@ pub use rsemu_core::host::clock;
 
 #[cfg(feature = "std")]
 #[cfg_attr(docsrs, doc(cfg(feature = "std")))]
-pub mod listen;
+pub use rsemu_host::listen;
 
 #[cfg(feature = "std")]
 #[cfg_attr(docsrs, doc(cfg(feature = "std")))]
-pub mod media;
+pub use rsemu_host::media;
 
 #[cfg(feature = "std")]
 #[cfg_attr(docsrs, doc(cfg(feature = "std")))]
-pub mod nvram;
+pub use rsemu_host::nvram;
 
 #[cfg(feature = "std")]
 #[cfg_attr(docsrs, doc(cfg(feature = "std")))]
@@ -60,27 +60,41 @@ pub use rsemu_core::host::signal;
 
 #[cfg(feature = "std")]
 #[cfg_attr(docsrs, doc(cfg(feature = "std")))]
-pub mod terminal;
+pub use rsemu_host::terminal;
 
 // Not feature-gated, unlike everything else optional in this tree. The module
 // is what *answers* "can this build trace?", and a facility that disappears
 // when it is off cannot say no — the command line would have to answer "unknown
 // option" to `--trace`, which is the wrong sentence. The `trace` feature gates
 // what the counters cost, not whether the question can be asked.
-pub mod trace;
+/// The trace frontend, from `rsemu-host`, with the per-CPU hook table this
+/// build composes ([`trace::TRACE_HOOKS`], [`trace::install`]), which is not
+/// part of it.
+pub mod trace {
+    pub use rsemu_host::trace::*;
+
+    mod compat;
+    pub use self::compat::{TRACE_HOOKS, install};
+}
 
 #[cfg(feature = "gdb")]
 #[cfg_attr(docsrs, doc(cfg(feature = "gdb")))]
-pub mod gdb;
+/// The gdb stub, from `rsemu-host`, with the register maps of this build's
+/// cores ([`gdb::arch`]), which are not part of it.
+pub mod gdb {
+    pub use rsemu_host::gdb::*;
+
+    pub mod arch;
+}
 
 #[cfg(feature = "monitor")]
 #[cfg_attr(docsrs, doc(cfg(feature = "monitor")))]
-pub mod monitor;
+pub use rsemu_host::monitor;
 
 #[cfg(feature = "vnc")]
 #[cfg_attr(docsrs, doc(cfg(feature = "vnc")))]
-pub mod vnc;
+pub use rsemu_host::vnc;
 
 #[cfg(feature = "window")]
 #[cfg_attr(docsrs, doc(cfg(feature = "window")))]
-pub mod window;
+pub use rsemu_host::window;

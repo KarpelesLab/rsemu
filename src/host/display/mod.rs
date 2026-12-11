@@ -1,5 +1,5 @@
 //! The display seam, from `rsemu-core`, with the adapters under their old
-//! paths and the PNG writer, which are not part of it.
+//! paths, which are not part of it, and the PNG writer from `rsemu-host`.
 
 pub use rsemu_core::host::display::*;
 
@@ -12,4 +12,4 @@ pub use crate::host::display::compat::*;
 
 #[cfg(feature = "display-png")]
 #[cfg_attr(docsrs, doc(cfg(feature = "display-png")))]
-pub mod png;
+pub use rsemu_host::display::png;
