@@ -75,7 +75,7 @@
 pub mod apple;
 pub mod display;
 pub mod periph;
-pub mod platform;
+pub use rsemu_dev_platform as platform;
 pub mod secure;
 pub use rsemu_dev_storage as storage;
 
@@ -105,7 +105,7 @@ pub mod apple1;
 
 #[cfg(feature = "dev-arm")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-arm")))]
-pub mod arm;
+pub use rsemu_dev_platform::arm;
 
 #[cfg(feature = "dev-nes")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-nes")))]
@@ -168,7 +168,7 @@ pub mod nes;
 
 #[cfg(feature = "dev-net")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-net")))]
-pub mod net;
+pub use rsemu_dev_platform::net;
 
 #[cfg(feature = "dev-nvme")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-nvme")))]
@@ -221,7 +221,7 @@ pub mod ilitek;
 
 #[cfg(feature = "dev-linuxboot")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-linuxboot")))]
-pub mod linuxboot;
+pub use rsemu_dev_platform::linuxboot;
 
 #[cfg(feature = "dev-dfuse")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-dfuse")))]
@@ -336,7 +336,7 @@ pub mod k210;
 // (`docs/split/design.md` §4). Its home is the platform family.
 #[cfg(any(feature = "dev-rp2350", feature = "dev-k210"))]
 #[doc(hidden)]
-pub mod dw_apb_i2c;
+pub use rsemu_dev_platform::dw_apb_i2c;
 
 #[cfg(feature = "dev-nrf52")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-nrf52")))]
@@ -367,11 +367,11 @@ pub mod rcar;
 
 #[cfg(feature = "dev-riscv")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-riscv")))]
-pub mod riscv;
+pub use rsemu_dev_platform::riscv;
 
 #[cfg(feature = "dev-watchdog-pin")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-watchdog-pin")))]
-pub mod watchdog;
+pub use rsemu_dev_platform::watchdog;
 
 #[cfg(feature = "dev-apb-bridge")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-apb-bridge")))]
@@ -463,7 +463,7 @@ pub mod npm1300;
 
 #[cfg(feature = "dev-linux-printk")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-linux-printk")))]
-pub mod linux_printk;
+pub use rsemu_dev_platform::linux_printk;
 
 #[cfg(feature = "dev-sgx")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-sgx")))]
@@ -491,11 +491,11 @@ pub use rsemu_dev_storage::sd;
 
 #[cfg(feature = "dev-uart-ns16550")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-uart-ns16550")))]
-pub mod uart;
+pub use rsemu_dev_platform::uart;
 
 #[cfg(feature = "dev-virtio")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-virtio")))]
-pub mod virtio;
+pub use rsemu_dev_platform::virtio;
 
 #[cfg(any(
     feature = "dev-usb-ehci",

@@ -151,6 +151,13 @@ rsemu-fw-pcbios = { version = "0.2", default-features = false, optional = true }
 # optional: the module was not feature-gated here.
 rsemu-dev-storage = { version = "0.2", default-features = false }
 
+# Platform devices for the rsemu emulator: RISC-V CLINT/PLIC, ARM GIC/PL011,
+# virtio, 16550, Linux boot, networking, which was `crate::dev::platform` here;
+# the old paths re-export it. The code lives at
+# github.com/rsemu/rsemu-dev-platform. Not optional: the module was not
+# feature-gated here.
+rsemu-dev-platform = { version = "0.2", default-features = false }
+
 # PNG and APNG encoding for `host::display::png`: headless frame capture for CI,
 # the docs' screenshots, and the frame-hash regression. First-party (Karpelès
 # Lab, MIT) and pure Rust; `default-features = false` drops `oxideav-core`, so
@@ -582,7 +589,7 @@ full = [
 
 # Pulls in `std`. Without it the crate is `no_std + alloc`, which CI builds on
 # every commit — the emulation core must never depend on `std` (ROADMAP.md §0).
-std = ["rsemu-core/std", "rsemu-float?/std", "rsemu-ir?/std", "rsemu-jit?/std", "rsemu-bus/std", "rsemu-cpu-mos6502?/std", "rsemu-cpu-w65c816?/std", "rsemu-cpu-z80?/std", "rsemu-cpu-sm83?/std", "rsemu-cpu-spc700?/std", "rsemu-cpu-mips?/std", "rsemu-cpu-sh4a?/std", "rsemu-cpu-xtensa?/std", "rsemu-cpu-m68k?/std", "rsemu-cpu-riscv?/std", "rsemu-cpu-x86?/std", "rsemu-cpu-arm/std", "rsemu-usermode?/std", "rsemu-fw-pcbios?/std", "rsemu-dev-storage/std"]
+std = ["rsemu-core/std", "rsemu-float?/std", "rsemu-ir?/std", "rsemu-jit?/std", "rsemu-bus/std", "rsemu-cpu-mos6502?/std", "rsemu-cpu-w65c816?/std", "rsemu-cpu-z80?/std", "rsemu-cpu-sm83?/std", "rsemu-cpu-spc700?/std", "rsemu-cpu-mips?/std", "rsemu-cpu-sh4a?/std", "rsemu-cpu-xtensa?/std", "rsemu-cpu-m68k?/std", "rsemu-cpu-riscv?/std", "rsemu-cpu-x86?/std", "rsemu-cpu-arm/std", "rsemu-usermode?/std", "rsemu-fw-pcbios?/std", "rsemu-dev-storage/std", "rsemu-dev-platform/std"]
 
 # Guest RAM read, written and cleared a machine word at a time
 # (src/core/space/store.rs): an aligned 2-, 4- or 8-byte access is one host
@@ -954,7 +961,7 @@ cpu-riscv = ["float", "dep:rsemu-cpu-riscv", "rsemu-cpu-riscv/cpu-riscv", "rsemu
 # either; a backend that lowers these blocks lives in `jit/`, above the `std`
 # line. Needs `cpu-riscv` for the core and `ir` for the block types. Adds no
 # dependencies and is `no_std + alloc`.
-cpu-riscv-lift = ["cpu-riscv", "ir", "rsemu-cpu-riscv/cpu-riscv-lift"]
+cpu-riscv-lift = ["cpu-riscv", "ir", "rsemu-cpu-riscv/cpu-riscv-lift", "rsemu-dev-platform/cpu-riscv-lift"]
 
 # The x86 IR frontend (src/cpu/x86/lift.rs): lifting 32-bit protected-mode
 # guest instructions into `ir::Block`s — the *second* frontend for the
@@ -1507,7 +1514,7 @@ ir = ["dep:rsemu-ir", "rsemu-ir/ir"]
 # and therefore no `unsafe` and no `std`: it is `no_std + alloc` like the IR it
 # serves, so §11's bare-metal row gets the cache too. The `std` line moves in
 # the file that needs it, when one does. Needs `ir`; adds no dependencies.
-jit = ["ir", "dep:rsemu-jit", "rsemu-jit/jit", "rsemu-cpu-m68k?/jit", "rsemu-cpu-riscv?/jit", "rsemu-cpu-x86?/jit", "rsemu-cpu-arm/jit"]
+jit = ["ir", "dep:rsemu-jit", "rsemu-jit/jit", "rsemu-cpu-m68k?/jit", "rsemu-cpu-riscv?/jit", "rsemu-cpu-x86?/jit", "rsemu-cpu-arm/jit", "rsemu-dev-platform/jit"]
 
 # The x86-64 host code generator (src/jit/x86): ROADMAP.md §9's first backend,
 # and §9.1's fourth mechanism after the TLB, the block cache and SMC detection.
@@ -1821,7 +1828,7 @@ cpu-arm-a64-lift = ["cpu-arm-a64", "ir", "rsemu-cpu-arm/cpu-arm-a64-lift"]
 # somewhere to run inside a machine file and so the exception vectors and the
 # MMU are exercised by a real board rather than only by unit tests. Adds no
 # dependencies.
-machine-a64-mini = ["cpu-arm-a64"]
+machine-a64-mini = ["cpu-arm-a64", "rsemu-dev-platform/machine-a64-mini"]
 
 # The AArch64 `virt` board's chips (src/dev/arm): a **GICv2** interrupt
 # controller (distributor and CPU interface, banked private interrupts, the
@@ -1837,7 +1844,7 @@ machine-a64-mini = ["cpu-arm-a64"]
 # both boards depend on that; the *generator* is per-architecture and stays in
 # each board's own directory. What is left under `dev-riscv` is a PLIC, a CLINT
 # and a RISC-V boot ROM, none of which an AArch64 board has any use for.
-dev-arm = ["dev-fdt"]
+dev-arm = ["dev-fdt", "rsemu-dev-platform/dev-arm"]
 
 # The Cortex-A9 MPCore's private memory region (src/dev/arm/mpcore.rs,
 # `arm.a9mpcore`): the Snoop Control Unit's registers, the 64-bit global timer
@@ -1848,7 +1855,7 @@ dev-arm = ["dev-fdt"]
 # `arm.gic` with `version = 1`, not a second copy. Written from DDI 0407.
 # `no_std + alloc`, no dependencies; pulls `dev-arm` because that is the
 # module it lives in and the GIC its interrupts are wired to.
-dev-arm-mpcore = ["dev-arm"]
+dev-arm-mpcore = ["dev-arm", "rsemu-dev-platform/dev-arm-mpcore"]
 
 # The ARM L2C-310 (PL310) level 2 cache controller's register file
 # (src/dev/arm/l2c310.rs, `arm.l2c310`): identification, control, auxiliary
@@ -1860,7 +1867,7 @@ dev-arm-mpcore = ["dev-arm"]
 # `dev-arm-mpcore` because it is a separate AMBA part: an A9 board usually has
 # one, but a Cortex-A5 or an A8-era SoC can carry it without an MPCore region.
 # Written from DDI 0246. `no_std + alloc`, no dependencies.
-dev-arm-l2c310 = ["dev-arm"]
+dev-arm-l2c310 = ["dev-arm", "rsemu-dev-platform/dev-arm-l2c310"]
 
 # The AArch64 `virt` board as a machine (machines/arm64-virt.machine plus the
 # classes it names). The board a real arm64 kernel is pointed at:
@@ -1876,7 +1883,7 @@ dev-arm-l2c310 = ["dev-arm"]
 # feature, because the second board adds no class -- what it adds is a
 # requester-to-CPU-interface map in the GIC and a reset vector that parks
 # everything but the boot processor.
-machine-arm64-virt = ["cpu-arm-a64", "dev-arm", "dev-virtio"]
+machine-arm64-virt = ["cpu-arm-a64", "dev-arm", "dev-virtio", "rsemu-dev-platform/machine-arm64-virt"]
 
 # The `arm926` board (machines/arm926.machine plus the classes it names): a bare
 # ARM926EJ-S SoC skeleton -- an ARMv5TE core, a boot ROM at the reset vector,
@@ -1887,7 +1894,7 @@ machine-arm64-virt = ["cpu-arm-a64", "dev-arm", "dev-virtio"]
 # It has a CP15: `cp15 = arm926ejs` on the core object, which is how a machine
 # file asks for an MMU, and `-p cp15=none` takes it away again. Adds no
 # dependencies.
-machine-arm926 = ["cpu-arm-aprofile"]
+machine-arm926 = ["cpu-arm-aprofile", "rsemu-dev-platform/machine-arm926"]
 
 # The `alphard-navi` board (machines/alphard-navi.machine): the Aisin navigation
 # computer in a Toyota Alphard, a Renesas R-Car Gen1 (Cortex-A9 MPCore) board.
@@ -1929,7 +1936,7 @@ machine-alphard-navi = [
 # -- to get it. With `dev-riscv` also enabled it grows the device-tree node a
 # RISC-V board describes it with, the same way `dev-flash-cfi` grows its
 # `cfi-flash` node; on its own it is a serial port and nothing else.
-dev-uart-ns16550 = []
+dev-uart-ns16550 = ["rsemu-dev-platform/dev-uart-ns16550"]
 
 # Renesas SH-4A/R-Car on-chip peripherals (src/dev/rcar), the blocks Renesas
 # carried from the SH-4A into R-Car with the same register map: `rcar.scif`, the
@@ -1993,7 +2000,7 @@ machine-seedsigner = ["machine-raspi0", "dev-st77xx", "dev-keypad-matrix"]
 # it watches stops toggling. Arms on the first edge, fires `timeout` ticks
 # after the last one, lazily advanced so it costs nothing between kicks.
 # `no_std + alloc`, no dependencies.
-dev-watchdog-pin = []
+dev-watchdog-pin = ["rsemu-dev-platform/dev-watchdog-pin"]
 
 # An AHB-to-APB bridge (src/dev/apb_bridge.rs, `amba.apb-bridge`): what a
 # processor's access to an APB peripheral costs. A `map` statement puts a
@@ -2228,7 +2235,7 @@ dev-adp5587 = ["bus-i2c"]
 # to call the intact vprintk and streaming the kernel's log ring to a character
 # port. Alters the guest on purpose; a bring-up aid, not a model. `no_std +
 # alloc`, no dependencies.
-dev-linux-printk = []
+dev-linux-printk = ["rsemu-dev-platform/dev-linux-printk"]
 
 # A PowerVR SGX stand-in (src/dev/sgx, `pvr.sgx`): the register block and
 # the GPU firmware's side of the host driver's start-up and command
@@ -2259,7 +2266,7 @@ dev-navi = ["bus-uart", "bus-spi"]
 # transport and the two devices, and this feature only teaches them how a
 # RISC-V device tree names one. A board that wants a virtio disk asks for
 # `dev-virtio`; `machines/riscv-virt.machine` does.
-dev-riscv = ["dev-fdt", "dev-uart-ns16550", "rsemu-dev-storage/dev-riscv"]
+dev-riscv = ["dev-fdt", "dev-uart-ns16550", "rsemu-dev-storage/dev-riscv", "rsemu-dev-platform/dev-riscv"]
 
 # virtio (src/dev/virtio): the transport-agnostic core -- split virtqueues,
 # feature negotiation, the status handshake -- the **MMIO transport** (§4.2,
@@ -2280,7 +2287,7 @@ dev-riscv = ["dev-fdt", "dev-uart-ns16550", "rsemu-dev-storage/dev-riscv"]
 # `dev-medium` is the storage seam -- what `virtio.blk` stores its bytes behind
 # so that `--drive disk=root.qcow2` backs it with a host file through `dev-blk`
 # exactly as it backs an ATA drive or an NVMe namespace (ROADMAP.md 7.1).
-dev-virtio = ["dev-medium"]
+dev-virtio = ["dev-medium", "rsemu-dev-platform/dev-virtio"]
 
 # The flattened device tree *format* (src/core/dt/fdt.rs, re-exported as `dev::fdt`): the encoder of chapter 5
 # of the Devicetree Specification v0.4 -- the header, the memory reservation
@@ -2753,7 +2760,7 @@ machine-spi-flash = ["cpu-riscv", "dev-stm32-spi", "dev-stm32-octospi", "dev-fla
 # `rsemu run riscv-virt --firmware fw.bin` loads an image at 0x80000000, hands
 # it a generated device tree in a1 and the hart id in a0, and puts its console
 # on the terminal. Adds no dependencies.
-machine-riscv-virt = ["cpu-riscv", "dev-riscv", "dev-virtio", "dev-flash-cfi"]
+machine-riscv-virt = ["cpu-riscv", "dev-riscv", "dev-virtio", "dev-flash-cfi", "rsemu-dev-platform/machine-riscv-virt"]
 
 # The ARMv7E-M core (src/cpu/arm/v7m): a Cortex-M4/M7-class interpreter —
 # the whole T32 instruction set in both encoding widths, `IT` blocks, the DSP
@@ -4209,7 +4216,7 @@ machine-stm32l4s5 = [
 # `dev-medium` because the OTP (`rp.otp`) is storage a guest writes: its fuse
 # array can be a host file (`--drive otp=otp.bin`), through the seam every
 # drive uses. That feature is empty -- no dependency, one `no_std` module.
-dev-rp2350 = ["dev-arm", "bus-spi", "bus-i2c", "bus-usb", "dev-medium"]
+dev-rp2350 = ["dev-arm", "bus-spi", "bus-i2c", "bus-usb", "dev-medium", "rsemu-dev-platform/dev-rp2350"]
 
 # Nordic nRF52 peripherals (src/dev/nrf52/): the tasks/events/shortcuts shape
 # every nRF block shares, written once, and the PPI that routes any block's
@@ -4291,7 +4298,7 @@ machine-rp2350a-riscv = [
 # controller is the DW_apb_i2c core the RP2350 shares (src/dev/dw_apb_i2c.rs,
 # compiled for either chip); `dev-uart-ns16550` is the 16550 core UART1-3
 # wrap rather than copy.
-dev-k210 = ["bus-spi", "bus-i2c", "dev-uart-ns16550"]
+dev-k210 = ["bus-spi", "bus-i2c", "dev-uart-ns16550", "rsemu-dev-platform/dev-k210"]
 
 # The Kendryte K210 (machines/k210-soc.machine, and machines/k210.machine on a
 # Maix Dock's board): two RV64GC harts with the
@@ -4818,7 +4825,7 @@ dev-ncr5380 = ["dev-scsi", "rsemu-dev-storage/dev-ncr5380"]
 # and an image, read out of a real bzImage and cross-checked against `file(1)`;
 # no kernel source was consulted (ROADMAP.md §1). `no_std + alloc`, no
 # dependencies.
-dev-linuxboot = []
+dev-linuxboot = ["rsemu-dev-platform/dev-linuxboot"]
 
 # DfuSe (`.dfu`) firmware images (src/dev/dfuse.rs): ST's UM0391 container, and
 # the `dfu.loader` device that writes it in. A `.dfu` is how STM32 firmware is
@@ -4930,7 +4937,7 @@ dev-disc = ["dev-medium", "rsemu-dev-storage/dev-disc"]
 # 0.4.26 is also a floor rather than a preference: `tinyvec` 1.13.0 does not
 # compile on rustc 1.98.0, and before 0.4.25 it was reachable from any
 # `--all-features` build through `caseless -> unicode-normalization`.
-dev-blk = ["std", "dev-medium", "dep:fstool", "rsemu-dev-storage/dev-blk"]
+dev-blk = ["std", "dev-medium", "dep:fstool", "rsemu-dev-storage/dev-blk", "rsemu-dev-platform/dev-blk"]
 
 # Amiga Kickstart ROMs as a **media source** (src/host/media/kickstart.rs):
 # `--media firmware=kickstart:<file>` decodes what the user already owns and
@@ -5754,7 +5761,7 @@ machine-amiga-a500plus = ["cpu-m68k", "dev-amiga-floppy", "dev-amiga", "dev-mos8
 # then makes any `pktkit::L2Device` an implementation of this seam. Nothing here
 # parses a packet -- that is `pktkit`'s job and duplicating it is forbidden.
 # `no_std + alloc`, no dependencies.
-dev-net = []
+dev-net = ["rsemu-dev-platform/dev-net"]
 
 # A Novell NE2000 Ethernet card (src/dev/net/ne2000.rs): a National
 # Semiconductor DP8390 NIC with the card's own 16 KiB of buffer RAM, its remote
@@ -5768,7 +5775,7 @@ dev-net = []
 # is 32 I/O ports and one interrupt pin, and a Z80 can drive it with `IN` and
 # `OUT`. Written from the DP8390D data sheet and IEEE 802.3; no emulator source
 # was opened (ROADMAP.md 1). Needs `dev-net`; `no_std + alloc`, no dependencies.
-dev-ne2000 = ["dev-net"]
+dev-ne2000 = ["dev-net", "rsemu-dev-platform/dev-ne2000"]
 
 # The `pktkit` bridge (src/dev/net/pktkit.rs): any `pktkit::L2Device` -- an
 # `L2Hub`, a TAP, slirp, a WireGuard tunnel -- behind the `dev-net` seam. Adds
@@ -5778,7 +5785,7 @@ dev-ne2000 = ["dev-net"]
 # the handler stamps the frame into a `NetPort`, and the NIC takes it out at a
 # tick the scheduler chose. A live backend is not deterministic and the module
 # says so; what makes a run reproducible afterwards is `NetPort`'s recording.
-net-pktkit = ["dev-net", "std", "dep:pktkit"]
+net-pktkit = ["dev-net", "std", "dep:pktkit", "rsemu-dev-platform/net-pktkit"]
 
 # The `ne2k-mini` board (machines/ne2k-mini.machine plus the classes it names):
 # a Z80 with 16 KiB of ROM, 48 KiB of RAM, an NE2000 at port 0x300 and its
@@ -5815,7 +5822,7 @@ machine-mac-plus = ["cpu-m68k", "dev-mac", "dev-ncr5380", "dev-scsi"]
 # carries the ledger. Adds no dependencies.
 machine-mac-classic = ["cpu-m68k", "dev-mac"]
 
-machine-ne2k-mini = ["cpu-z80", "dev-ne2000"]
+machine-ne2k-mini = ["cpu-z80", "dev-ne2000", "rsemu-dev-platform/machine-ne2k-mini"]
 
 [[bench]]
 # The frame-time benchmark (ROADMAP.md §13's phase-3 gate). `harness = false`
