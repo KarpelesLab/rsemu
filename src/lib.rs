@@ -129,7 +129,7 @@ pub mod machine;
 
 #[cfg(feature = "float")]
 #[cfg_attr(docsrs, doc(cfg(feature = "float")))]
-pub mod float;
+pub use rsemu_float as float;
 
 #[cfg(feature = "ir")]
 #[cfg_attr(docsrs, doc(cfg(feature = "ir")))]

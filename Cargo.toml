@@ -59,6 +59,11 @@ exclude = [
 # forwarded below under the same name.
 rsemu-core = { version = "0.2", default-features = false }
 
+# Soft floating point (IEEE 754 binary32/64, x87 extended) for the rsemu
+# emulator's CPU cores, which was `crate::float` here; the old paths re-export
+# it. The code lives at github.com/rsemu/rsemu-float.
+rsemu-float = { version = "0.2", default-features = false, optional = true }
+
 # PNG and APNG encoding for `host::display::png`: headless frame capture for CI,
 # the docs' screenshots, and the frame-hash regression. First-party (Karpelès
 # Lab, MIT) and pure Rust; `default-features = false` drops `oxideav-core`, so
@@ -487,7 +492,7 @@ full = [
 
 # Pulls in `std`. Without it the crate is `no_std + alloc`, which CI builds on
 # every commit — the emulation core must never depend on `std` (ROADMAP.md §0).
-std = ["rsemu-core/std"]
+std = ["rsemu-core/std", "rsemu-float?/std"]
 
 # Guest RAM read, written and cleared a machine word at a time
 # (src/core/space/store.rs): an aligned 2-, 4- or 8-byte access is one host
@@ -832,7 +837,7 @@ machine-apple1 = ["cpu-mos6502", "dev-apple1"]
 # it is what `cpu-riscv` computes `F`/`D` with, and what an x87 or a VFP will
 # use. `no_std + alloc`, no dependencies, and no `f32`/`f64` anywhere in the
 # arithmetic — a test asserts that by reading the sources back.
-float = []
+float = ["dep:rsemu-float", "rsemu-float/float"]
 
 # The RISC-V core (src/cpu/riscv): an RV64GC interpreter — RV64I/RV32I with
 # M, A, F, D, Zicsr, Zifencei and C — plus the machine/supervisor/user
