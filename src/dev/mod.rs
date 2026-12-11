@@ -327,7 +327,7 @@ pub use rsemu_dev_rp2 as rp2;
 
 #[cfg(feature = "dev-k210")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-k210")))]
-pub mod k210;
+pub use rsemu_dev_k210 as k210;
 
 // The Synopsys `DW_apb_i2c` controller both of those chips carry.
 //

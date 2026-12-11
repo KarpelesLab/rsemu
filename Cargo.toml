@@ -195,6 +195,11 @@ rsemu-dev-rp2 = { version = "0.2", default-features = false, optional = true }
 # github.com/rsemu/rsemu-dev-esp32.
 rsemu-dev-esp32 = { version = "0.2", default-features = false, optional = true }
 
+# Kendryte K210 peripherals and boards for the rsemu emulator, which was
+# `crate::dev::k210` here; the old paths re-export it. The code lives at
+# github.com/rsemu/rsemu-dev-k210.
+rsemu-dev-k210 = { version = "0.2", default-features = false, optional = true }
+
 # PNG and APNG encoding for `host::display::png`: headless frame capture for CI,
 # the docs' screenshots, and the frame-hash regression. First-party (Karpelès
 # Lab, MIT) and pure Rust; `default-features = false` drops `oxideav-core`, so
@@ -619,7 +624,7 @@ full = [
 
 # Pulls in `std`. Without it the crate is `no_std + alloc`, which CI builds on
 # every commit — the emulation core must never depend on `std` (ROADMAP.md §0).
-std = ["rsemu-core/std", "rsemu-float?/std", "rsemu-ir?/std", "rsemu-jit?/std", "rsemu-bus/std", "rsemu-cpu-mos6502?/std", "rsemu-cpu-w65c816?/std", "rsemu-cpu-z80?/std", "rsemu-cpu-sm83?/std", "rsemu-cpu-spc700?/std", "rsemu-cpu-mips?/std", "rsemu-cpu-sh4a?/std", "rsemu-cpu-xtensa?/std", "rsemu-cpu-m68k?/std", "rsemu-cpu-riscv?/std", "rsemu-cpu-x86?/std", "rsemu-cpu-arm/std", "rsemu-usermode?/std", "rsemu-fw-pcbios?/std", "rsemu-dev-storage/std", "rsemu-dev-platform/std", "rsemu-accel?/std", "rsemu-dev-display/std", "rsemu-dev-periph/std", "rsemu-dev-usb?/std", "rsemu-dev-secure/std", "rsemu-dev-stm32?/std", "rsemu-dev-rp2?/std", "rsemu-dev-esp32?/std"]
+std = ["rsemu-core/std", "rsemu-float?/std", "rsemu-ir?/std", "rsemu-jit?/std", "rsemu-bus/std", "rsemu-cpu-mos6502?/std", "rsemu-cpu-w65c816?/std", "rsemu-cpu-z80?/std", "rsemu-cpu-sm83?/std", "rsemu-cpu-spc700?/std", "rsemu-cpu-mips?/std", "rsemu-cpu-sh4a?/std", "rsemu-cpu-xtensa?/std", "rsemu-cpu-m68k?/std", "rsemu-cpu-riscv?/std", "rsemu-cpu-x86?/std", "rsemu-cpu-arm/std", "rsemu-usermode?/std", "rsemu-fw-pcbios?/std", "rsemu-dev-storage/std", "rsemu-dev-platform/std", "rsemu-accel?/std", "rsemu-dev-display/std", "rsemu-dev-periph/std", "rsemu-dev-usb?/std", "rsemu-dev-secure/std", "rsemu-dev-stm32?/std", "rsemu-dev-rp2?/std", "rsemu-dev-esp32?/std", "rsemu-dev-k210?/std"]
 
 # Guest RAM read, written and cleared a machine word at a time
 # (src/core/space/store.rs): an aligned 2-, 4- or 8-byte access is one host
@@ -973,7 +978,7 @@ float = ["dep:rsemu-float", "rsemu-float/float"]
 # §9.1), so guest floating point is bit-reproducible across hosts. RV32 is a
 # construction property rather than a build flag, so one build runs both. Adds
 # no dependencies and is `no_std + alloc`.
-cpu-riscv = ["float", "dep:rsemu-cpu-riscv", "rsemu-cpu-riscv/cpu-riscv", "rsemu-usermode?/cpu-riscv", "rsemu-dev-display/cpu-riscv"]
+cpu-riscv = ["float", "dep:rsemu-cpu-riscv", "rsemu-cpu-riscv/cpu-riscv", "rsemu-usermode?/cpu-riscv", "rsemu-dev-display/cpu-riscv", "rsemu-dev-k210?/cpu-riscv"]
 
 # The RISC-V IR frontend (src/cpu/riscv/lift.rs): lifting guest instructions
 # into `ir::Block`s — the first frontend for the translation IR, and the half
@@ -2151,7 +2156,7 @@ dev-dsi-panel = ["bus-dsi", "rsemu-dev-display/dev-dsi-panel"]
 # OV2640, GC0308 and GC2145 datasheets, and for the parts whose datasheet was
 # not to hand from permissive (MIT/Apache-2.0) register facts, each named in
 # its file. `no_std + alloc`, no `unsafe`, no dependencies beyond the I2C bus.
-dev-camera = ["bus-i2c", "rsemu-dev-periph/dev-camera"]
+dev-camera = ["bus-i2c", "rsemu-dev-periph/dev-camera", "rsemu-dev-k210?/dev-camera"]
 
 # Load a still PNG as a camera picture (`camera::Image::from_png`), so a test
 # or a front end can put a rendered QR code in front of a `camera.sensor`.
@@ -2502,7 +2507,7 @@ dev-stm32-dcmi = ["dev-stm32", "dev-camera", "rsemu-dev-stm32/dev-stm32-dcmi"]
 # into the part can be backed by a host file (`--drive firmware=flash.bin`)
 # and `Device::flush` writes it back at the end of a run. That feature is
 # empty -- no dependency, one `no_std` module.
-dev-flash-spinor = ["bus-spi", "dev-medium", "rsemu-dev-storage/dev-flash-spinor", "rsemu-dev-stm32?/dev-flash-spinor", "rsemu-dev-rp2?/dev-flash-spinor"]
+dev-flash-spinor = ["bus-spi", "dev-medium", "rsemu-dev-storage/dev-flash-spinor", "rsemu-dev-stm32?/dev-flash-spinor", "rsemu-dev-rp2?/dev-flash-spinor", "rsemu-dev-k210?/dev-flash-spinor"]
 # QSPI pseudo-static RAM (src/dev/psram.rs): an AP Memory **APS6404L**-class
 # part -- the two to eight megabytes of RAM a microcontroller board hangs off
 # its OCTOSPI when the die's own SRAM runs out. Read (03h), fast read (0Bh),
@@ -4342,7 +4347,7 @@ machine-rp2350a-riscv = [
 # controller is the DW_apb_i2c core the RP2350 shares (src/dev/dw_apb_i2c.rs,
 # compiled for either chip); `dev-uart-ns16550` is the 16550 core UART1-3
 # wrap rather than copy.
-dev-k210 = ["bus-spi", "bus-i2c", "dev-uart-ns16550", "rsemu-dev-platform/dev-k210"]
+dev-k210 = ["bus-spi", "bus-i2c", "dev-uart-ns16550", "rsemu-dev-platform/dev-k210", "dep:rsemu-dev-k210", "rsemu-dev-k210/dev-k210"]
 
 # The Kendryte K210 (machines/k210-soc.machine, and machines/k210.machine on a
 # Maix Dock's board): two RV64GC harts with the
@@ -4364,6 +4369,7 @@ machine-k210 = [
     "dev-st77xx",
     # A board's camera sensor, whose frames the DVP takes.
     "dev-camera",
+    "rsemu-dev-k210/machine-k210",
 ]
 
 # M5Stack's StickV (machines/m5stickv.machine): the K210 of `machine-k210`
@@ -4371,7 +4377,7 @@ machine-k210 = [
 # 135x240 ST7789 IPS panel, its AXP192 power-management IC on I2C0 and its A
 # and B buttons on GPIO -- the board Krux's `maixpy_m5stickv` build runs on.
 # Adds no dependencies.
-machine-m5stickv = ["machine-k210", "dev-axp192", "dev-keypad-matrix"]
+machine-m5stickv = ["machine-k210", "dev-axp192", "dev-keypad-matrix", "rsemu-dev-k210/machine-m5stickv"]
 
 # Sipeed's Maix Amigo (machines/maix-amigo.machine): the K210 of
 # `machine-k210` (its chip-only base, machines/k210-soc.machine) with its 3.5"
@@ -4389,6 +4395,7 @@ machine-maix-amigo = [
     "dev-ft6x06",
     # The three buttons.
     "dev-keypad-matrix",
+    "rsemu-dev-k210/machine-maix-amigo",
 ]
 
 # The Zilog Z80 core (src/cpu/z80): a cycle-accurate interpreter covering the
