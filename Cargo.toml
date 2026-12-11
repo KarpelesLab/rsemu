@@ -103,6 +103,10 @@ rsemu-cpu-sm83 = { version = "0.2", default-features = false, optional = true }
 # github.com/rsemu/rsemu-cpu-spc700.
 rsemu-cpu-spc700 = { version = "0.2", default-features = false, optional = true }
 
+# MIPS CPU core for the rsemu emulator, which was `crate::cpu::mips` here; the
+# old paths re-export it. The code lives at github.com/rsemu/rsemu-cpu-mips.
+rsemu-cpu-mips = { version = "0.2", default-features = false, optional = true }
+
 # PNG and APNG encoding for `host::display::png`: headless frame capture for CI,
 # the docs' screenshots, and the frame-hash regression. First-party (Karpelès
 # Lab, MIT) and pure Rust; `default-features = false` drops `oxideav-core`, so
@@ -531,7 +535,7 @@ full = [
 
 # Pulls in `std`. Without it the crate is `no_std + alloc`, which CI builds on
 # every commit — the emulation core must never depend on `std` (ROADMAP.md §0).
-std = ["rsemu-core/std", "rsemu-float?/std", "rsemu-ir?/std", "rsemu-jit?/std", "rsemu-bus/std", "rsemu-cpu-mos6502?/std", "rsemu-cpu-w65c816?/std", "rsemu-cpu-z80?/std", "rsemu-cpu-sm83?/std", "rsemu-cpu-spc700?/std"]
+std = ["rsemu-core/std", "rsemu-float?/std", "rsemu-ir?/std", "rsemu-jit?/std", "rsemu-bus/std", "rsemu-cpu-mos6502?/std", "rsemu-cpu-w65c816?/std", "rsemu-cpu-z80?/std", "rsemu-cpu-sm83?/std", "rsemu-cpu-spc700?/std", "rsemu-cpu-mips?/std"]
 
 # Guest RAM read, written and cleared a machine word at a time
 # (src/core/space/store.rs): an aligned 2-, 4- or 8-byte access is one host
@@ -632,7 +636,7 @@ monitor = ["std", "gdb"]
 # writes a *file* needs `std`, and that is `host::trace`, already inside
 # `host/`. Adds no dependency — the format is written by hand, in two columns,
 # for the same reason the CLI parses its own arguments.
-trace = ["rsemu-core/trace", "rsemu-cpu-mos6502?/trace", "rsemu-cpu-w65c816?/trace", "rsemu-cpu-z80?/trace", "rsemu-cpu-sm83?/trace", "rsemu-cpu-spc700?/trace"]
+trace = ["rsemu-core/trace", "rsemu-cpu-mos6502?/trace", "rsemu-cpu-w65c816?/trace", "rsemu-cpu-z80?/trace", "rsemu-cpu-sm83?/trace", "rsemu-cpu-spc700?/trace", "rsemu-cpu-mips?/trace"]
 
 # The test fixtures one family's tests borrow from another's
 # (`docs/split/design.md` §4): `core::trace::counting_exceptions`, which every
@@ -5278,7 +5282,7 @@ cpu-m68k-lift = ["cpu-m68k", "ir"]
 # GTE, the R3010 FPU and the LR33300 scratchpad are deliberately absent; a
 # COP1/COP2 instruction raises coprocessor-unusable, which is how a guest finds
 # out. Adds no dependencies and is `no_std + alloc`.
-cpu-mips = []
+cpu-mips = ["dep:rsemu-cpu-mips", "rsemu-cpu-mips/cpu-mips"]
 
 # The `mips-mini` board (machines/mips-mini.machine plus the classes it names):
 # a synthetic little-endian R3000A board -- a boot ROM in kseg1 at the reset
@@ -5286,7 +5290,7 @@ cpu-mips = []
 # exists so `cpu.mips` has somewhere to run inside a machine file and so the
 # segment map is exercised by a real board rather than only by unit tests.
 # Adds no dependencies.
-machine-mips-mini = ["cpu-mips"]
+machine-mips-mini = ["cpu-mips", "rsemu-cpu-mips/machine-mips-mini"]
 
 # The Xtensa core (src/cpu/xtensa): a Cadence/Tensilica Xtensa LX6/LX7
 # interpreter in the ESP32 and ESP32-S3 configurations -- the core ISA in its

@@ -34,7 +34,7 @@ pub mod m68k;
 
 #[cfg(feature = "cpu-mips")]
 #[cfg_attr(docsrs, doc(cfg(feature = "cpu-mips")))]
-pub mod mips;
+pub use rsemu_cpu_mips as mips;
 
 #[cfg(feature = "cpu-mos6502")]
 #[cfg_attr(docsrs, doc(cfg(feature = "cpu-mos6502")))]
