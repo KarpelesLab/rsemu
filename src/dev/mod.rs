@@ -340,7 +340,7 @@ pub use rsemu_dev_platform::dw_apb_i2c;
 
 #[cfg(feature = "dev-nrf52")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-nrf52")))]
-pub mod nrf52;
+pub use rsemu_dev_nrf52 as nrf52;
 
 #[cfg(feature = "dev-samd51")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-samd51")))]
