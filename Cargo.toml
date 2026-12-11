@@ -112,6 +112,11 @@ rsemu-cpu-mips = { version = "0.2", default-features = false, optional = true }
 # github.com/rsemu/rsemu-cpu-sh4a.
 rsemu-cpu-sh4a = { version = "0.2", default-features = false, optional = true }
 
+# Xtensa LX6/LX7 CPU core for the rsemu emulator, which was
+# `crate::cpu::xtensa` here; the old paths re-export it. The code lives at
+# github.com/rsemu/rsemu-cpu-xtensa.
+rsemu-cpu-xtensa = { version = "0.2", default-features = false, optional = true }
+
 # PNG and APNG encoding for `host::display::png`: headless frame capture for CI,
 # the docs' screenshots, and the frame-hash regression. First-party (Karpelès
 # Lab, MIT) and pure Rust; `default-features = false` drops `oxideav-core`, so
@@ -540,7 +545,7 @@ full = [
 
 # Pulls in `std`. Without it the crate is `no_std + alloc`, which CI builds on
 # every commit — the emulation core must never depend on `std` (ROADMAP.md §0).
-std = ["rsemu-core/std", "rsemu-float?/std", "rsemu-ir?/std", "rsemu-jit?/std", "rsemu-bus/std", "rsemu-cpu-mos6502?/std", "rsemu-cpu-w65c816?/std", "rsemu-cpu-z80?/std", "rsemu-cpu-sm83?/std", "rsemu-cpu-spc700?/std", "rsemu-cpu-mips?/std", "rsemu-cpu-sh4a?/std"]
+std = ["rsemu-core/std", "rsemu-float?/std", "rsemu-ir?/std", "rsemu-jit?/std", "rsemu-bus/std", "rsemu-cpu-mos6502?/std", "rsemu-cpu-w65c816?/std", "rsemu-cpu-z80?/std", "rsemu-cpu-sm83?/std", "rsemu-cpu-spc700?/std", "rsemu-cpu-mips?/std", "rsemu-cpu-sh4a?/std", "rsemu-cpu-xtensa?/std"]
 
 # Guest RAM read, written and cleared a machine word at a time
 # (src/core/space/store.rs): an aligned 2-, 4- or 8-byte access is one host
@@ -5310,7 +5315,7 @@ machine-mips-mini = ["cpu-mips", "rsemu-cpu-mips/machine-mips-mini"]
 # not a build flag. Ships a disassembler generated from the same instruction
 # table and the syscall/breakpoint/fault exit seam. Adds no dependencies and
 # is `no_std + alloc`.
-cpu-xtensa = ["float"]
+cpu-xtensa = ["float", "dep:rsemu-cpu-xtensa", "rsemu-cpu-xtensa/cpu-xtensa"]
 
 # Espressif ESP32 and ESP32-S3 on-chip peripherals (src/dev/esp32), the SoCs
 # of the Blockstream Jade and Jade Plus: the interrupt matrix, the ESP32's

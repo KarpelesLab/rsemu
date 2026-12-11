@@ -46,7 +46,7 @@ pub use rsemu_cpu_sh4a as sh4a;
 
 #[cfg(feature = "cpu-xtensa")]
 #[cfg_attr(docsrs, doc(cfg(feature = "cpu-xtensa")))]
-pub mod xtensa;
+pub use rsemu_cpu_xtensa as xtensa;
 
 #[cfg(feature = "cpu-w65c816")]
 #[cfg_attr(docsrs, doc(cfg(feature = "cpu-w65c816")))]
