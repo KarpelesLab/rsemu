@@ -225,6 +225,11 @@ rsemu-dev-rcar = { version = "0.2", default-features = false, optional = true }
 # github.com/rsemu/rsemu-dev-pc.
 rsemu-dev-pc = { version = "0.2", default-features = false, optional = true }
 
+# Commodore Amiga chipset and boards for the rsemu emulator, which was
+# `crate::dev::amiga` here; the old paths re-export it. The code lives at
+# github.com/rsemu/rsemu-dev-amiga.
+rsemu-dev-amiga = { version = "0.2", default-features = false, optional = true }
+
 # PNG and APNG encoding for `host::display::png`: headless frame capture for CI,
 # the docs' screenshots, and the frame-hash regression. First-party (Karpelès
 # Lab, MIT) and pure Rust; `default-features = false` drops `oxideav-core`, so
@@ -649,7 +654,7 @@ full = [
 
 # Pulls in `std`. Without it the crate is `no_std + alloc`, which CI builds on
 # every commit — the emulation core must never depend on `std` (ROADMAP.md §0).
-std = ["rsemu-core/std", "rsemu-float?/std", "rsemu-ir?/std", "rsemu-jit?/std", "rsemu-bus/std", "rsemu-cpu-mos6502?/std", "rsemu-cpu-w65c816?/std", "rsemu-cpu-z80?/std", "rsemu-cpu-sm83?/std", "rsemu-cpu-spc700?/std", "rsemu-cpu-mips?/std", "rsemu-cpu-sh4a?/std", "rsemu-cpu-xtensa?/std", "rsemu-cpu-m68k?/std", "rsemu-cpu-riscv?/std", "rsemu-cpu-x86?/std", "rsemu-cpu-arm/std", "rsemu-usermode?/std", "rsemu-fw-pcbios?/std", "rsemu-dev-storage/std", "rsemu-dev-platform/std", "rsemu-accel?/std", "rsemu-dev-display/std", "rsemu-dev-periph/std", "rsemu-dev-usb?/std", "rsemu-dev-secure/std", "rsemu-dev-stm32?/std", "rsemu-dev-rp2?/std", "rsemu-dev-esp32?/std", "rsemu-dev-k210?/std", "rsemu-dev-samd51?/std", "rsemu-dev-nrf52?/std", "rsemu-dev-bcm2835?/std", "rsemu-dev-rcar?/std", "rsemu-dev-pc?/std"]
+std = ["rsemu-core/std", "rsemu-float?/std", "rsemu-ir?/std", "rsemu-jit?/std", "rsemu-bus/std", "rsemu-cpu-mos6502?/std", "rsemu-cpu-w65c816?/std", "rsemu-cpu-z80?/std", "rsemu-cpu-sm83?/std", "rsemu-cpu-spc700?/std", "rsemu-cpu-mips?/std", "rsemu-cpu-sh4a?/std", "rsemu-cpu-xtensa?/std", "rsemu-cpu-m68k?/std", "rsemu-cpu-riscv?/std", "rsemu-cpu-x86?/std", "rsemu-cpu-arm/std", "rsemu-usermode?/std", "rsemu-fw-pcbios?/std", "rsemu-dev-storage/std", "rsemu-dev-platform/std", "rsemu-accel?/std", "rsemu-dev-display/std", "rsemu-dev-periph/std", "rsemu-dev-usb?/std", "rsemu-dev-secure/std", "rsemu-dev-stm32?/std", "rsemu-dev-rp2?/std", "rsemu-dev-esp32?/std", "rsemu-dev-k210?/std", "rsemu-dev-samd51?/std", "rsemu-dev-nrf52?/std", "rsemu-dev-bcm2835?/std", "rsemu-dev-rcar?/std", "rsemu-dev-pc?/std", "rsemu-dev-amiga?/std"]
 
 # Guest RAM read, written and cleared a machine word at a time
 # (src/core/space/store.rs): an aligned 2-, 4- or 8-byte access is one host
@@ -1072,7 +1077,7 @@ cpu-x86-lift = ["cpu-x86", "ir", "rsemu-cpu-x86/cpu-x86-lift", "rsemu-dev-pc?/cp
 # two byte lanes. Written from the MOS 6526 and MOS 8520 data sheets and the
 # Amiga Hardware Reference Manual, cited by section; no emulator was consulted
 # (ROADMAP.md S1). `no_std + alloc`, no `unsafe`, no dependencies.
-dev-mos8520 = []
+dev-mos8520 = ["dep:rsemu-dev-amiga", "rsemu-dev-amiga/dev-mos8520"]
 
 # The WDC 65xx peripherals (src/dev/wdc): the W65C51N ACIA as a character
 # device, the W65C22 VIA with both ports and both timers, and the 32 KiB
@@ -5699,7 +5704,7 @@ dev-mac = []
 # System Specification* §2.4 (Tables 2-5 and 2-6); no emulator source, no AROS
 # source and no Kickstart disassembly was consulted (ROADMAP.md §1). It is why
 # this feature pulls in `dev-wd33c93`, the chip behind its window.
-dev-amiga = ["dev-disc", "dev-wd33c93"]
+dev-amiga = ["dev-disc", "dev-wd33c93", "dep:rsemu-dev-amiga", "rsemu-dev-amiga/dev-amiga"]
 
 # An Amiga floppy drive (src/dev/amiga/floppy.rs): the mechanism the two CIAs
 # drive -- the motor flop clocked by select, step and direction with the
@@ -5716,7 +5721,7 @@ dev-amiga = ["dev-disc", "dev-wd33c93"]
 # back to the file. From the Amiga Hardware Reference Manual's chapter 8 and its
 # Appendix E disk connector. Implies `dev-amiga` and `dev-medium`, the
 # storage seam a write-through disk is. `no_std + alloc`, no dependencies.
-dev-amiga-floppy = ["dev-amiga", "dev-medium"]
+dev-amiga-floppy = ["dev-amiga", "dev-medium", "rsemu-dev-amiga/dev-amiga-floppy"]
 
 # Gayle (src/dev/amiga/gayle.rs), the A600's gate array: `amiga.gayle`, the
 # IDE port as the A600 wires it -- two chip selects decoded on A12 at $DA0000,
@@ -5732,7 +5737,7 @@ dev-amiga-floppy = ["dev-amiga", "dev-medium"]
 # 1991), the A600 schematics (#315987) and the A1200 functional specification;
 # no emulator source consulted. Implies `dev-amiga` and `dev-ata-disk`, the
 # drive it talks to. `no_std + alloc`, no dependencies.
-dev-amiga-gayle = ["dev-amiga", "dev-ata-disk"]
+dev-amiga-gayle = ["dev-amiga", "dev-ata-disk", "rsemu-dev-amiga/dev-amiga-gayle"]
 
 # The A4000's IDE port (src/dev/amiga/ide.rs): `amiga.ide` -- the same decode
 # Gayle does for an A600, at the A4000's own address and with the A4000's own
@@ -5748,7 +5753,7 @@ dev-amiga-gayle = ["dev-amiga", "dev-ata-disk"]
 # `amiga-os-310-a4000.rom` makes on a board that answers nowhere else; see the
 # file's header. Implies `dev-amiga` and `dev-ata-disk`, the drive it talks to.
 # `no_std + alloc`, no dependencies.
-dev-amiga-ide = ["dev-amiga", "dev-ata-disk"]
+dev-amiga-ide = ["dev-amiga", "dev-ata-disk", "rsemu-dev-amiga/dev-amiga-ide"]
 
 # The `amiga-a500` board (machines/amiga-a500.machine plus the classes it
 # names): a big-endian 24-bit space, chip RAM at zero behind the `OVL`
@@ -5763,7 +5768,7 @@ dev-amiga-ide = ["dev-amiga", "dev-ata-disk"]
 # is on CIA-A's serial port and the mouse in game port 0, both typed and moved
 # through the record/replay seam. It boots a synthetic ROM. Adds no
 # dependencies.
-machine-amiga-a500 = ["cpu-m68k", "dev-amiga-floppy", "dev-amiga", "dev-mos8520"]
+machine-amiga-a500 = ["cpu-m68k", "dev-amiga-floppy", "dev-amiga", "dev-mos8520", "rsemu-dev-amiga/machine-amiga-a500"]
 
 # The `amiga-a600` board (machines/amiga-a600.machine): the A500's 68000 and
 # chipset -- Agnus, Denise, Paula, both CIAs, DF0, the keyboard and the mouse
@@ -5772,7 +5777,7 @@ machine-amiga-a500 = ["cpu-m68k", "dev-amiga-floppy", "dev-amiga", "dev-mos8520"
 # Gayle keeps for itself, no trapdoor RAM, no clock and no extended-ROM socket.
 # Kickstart 3.1 boots Workbench 3.1 off an HDF with no floppy. Adds no
 # dependencies.
-machine-amiga-a600 = ["cpu-m68k", "dev-amiga-floppy", "dev-amiga", "dev-mos8520", "dev-amiga-gayle", "dev-ata-disk"]
+machine-amiga-a600 = ["cpu-m68k", "dev-amiga-floppy", "dev-amiga", "dev-mos8520", "dev-amiga-gayle", "dev-ata-disk", "rsemu-dev-amiga/machine-amiga-a600"]
 
 # The `amiga-a1200` board (machines/amiga-a1200.machine): the AA chip set --
 # Alice (`revision = "aga"` on amiga.agnus) and Lisa (the same on
@@ -5780,7 +5785,7 @@ machine-amiga-a600 = ["cpu-m68k", "dev-amiga-floppy", "dev-amiga", "dev-mos8520"
 # port on the `hd0` media slot, DF0, both CIAs, the keyboard and the mouse.
 # Eight bitplanes, 256 colours of 24 bits and HAM8; Kickstart 3.1 boots
 # Workbench 3.1 off an HDF with no floppy. Adds no dependencies.
-machine-amiga-a1200 = ["cpu-m68k", "dev-amiga-floppy", "dev-amiga", "dev-mos8520", "dev-amiga-gayle", "dev-ata-disk"]
+machine-amiga-a1200 = ["cpu-m68k", "dev-amiga-floppy", "dev-amiga", "dev-mos8520", "dev-amiga-gayle", "dev-ata-disk", "rsemu-dev-amiga/machine-amiga-a1200"]
 
 # The `amiga-a3000` board (machines/amiga-a3000.machine): a Commodore Amiga
 # 3000 -- a 68030 at 25 MHz with a 68882 in its coprocessor socket, the
@@ -5792,7 +5797,7 @@ machine-amiga-a1200 = ["cpu-m68k", "dev-amiga-floppy", "dev-amiga", "dev-mos8520
 # disk the A600 boots off its IDE port, with no floppy. No motherboard fast
 # RAM and no Zorro cards: both windows float, which is a machine Commodore
 # sold. Adds no dependencies.
-machine-amiga-a3000 = ["cpu-m68k", "dev-amiga-floppy", "dev-amiga", "dev-mos8520", "dev-scsi"]
+machine-amiga-a3000 = ["cpu-m68k", "dev-amiga-floppy", "dev-amiga", "dev-mos8520", "dev-scsi", "rsemu-dev-amiga/machine-amiga-a3000"]
 
 # The `amiga-a4000` board (machines/amiga-a4000.machine): a Commodore Amiga
 # 4000 -- a 68040 with its on-chip FPU, the AA chip set (Alice and Lisa), 2 MiB
@@ -5801,7 +5806,7 @@ machine-amiga-a3000 = ["cpu-m68k", "dev-amiga-floppy", "dev-amiga", "dev-mos8520
 # the A4000's own IDE port at $00DD2020, with an `ata.disk` on the `hd0` media
 # slot. Kickstart 3.1 boots Workbench 3.1 off the same RDB whole disk the A600
 # boots off Gayle's port, with no floppy. Adds no dependencies.
-machine-amiga-a4000 = ["cpu-m68k", "dev-amiga-floppy", "dev-amiga", "dev-amiga-ide", "dev-mos8520", "dev-ata-disk"]
+machine-amiga-a4000 = ["cpu-m68k", "dev-amiga-floppy", "dev-amiga", "dev-amiga-ide", "dev-mos8520", "dev-ata-disk", "rsemu-dev-amiga/machine-amiga-a4000"]
 
 # The `amiga-a4000t` board (machines/amiga-a4000t.machine): a Commodore Amiga
 # 4000T -- the A4000's board in a tower, with an NCR 53C710 SCSI I/O processor
@@ -5814,7 +5819,7 @@ machine-amiga-a4000 = ["cpu-m68k", "dev-amiga-floppy", "dev-amiga", "dev-amiga-i
 # board has not got one. Where the chip is and which way round its byte lanes
 # are was settled by recording what the ROM touches; the machine file has the
 # trace and docs/platforms/amiga.md has the long form. Adds no dependencies.
-machine-amiga-a4000t = ["cpu-m68k", "dev-amiga-floppy", "dev-amiga", "dev-amiga-ide", "dev-mos8520", "dev-ata-disk", "dev-ncr53c710", "dev-scsi"]
+machine-amiga-a4000t = ["cpu-m68k", "dev-amiga-floppy", "dev-amiga", "dev-amiga-ide", "dev-mos8520", "dev-ata-disk", "dev-ncr53c710", "dev-scsi", "rsemu-dev-amiga/machine-amiga-a4000t"]
 
 # The `amiga-cd32` board (machines/amiga-cd32.machine): a Commodore Amiga
 # CD32 -- the A1200's AA chip set and 68EC020 with 2 MiB of chip RAM, a
@@ -5822,7 +5827,7 @@ machine-amiga-a4000t = ["cpu-m68k", "dev-amiga-floppy", "dev-amiga", "dev-amiga-
 # CD-ROM drive on the `cd0` slot and the CD32 joypad on the second controller
 # port. No floppy, no IDE port and no keyboard: the machine has none. With an
 # empty tray the ROM runs its animated boot screen. Adds no dependencies.
-machine-amiga-cd32 = ["cpu-m68k", "dev-amiga", "dev-mos8520"]
+machine-amiga-cd32 = ["cpu-m68k", "dev-amiga", "dev-mos8520", "rsemu-dev-amiga/machine-amiga-cd32"]
 
 # The `amiga-a500plus` board (machines/amiga-a500plus.machine): the A500 with
 # the Enhanced Chip Set -- an 8375 Agnus (`revision = "ecs"`, 2 MiB reach) and
@@ -5831,7 +5836,7 @@ machine-amiga-cd32 = ["cpu-m68k", "dev-amiga", "dev-mos8520"]
 # parts: BEAMCON0 and the programmable beam, SuperHires, DIWHIGH, DENISEID,
 # and a picture laid out by whatever raster the beam is programmed to. Adds no
 # dependencies.
-machine-amiga-a500plus = ["cpu-m68k", "dev-amiga-floppy", "dev-amiga", "dev-mos8520"]
+machine-amiga-a500plus = ["cpu-m68k", "dev-amiga-floppy", "dev-amiga", "dev-mos8520", "rsemu-dev-amiga/machine-amiga-a500plus"]
 
 # The network seam (src/dev/net/link.rs): what a NIC model is attached to --
 # frames out, frames in **against a virtual tick**, carrier, and a station

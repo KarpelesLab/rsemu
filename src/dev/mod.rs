@@ -93,7 +93,7 @@ pub use rsemu_dev_secure::tropic;
 
 #[cfg(feature = "dev-amiga")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-amiga")))]
-pub mod amiga;
+pub use rsemu_dev_amiga::amiga;
 
 #[cfg(feature = "dev-mac")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-mac")))]
@@ -160,7 +160,7 @@ pub use rsemu_dev_periph::keypad;
 
 #[cfg(feature = "dev-mos8520")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-mos8520")))]
-pub mod mos;
+pub use rsemu_dev_amiga::mos;
 
 #[cfg(feature = "dev-nes")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dev-nes")))]
